@@ -1,0 +1,6 @@
+build/
+third_party/cadical/build/
+bench/out_*/
+*.o
+*.a
+glassmax
