@@ -1125,6 +1125,7 @@ private:
   External *external; // Hidden API to internal solver mapping.
 
   friend class Testing; // Access to 'internal' for testing only!
+  friend class GlassBox;
 
 #ifndef NTRACING
   // The API calls to the solver can be traced by setting the environment
