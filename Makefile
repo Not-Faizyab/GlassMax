@@ -2,15 +2,16 @@ CXX := g++
 CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Iinclude -Ithird_party/cadical/src
 DBGFLAGS := -std=c++20 -g -O1 -fsanitize=address,undefined -Wall -Wextra -Iinclude -Ithird_party/cadical/src
 CADICAL := third_party/cadical/build/libcadical.a
+DEPS := include/wcnf.hpp include/totalizer.hpp third_party/cadical/src/glassbox.hpp
 
 .PHONY: all debug clean
 
 all: glassmax
 
-glassmax: src/main.cpp include/wcnf.hpp include/totalizer.hpp $(CADICAL)
+glassmax: src/main.cpp $(DEPS) $(CADICAL)
 	$(CXX) $(CXXFLAGS) src/main.cpp $(CADICAL) -o glassmax
 
-debug: src/main.cpp include/wcnf.hpp include/totalizer.hpp $(CADICAL)
+debug: src/main.cpp $(DEPS) $(CADICAL)
 	$(CXX) $(DBGFLAGS) src/main.cpp $(CADICAL) -o glassmax_dbg
 
 clean:
