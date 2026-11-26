@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace CaDiCaL {
 
@@ -14,10 +15,11 @@ enum class GlassPhase {
 
 class GlassBox {
 public:
-    static void configure_maxsat(Solver& s);
+    static void configure_maxsat(Solver& s, bool huge_formula);
     static void set_phase(Solver& s, GlassPhase phase);
     static int trail_size(const Solver& s);
-    static void scale_objective_scores(Solver& s, double multiplier);
+    static void bias_objective_variables(Solver& s, const std::vector<int>& obj_lits,
+                                         const std::vector<uint64_t>& weights);
 };
 
 }  // namespace CaDiCaL

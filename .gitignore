@@ -4,3 +4,5 @@ bench/out_*/
 *.o
 *.a
 glassmax
+glassmax_dbg
+__pycache__/

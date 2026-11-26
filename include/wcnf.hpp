@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -21,8 +22,17 @@ struct WCNF {
     int orig_vars = 0;
     uint64_t base_cost = 0;
     bool unsat_hard = false;
-    std::vector<std::vector<int>> hard_clauses;
+
+    std::vector<int> hard_lits;
+    std::vector<uint32_t> hard_offsets{0};
     std::vector<SoftClause> soft_clauses;
+
+    size_t num_hard() const { return hard_offsets.size() - 1; }
+
+    void add_hard(const std::vector<int>& cl) {
+        hard_lits.insert(hard_lits.end(), cl.begin(), cl.end());
+        hard_offsets.push_back(static_cast<uint32_t>(hard_lits.size()));
+    }
 
     bool verify_and_eval(const std::vector<int8_t>& model, uint64_t& out_cost) const {
         if (unsat_hard) return false;
@@ -31,10 +41,11 @@ struct WCNF {
             int8_t val = (v < static_cast<int>(model.size())) ? model[v] : 0;
             return (lit > 0) ? (val == 1) : (val == 0);
         };
-        for (const auto& cl : hard_clauses) {
+        size_t nh = num_hard();
+        for (size_t i = 0; i < nh; ++i) {
             bool sat = false;
-            for (int l : cl) {
-                if (lit_true(l)) { sat = true; break; }
+            for (uint32_t idx = hard_offsets[i]; idx < hard_offsets[i + 1]; ++idx) {
+                if (lit_true(hard_lits[idx])) { sat = true; break; }
             }
             if (!sat) return false;
         }
@@ -76,7 +87,9 @@ inline WCNF parse_wcnf(const std::string& path) {
         fp = std::fopen(path.c_str(), "rb");
     }
 
-    if (!fp) throw std::runtime_error("Failed to open WCNF file: " + path);
+    if (!fp) {
+        throw std::runtime_error("Failed to open WCNF file: " + path + " (" + std::strerror(errno) + ")");
+    }
 
     WCNF wcnf;
     bool legacy_mode = false;
@@ -85,6 +98,7 @@ inline WCNF parse_wcnf(const std::string& path) {
     char* line_buf = nullptr;
     size_t cap = 0;
     ssize_t len = 0;
+    std::vector<int> lits;
 
     while ((len = getline(&line_buf, &cap, fp)) != -1) {
         const char* p = line_buf;
@@ -120,7 +134,7 @@ inline WCNF parse_wcnf(const std::string& path) {
             }
         }
 
-        std::vector<int> lits;
+        lits.clear();
         while (*p) {
             while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
             if (*p == '\0') break;
@@ -150,14 +164,14 @@ inline WCNF parse_wcnf(const std::string& path) {
             if (lits.empty()) {
                 wcnf.unsat_hard = true;
             } else {
-                wcnf.hard_clauses.push_back(std::move(lits));
+                wcnf.add_hard(lits);
             }
         } else {
             if (weight == 0) continue;
             if (lits.empty()) {
                 wcnf.base_cost += weight;
             } else {
-                wcnf.soft_clauses.push_back({weight, std::move(lits)});
+                wcnf.soft_clauses.push_back({weight, lits});
             }
         }
     }
