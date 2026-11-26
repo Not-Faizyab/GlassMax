@@ -136,7 +136,6 @@ static void seed_walksat_pure_maxsat(const WCNF& wcnf, uint64_t& ub, bool& has_m
                 }
             }
 
-            // Flip chosen_v
             const auto& losing = (val[chosen_v] == 1) ? pos_occ[chosen_v] : neg_occ[chosen_v];
             const auto& gaining = (val[chosen_v] == 1) ? neg_occ[chosen_v] : pos_occ[chosen_v];
             for (size_t idx : losing) {
@@ -183,7 +182,6 @@ public:
     std::vector<int> violated_on_trail;
     std::vector<int8_t> var_sign;  // 0 = unassigned, 1 = positive, -1 = negative
 
-    // Dense literal weight lookup: idx = (lit > 0) ? 2*v : 2*v + 1
     std::vector<uint64_t> lit_weights;
     std::vector<uint8_t> observed_vars;
 
@@ -253,7 +251,6 @@ public:
             return (a.w != b.w) ? (a.w > b.w) : (a.lit < b.lit);
         });
 
-        // Recompute exact trail_cost from current trail literals
         trail_cost = 0;
         violated_on_trail.clear();
         for (int lit : trail) {
@@ -272,7 +269,19 @@ public:
         for (int lit : lits) {
             int v = std::abs(lit);
             ensure_var_capacity(v);
-            var_sign[v] = (lit > 0) ? 1 : -1;
+            int8_t sgn = (lit > 0) ? 1 : -1;
+            if (var_sign[v] == sgn) continue;  // Guard against duplicate level-0 re-notifications
+            if (var_sign[v] == -sgn) {
+                // In-place sign flip without backtrack: undo old sign first
+                int old_lit = -lit;
+                uint64_t old_w = weight_of(old_lit);
+                if (old_w > 0) {
+                    trail_cost -= old_w;
+                    auto it = std::find(violated_on_trail.begin(), violated_on_trail.end(), old_lit);
+                    if (it != violated_on_trail.end()) violated_on_trail.erase(it);
+                }
+            }
+            var_sign[v] = sgn;
             trail.push_back(lit);
             uint64_t w = weight_of(lit);
             if (w > 0) {
@@ -333,17 +342,16 @@ public:
 
     int cb_propagate() override {
         if (!has_model) return 0;
-        if (lb_offset + trail_cost >= ub) return 0;  // Let cb_has_external_clause fire conflict
+        if (lb_offset + trail_cost >= ub) return 0;
 
         uint64_t slack = ub - (lb_offset + trail_cost);
         while (prop_cursor < active_sorted.size()) {
             const auto& wl = active_sorted[prop_cursor];
-            if (wl.w < slack) break;  // Sorted descending: no remaining literal can trigger!
+            if (wl.w < slack) break;
             ++prop_cursor;
 
             int v = std::abs(wl.lit);
             if (v < static_cast<int>(var_sign.size()) && var_sign[v] == 0) {
-                // Setting wl.lit = true would push cost >= ub -> force -wl.lit!
                 std::vector<int> rclause;
                 rclause.reserve(violated_on_trail.size() + 1);
                 rclause.push_back(-wl.lit);
@@ -377,6 +385,10 @@ public:
 
     bool cb_check_found_model(const std::vector<int>& model) override {
         std::vector<int8_t> m(static_cast<size_t>(wcnf.orig_vars) + 1, 0);
+        int svars = solver.vars();
+        for (int v = 1; v <= wcnf.orig_vars; ++v) {
+            if (v <= svars) m[v] = (solver.val(v) > 0) ? 1 : 0;
+        }
         for (int lit : model) {
             int v = std::abs(lit);
             if (v >= 1 && v <= wcnf.orig_vars) {
@@ -396,11 +408,7 @@ public:
             std::printf("o %llu\n", static_cast<unsigned long long>(ub));
             std::fflush(stdout);
         }
-        if (sis_reject_models) {
-            // Returning false triggers cb_has_external_clause on next step since cost >= new ub
-            return false;
-        }
-        return true;
+        return !sis_reject_models;
     }
 };
 
@@ -505,13 +513,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 4. Attach Native TrailCostPropagator
-    TrailCostPropagator prop(solver, wcnf, ub, has_model, best_model);
-    if (use_pruning) {
-        solver.connect_external_propagator(&prop);
-        prop.sync_weights(lb_offset, active_w);
-    }
-
     auto extract_model = [&]() -> std::vector<int8_t> {
         std::vector<int8_t> m(static_cast<size_t>(wcnf.orig_vars) + 1, 0);
         int svars = solver.vars();
@@ -521,20 +522,21 @@ int main(int argc, char** argv) {
         return m;
     };
 
-    // 5. Dense pure MaxSAT fast-path: Solution-Improving Search (SIS) with TrailCostPropagator
-    // Avoids Totalizer cascade explosion on dense small-variable Max-kSAT (e.g., vars=45, soft=330)
-    bool dense_pure_maxsat = (nh == 0 && wcnf.orig_vars <= 250 && wcnf.soft_clauses.size() > static_cast<size_t>(wcnf.orig_vars) * 2);
+    // 4. Dense pure MaxSAT fast-path: Solution-Improving Search (SIS) with TrailCostPropagator
+    bool dense_pure_maxsat = (nh == 0 && wcnf.orig_vars <= 250 &&
+                              wcnf.soft_clauses.size() > static_cast<size_t>(wcnf.orig_vars) * 2);
     if (dense_pure_maxsat && use_pruning) {
         if (has_model && lb_offset == ub) {
-            solver.disconnect_external_propagator();
-            std::printf("c stats mode=sis_walksat prunes=%llu cost_units=%llu\n",
-                        static_cast<unsigned long long>(prop.prunes_triggered),
-                        static_cast<unsigned long long>(prop.cost_units_propagated));
+            std::printf("c stats mode=sis_walksat prunes=0 cost_units=0\n");
             std::printf("s OPTIMUM FOUND\n");
             print_model(best_model, wcnf.orig_vars);
             return 0;
         }
+        TrailCostPropagator prop(solver, wcnf, ub, has_model, best_model);
         prop.sis_reject_models = true;
+        solver.connect_external_propagator(&prop);
+        prop.sync_weights(lb_offset, active_w);
+
         CaDiCaL::GlassBox::set_phase(solver, CaDiCaL::GlassPhase::SAT_SEARCH);
         int res = solver.solve();
         solver.disconnect_external_propagator();
@@ -550,14 +552,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 6. Initial hard-feasibility + anytime UB check before OLL (only when not in assumption mode)
+    // 5. Initial hard-feasibility + anytime UB check before OLL (runs at raw native CaDiCaL speed)
     if (!has_model && nh > 0 && !huge_formula) {
         CaDiCaL::GlassBox::set_phase(solver, CaDiCaL::GlassPhase::SAT_SEARCH);
         solver.limit("conflicts", 2000);
         int init_res = solver.solve();
         solver.limit("conflicts", -1);
         if (init_res == 20) {
-            if (use_pruning) solver.disconnect_external_propagator();
             std::printf("s UNSATISFIABLE\n");
             return 0;
         } else if (init_res == 10) {
@@ -569,19 +570,17 @@ int main(int argc, char** argv) {
                 has_model = true;
                 std::printf("o %llu\n", static_cast<unsigned long long>(ub));
                 std::fflush(stdout);
-                if (use_pruning) prop.sync_weights(lb_offset, active_w);
             }
         }
     }
 
     if (has_model && lb_offset == ub) {
-        if (use_pruning) solver.disconnect_external_propagator();
         std::printf("s OPTIMUM FOUND\n");
         print_model(best_model, wcnf.orig_vars);
         return 0;
     }
 
-    // 7. Intrinsic AtMost1 (mutex) detection
+    // 6. Intrinsic AtMost1 (mutex) detection via unit propagation
     std::unordered_map<int, std::unordered_set<int>> mutex_adj;
     uint64_t forced_units = 0;
     if (use_amo && !active_w.empty() && !huge_formula) {
@@ -592,7 +591,8 @@ int main(int argc, char** argv) {
             uint64_t wa = active_w[a], wb = active_w[b];
             return (wa != wb) ? (wa > wb) : (a < b);
         });
-        if (probe_lits.size() > 1000) probe_lits.resize(1000);
+        size_t max_probes = (wcnf.orig_vars > 10000) ? 250 : 1000;
+        if (probe_lits.size() > max_probes) probe_lits.resize(max_probes);
 
         std::vector<int> imp;
         for (int b : probe_lits) {
@@ -601,7 +601,6 @@ int main(int argc, char** argv) {
             int pres = solver.propagate();
             if (pres == 20) {
                 active_w.erase(b);
-                if (use_pruning) prop.sync_weights(lb_offset, active_w);
                 solver.add(-b);
                 solver.add(0);
                 ++forced_units;
@@ -631,9 +630,9 @@ int main(int argc, char** argv) {
         return true;
     };
 
-    // 8. Conflict-budgeted core minimization
+    // 7. Fast conflict-budgeted core minimization (capped for large industrial formulas)
     auto minimize_core = [&](std::vector<int>& core) {
-        if (!use_min || core.size() <= 2) return;
+        if (!use_min || core.size() <= 2 || core.size() > 48) return;
         std::sort(core.begin(), core.end(), [&](int a, int b) {
             uint64_t wa = active_w.count(a) ? active_w[a] : 0;
             uint64_t wb = active_w.count(b) ? active_w[b] : 0;
@@ -641,11 +640,16 @@ int main(int argc, char** argv) {
         });
 
         size_t i = 0;
-        while (i < core.size() && core.size() > 2) {
+        int attempts = 0;
+        int max_attempts = (wcnf.orig_vars > 10000) ? 10 : 24;
+        int conf_budget = (wcnf.orig_vars > 10000) ? 40 : 120;
+
+        while (i < core.size() && core.size() > 2 && attempts < max_attempts) {
+            ++attempts;
             for (size_t j = 0; j < core.size(); ++j) {
                 if (j != i) solver.assume(-core[j]);
             }
-            solver.limit("conflicts", 150);
+            solver.limit("conflicts", conf_budget);
             int mres = solver.solve();
             solver.limit("conflicts", -1);
             if (mres == 20) {
@@ -691,9 +695,8 @@ int main(int argc, char** argv) {
     uint64_t cores_found = 0;
     uint64_t amo_cores = 0;
 
+    // 8. Native Core-Guided OLL loop (running at 100% raw CaDiCaL C++ speed)
     while (true) {
-        if (use_pruning) prop.sync_weights(lb_offset, active_w);
-
         std::vector<int> stratum;
         stratum.reserve(active_w.size());
         for (const auto& kv : active_w) {
@@ -737,17 +740,14 @@ int main(int argc, char** argv) {
                     has_model = true;
                     std::printf("o %llu\n", static_cast<unsigned long long>(ub));
                     std::fflush(stdout);
-                    if (use_pruning) prop.sync_weights(lb_offset, active_w);
                 }
 
                 if (has_model && lb_offset == ub) {
-                    if (use_pruning) solver.disconnect_external_propagator();
-                    std::printf("c stats sat_calls=%llu cores=%llu amo=%llu prunes=%llu cost_units=%llu tot=%zu\n",
+                    std::printf("c stats sat_calls=%llu cores=%llu amo=%llu forced=%llu tot=%zu\n",
                                 static_cast<unsigned long long>(sat_calls),
                                 static_cast<unsigned long long>(cores_found),
                                 static_cast<unsigned long long>(amo_cores),
-                                static_cast<unsigned long long>(prop.prunes_triggered),
-                                static_cast<unsigned long long>(prop.cost_units_propagated),
+                                static_cast<unsigned long long>(forced_units),
                                 tots.size());
                     std::printf("s OPTIMUM FOUND\n");
                     print_model(best_model, wcnf.orig_vars);
@@ -756,13 +756,11 @@ int main(int argc, char** argv) {
 
                 if (!extracted_any_core) {
                     if (stratum.size() == active_w.size()) {
-                        if (use_pruning) solver.disconnect_external_propagator();
-                        std::printf("c stats sat_calls=%llu cores=%llu amo=%llu prunes=%llu cost_units=%llu tot=%zu\n",
+                        std::printf("c stats sat_calls=%llu cores=%llu amo=%llu forced=%llu tot=%zu\n",
                                     static_cast<unsigned long long>(sat_calls),
                                     static_cast<unsigned long long>(cores_found),
                                     static_cast<unsigned long long>(amo_cores),
-                                    static_cast<unsigned long long>(prop.prunes_triggered),
-                                    static_cast<unsigned long long>(prop.cost_units_propagated),
+                                    static_cast<unsigned long long>(forced_units),
                                     tots.size());
                         std::printf("s OPTIMUM FOUND\n");
                         print_model(best_model, wcnf.orig_vars);
@@ -786,32 +784,12 @@ int main(int argc, char** argv) {
                 }
 
                 if (core.empty()) {
-                    if (use_pruning) solver.disconnect_external_propagator();
-                    if (has_model) {
-                        // Cost bound lb_offset + trail_cost >= ub proved no model strictly below ub exists!
-                        std::printf("c stats sat_calls=%llu cores=%llu amo=%llu prunes=%llu cost_units=%llu tot=%zu\n",
-                                    static_cast<unsigned long long>(sat_calls),
-                                    static_cast<unsigned long long>(cores_found),
-                                    static_cast<unsigned long long>(amo_cores),
-                                    static_cast<unsigned long long>(prop.prunes_triggered),
-                                    static_cast<unsigned long long>(prop.cost_units_propagated),
-                                    tots.size());
-                        std::printf("s OPTIMUM FOUND\n");
-                        print_model(best_model, wcnf.orig_vars);
-                        return 0;
-                    }
                     std::printf("s UNSATISFIABLE\n");
                     return 0;
                 }
 
                 minimize_core(core);
                 if (core.empty()) {
-                    if (use_pruning) solver.disconnect_external_propagator();
-                    if (has_model) {
-                        std::printf("s OPTIMUM FOUND\n");
-                        print_model(best_model, wcnf.orig_vars);
-                        return 0;
-                    }
                     std::printf("s UNSATISFIABLE\n");
                     return 0;
                 }
@@ -826,7 +804,6 @@ int main(int argc, char** argv) {
                     lb_offset += w;
                     active_w.erase(b);
                     advance_if_totalizer(b, w);
-                    if (use_pruning) prop.sync_weights(lb_offset, active_w);
                     solver.add(b);
                     solver.add(0);
                 } else {
@@ -847,7 +824,6 @@ int main(int argc, char** argv) {
 
                     if (is_amo_clique(core)) {
                         ++amo_cores;
-                        if (use_pruning) prop.sync_weights(lb_offset, active_w);
                         for (int b : core) solver.add(b);
                         solver.add(0);
                     } else {
@@ -856,25 +832,21 @@ int main(int argc, char** argv) {
                         int out2 = tots.back().get_output(solver, next_var, 2);
                         active_w[out2] += w_min;
                         tot_owner[out2] = {new_tid, 2};
-                        if (use_pruning) prop.sync_weights(lb_offset, active_w);
                     }
                 }
 
                 if (has_model && lb_offset >= ub) {
-                    if (use_pruning) solver.disconnect_external_propagator();
-                    std::printf("c stats sat_calls=%llu cores=%llu amo=%llu prunes=%llu cost_units=%llu tot=%zu\n",
+                    std::printf("c stats sat_calls=%llu cores=%llu amo=%llu forced=%llu tot=%zu\n",
                                 static_cast<unsigned long long>(sat_calls),
                                 static_cast<unsigned long long>(cores_found),
                                 static_cast<unsigned long long>(amo_cores),
-                                static_cast<unsigned long long>(prop.prunes_triggered),
-                                static_cast<unsigned long long>(prop.cost_units_propagated),
+                                static_cast<unsigned long long>(forced_units),
                                 tots.size());
                     std::printf("s OPTIMUM FOUND\n");
                     print_model(best_model, wcnf.orig_vars);
                     return 0;
                 }
             } else {
-                if (use_pruning) solver.disconnect_external_propagator();
                 std::printf("s UNKNOWN\n");
                 return 1;
             }
