@@ -29,6 +29,19 @@ int GlassBox::trail_size(const Solver& s) {
     return s.internal->get_trail_size();
 }
 
+void GlassBox::set_saved_objective_phases(Solver& s, const std::vector<int>& obj_lits) {
+    Internal* in = s.internal;
+    int saved_sz = static_cast<int>(in->phases.saved.size());
+    for (int elit : obj_lits) {
+        int ilit = s.external->internalize(elit);
+        if (!ilit) continue;
+        int idx = std::abs(ilit);
+        if (idx > 0 && idx < saved_sz) {
+            in->phases.saved[idx] = (ilit > 0) ? -1 : 1;
+        }
+    }
+}
+
 void GlassBox::bias_objective_variables(Solver& s, const std::vector<int>& obj_lits,
                                         const std::vector<uint64_t>& weights) {
     Internal* in = s.internal;
