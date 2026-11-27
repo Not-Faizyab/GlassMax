@@ -3,6 +3,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -46,6 +47,24 @@ static inline int checked_tot_output(Totalizer& tot, CaDiCaL::Solver& s, int& ne
     return tot.get_output(s, next_var, k);
 }
 
+static volatile sig_atomic_t g_stop_requested = 0;
+static bool g_has_global_deadline = false;
+static std::chrono::steady_clock::time_point g_global_deadline;
+static bool g_strict_mode = false;
+
+static void handle_stop_signal(int) {
+    g_stop_requested = 1;
+}
+
+static inline bool should_stop() {
+    if (g_stop_requested) return true;
+    if (g_has_global_deadline && std::chrono::steady_clock::now() >= g_global_deadline) {
+        g_stop_requested = 1;
+        return true;
+    }
+    return false;
+}
+
 class WallClockTerminator : public CaDiCaL::Terminator {
 public:
     explicit WallClockTerminator(double max_sec)
@@ -54,12 +73,29 @@ public:
                         std::chrono::duration<double>(max_sec))) {}
 
     bool terminate() override {
+        if (g_stop_requested) return true;
         if ((++ticks_ & 31U) != 0) return false;
-        return std::chrono::steady_clock::now() >= deadline_;
+        auto now = std::chrono::steady_clock::now();
+        if (g_has_global_deadline && now >= g_global_deadline) {
+            g_stop_requested = 1;
+            return true;
+        }
+        return now >= deadline_;
     }
 
 private:
     std::chrono::steady_clock::time_point deadline_;
+    uint32_t ticks_ = 0;
+};
+
+class SignalTerminator : public CaDiCaL::Terminator {
+public:
+    bool terminate() override {
+        if (g_stop_requested) return true;
+        if ((++ticks_ & 31U) != 0) return false;
+        return should_stop();
+    }
+private:
     uint32_t ticks_ = 0;
 };
 
@@ -87,14 +123,21 @@ struct Coordinator {
     bool has_model = false;
     uint64_t ub = std::numeric_limits<uint64_t>::max();
     std::vector<int8_t> best_model;
-    uint64_t lb_scaled = 0;
+    uint64_t oll_lb_scaled = 0;       // Exact OLL reformulation offset (I4 only!)
+    bool oll_lb_valid = true;         // Poisoned to false if I4 guard ever trips
+    uint64_t dual_orig_lb_scaled = 0; // Independent dual-ascent lower bound (I7 only!)
     std::vector<DualCore> dual_cores;
 
     Coordinator(const WCNF& w, uint64_t gcd) : wcnf(w), w_gcd(gcd) {}
 
+    uint64_t best_lb_scaled() const {
+        uint64_t o_lb = oll_lb_valid ? oll_lb_scaled : 0ULL;
+        return std::max<uint64_t>(o_lb, dual_orig_lb_scaled);
+    }
+
     __uint128_t real_lb_128() const {
         return static_cast<__uint128_t>(wcnf.base_cost) +
-               static_cast<__uint128_t>(lb_scaled) * static_cast<__uint128_t>(w_gcd);
+               static_cast<__uint128_t>(best_lb_scaled()) * static_cast<__uint128_t>(w_gcd);
     }
 
     uint64_t real_lb_clamped() const {
@@ -115,8 +158,30 @@ struct Coordinator {
         return static_cast<uint64_t>(static_cast<__uint128_t>(ub) - lb128);
     }
 
-    uint64_t gap_scaled() const {
-        return gap_real() / w_gcd;
+    // Strict OLL-only gap for hardening and Loandra residual Totalizer (I4)
+    uint64_t oll_gap_scaled() const {
+        if (!has_model || !oll_lb_valid) return std::numeric_limits<uint64_t>::max();
+        __uint128_t o_lb128 = static_cast<__uint128_t>(wcnf.base_cost) +
+                              static_cast<__uint128_t>(oll_lb_scaled) * static_cast<__uint128_t>(w_gcd);
+        if (o_lb128 >= static_cast<__uint128_t>(ub)) return 0;
+        return static_cast<uint64_t>((static_cast<__uint128_t>(ub) - o_lb128) / w_gcd);
+    }
+
+    // Clean MSE Anytime termination path (prints verified incumbent v-line on SIGTERM/SIGINT/timeout)
+    [[noreturn]] void emit_anytime_and_exit() const {
+        if (has_model) {
+            uint64_t verified = 0;
+            if (wcnf.verify_and_eval(best_model, verified) && verified == ub) {
+                std::printf("s SATISFIABLE
+");
+                print_model(best_model, wcnf.orig_vars);
+                std::exit(0);
+            }
+        }
+        std::printf("s UNKNOWN
+");
+        std::fflush(stdout);
+        std::exit(0);
     }
 
     // Invariant I1: sole authority that verifies on untouched WCNF and lowers ub
@@ -152,7 +217,8 @@ struct Coordinator {
             std::fprintf(stderr, "FATAL [I3]: Fail-closed guard blocked unproved OPTIMUM (lb=%llu ub=%llu)!\n",
                          static_cast<unsigned long long>(real_lb_clamped()),
                          static_cast<unsigned long long>(ub));
-            std::exit(2);
+            if (g_strict_mode) std::exit(2);
+            emit_anytime_and_exit();
         }
         if (stats_line && stats_line[0]) {
             std::printf("%s\n", stats_line);
@@ -1199,7 +1265,7 @@ struct NuWLSEngine {
 
         for (uint64_t step = 1; step <= max_flips; ++step) {
             if ((step & 1023ULL) == 0) {
-                if (elapsed_sec(t0) > safety_wall_sec) break;
+                if (should_stop() || elapsed_sec(t0) > safety_wall_sec) break;
                 if (coord.optimal_by_bounds()) break;
 
                 // Gentle bounded feasibility controller (never drowns out soft weights!)
@@ -1395,8 +1461,10 @@ static void solve_bitboard_bnb(const WCNF& wcnf, Coordinator& coord) {
               [](const BitClause& a, const BitClause& b) { return a.w > b.w; });
 
     uint64_t nodes = 0;
+    bool aborted = false;
     auto dfs = [&](auto& self, uint64_t fixed, uint64_t assign) -> void {
-        ++nodes;
+        if (aborted) return;
+        if ((++nodes & 4095ULL) == 0 && should_stop()) { aborted = true; return; }
         uint64_t base = wcnf.base_cost;
         uint64_t cur_cost = base;
         uint64_t req_pos[64] = {}, req_neg[64] = {};
@@ -1458,8 +1526,9 @@ static void solve_bitboard_bnb(const WCNF& wcnf, Coordinator& coord) {
             uint64_t rem = (c.pos | c.neg) & unfixed;
             if (std::popcount(rem) == 2) {
                 int b1 = std::countr_zero(rem), b2 = std::countr_zero(rem & (rem - 1));
-                uint64_t& c1 = ((c.pos >> b1) & 1ULL) ? rem_pos[b1] : rem_neg[b1];
-                uint64_t& c2 = ((c.pos >> b2) & 1ULL) ? rem_pos[b2] : rem_neg[b2];
+                // Opposite polarity unit residuals form an inconsistent triplet with the binary clause!
+                uint64_t& c1 = ((c.pos >> b1) & 1ULL) ? rem_neg[b1] : rem_pos[b1];
+                uint64_t& c2 = ((c.pos >> b2) & 1ULL) ? rem_neg[b2] : rem_pos[b2];
                 uint64_t d = std::min({c.w, c1, c2});
                 if (d > 0) { c1 -= d; c2 -= d; lb += d; if (lb >= coord.ub) return; }
             }
@@ -1479,6 +1548,7 @@ static void solve_bitboard_bnb(const WCNF& wcnf, Coordinator& coord) {
     };
 
     dfs(dfs, 0ULL, 0ULL);
+    if (aborted || should_stop()) coord.emit_anytime_and_exit();
     char buf[128];
     std::snprintf(buf, sizeof(buf), "c stats mode=bitboard_bnb nodes=%llu", static_cast<unsigned long long>(nodes));
     coord.claim_optimum("bitboard_bnb", true, buf);
@@ -1494,7 +1564,9 @@ int main(int argc, char** argv) {
     bool force_lsu = false;
     bool force_native_prop = false;
     bool force_dual_split = false;
+    bool force_bnb = false;
     bool trace = false;
+    double time_limit_sec = 0.0;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--no-min") == 0) use_min = false;
@@ -1504,8 +1576,25 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--test-lsu") == 0) force_lsu = true;
         else if (std::strcmp(argv[i], "--test-native-prop") == 0) force_native_prop = true;
         else if (std::strcmp(argv[i], "--test-dual-split") == 0) force_dual_split = true;
+        else if (std::strcmp(argv[i], "--test-bnb") == 0) force_bnb = true;
+        else if (std::strcmp(argv[i], "--strict") == 0) g_strict_mode = true;
+        else if (std::strcmp(argv[i], "--time-limit") == 0 && i + 1 < argc) time_limit_sec = std::atof(argv[++i]);
         else if (std::strcmp(argv[i], "--trace") == 0) trace = true;
         else if (argv[i][0] != '-') wcnf_path = argv[i];
+    }
+
+    // Install MSE Anytime SIGTERM / SIGINT handler so verified incumbent v-line always flushes on timeout!
+    {
+        struct sigaction sa;
+        std::memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = handle_stop_signal;
+        sigaction(SIGTERM, &sa, nullptr);
+        sigaction(SIGINT, &sa, nullptr);
+    }
+    if (time_limit_sec > 0.0) {
+        g_has_global_deadline = true;
+        g_global_deadline = t_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                          std::chrono::duration<double>(time_limit_sec));
     }
 
     if (wcnf_path.empty()) {
@@ -1514,7 +1603,7 @@ int main(int argc, char** argv) {
     }
 
     WCNF wcnf = parse_wcnf(wcnf_path);
-    std::printf("c GlassMax v2.2 | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
+    std::printf("c GlassMax v2.3 | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
                 wcnf.orig_vars, wcnf.num_hard(), wcnf.soft_clauses.size(),
                 static_cast<unsigned long long>(wcnf.base_cost), elapsed_sec(t_start));
     std::fflush(stdout);
@@ -1543,7 +1632,10 @@ int main(int argc, char** argv) {
 
     // 1. Pure MaxSAT (hard == 0): Persistent NuWLS seed + 64-bit Bitboard BnB
     if (wcnf.num_hard() == 0 && !force_lsu && !force_native_prop && !force_dual_split) {
-        nuwls.search(coord, 250000ULL, 0.30, false);
+        if (!force_bnb) {
+            nuwls.search(coord, 250000ULL, 0.30, false);
+        }
+        if (should_stop()) coord.emit_anytime_and_exit();
         if (wcnf.orig_vars <= 64) {
             if (!coord.optimal_by_bounds()) solve_bitboard_bnb(wcnf, coord);
             coord.claim_optimum("bitboard_bnb", true, nullptr);
@@ -1583,7 +1675,7 @@ int main(int argc, char** argv) {
         auto opp = active_w.find(-b);
         if (opp != active_w.end()) {
             uint64_t cancel = std::min<uint64_t>(sw, opp->second);
-            coord.lb_scaled += cancel;
+            coord.oll_lb_scaled += cancel;
             sw -= cancel;
             opp->second -= cancel;
             if (opp->second == 0) active_w.erase(opp);
@@ -1611,7 +1703,8 @@ int main(int argc, char** argv) {
     }
 
     const int init_max_var = dual_next_var - 1;
-    const uint64_t init_lb_scaled = coord.lb_scaled;
+    const uint64_t init_lb_scaled = coord.oll_lb_scaled;
+    coord.dual_orig_lb_scaled = init_lb_scaled;
     std::vector<std::pair<uint64_t, int>> init_obj;
     std::unordered_map<int, uint64_t> init_w_map;
     std::unordered_map<int, uint64_t> orig_used_w;
@@ -1753,6 +1846,9 @@ int main(int argc, char** argv) {
             for (int round = 0; init_res == 0; ++round) {
                 int target_phase = (unit_neg_soft >= unit_pos_soft) ? (round % 2) : ((round + 1) % 2);
                 dual_solver.set("phase", target_phase);
+                if (should_stop()) break;
+                SignalTerminator sig_t;
+                dual_solver.connect_terminator(&sig_t);
                 if (round < 4) {
                     dual_solver.limit("conflicts", slice_conf);
                     init_res = dual_solver.solve();
@@ -1760,8 +1856,10 @@ int main(int argc, char** argv) {
                     slice_conf *= 2;
                 } else {
                     init_res = dual_solver.solve();
+                    dual_solver.disconnect_terminator();
                     break;
                 }
+                dual_solver.disconnect_terminator();
             }
             dual_solver.set("elim", 0);
             dual_solver.set("probe", 0);
@@ -1782,6 +1880,7 @@ int main(int argc, char** argv) {
         if (dual_solver.solve() == 10) coord.try_model(extract_model_from(dual_solver));
     }
 
+    if (should_stop()) coord.emit_anytime_and_exit();
     CaDiCaL::GlassBox::set_phase(dual_solver, CaDiCaL::GlassPhase::CORE_EXTRACT);
 
     // Harvest U-valid level-0 units from INITSAT
@@ -1976,8 +2075,8 @@ int main(int argc, char** argv) {
             if (!moved) break;
         }
 
-        if (dual_lb_orig > coord.lb_scaled) {
-            coord.lb_scaled = dual_lb_orig;
+        if (dual_lb_orig > coord.dual_orig_lb_scaled) {
+            coord.dual_orig_lb_scaled = dual_lb_orig;
         }
         if (lifted && primal_uses_native && native_prop) {
             native_prop->sync_dual_cores(coord.dual_cores);
@@ -2102,7 +2201,7 @@ int main(int argc, char** argv) {
 
         for (int iter = 0; iter < max_iters; ++iter) {
             if (static_cast<int>(CaDiCaL::GlassBox::conflicts(target_solver) - conf_start) >= conf_budget_total) break;
-            if (elapsed_sec(t_bv) >= safety_wall || coord.optimal_by_bounds()) break;
+            if (should_stop() || elapsed_sec(t_bv) >= safety_wall || coord.optimal_by_bounds()) break;
 
             if (iter > 0) {
                 if (all_init_unit) std::shuffle(order.begin(), order.end(), bv_rng);
@@ -2122,7 +2221,7 @@ int main(int argc, char** argv) {
             size_t idx = 0;
             while (idx < order.size()) {
                 if (static_cast<int>(CaDiCaL::GlassBox::conflicts(target_solver) - conf_start) >= conf_budget_total) break;
-                if (elapsed_sec(t_bv) >= safety_wall || coord.optimal_by_bounds()) break;
+                if (should_stop() || elapsed_sec(t_bv) >= safety_wall || coord.optimal_by_bounds()) break;
 
                 int b = order[idx];
                 if (lit_satisfied_in_model(b, cur_m)) {
@@ -2141,7 +2240,7 @@ int main(int argc, char** argv) {
                 size_t csz = chunk.size();
                 while (csz >= 1) {
                     if (static_cast<int>(CaDiCaL::GlassBox::conflicts(target_solver) - conf_start) >= conf_budget_total) break;
-                    if (elapsed_sec(t_bv) >= safety_wall || coord.optimal_by_bounds()) break;
+                    if (should_stop() || elapsed_sec(t_bv) >= safety_wall || coord.optimal_by_bounds()) break;
 
                     for (int l : locked_A) target_solver.assume(l);
                     for (size_t k = 0; k < csz; ++k) target_solver.assume(-chunk[k]);
@@ -2176,8 +2275,9 @@ int main(int argc, char** argv) {
                         if (!is_primal) {
                             auto it1 = active_w.find(forced_b);
                             if (it1 != active_w.end()) {
-                                coord.lb_scaled += it1->second;
+                                coord.oll_lb_scaled += it1->second;
                                 dual_lb_orig += it1->second;
+                                coord.dual_orig_lb_scaled = std::max<uint64_t>(coord.dual_orig_lb_scaled, dual_lb_orig);
                                 orig_used_w[forced_b] += it1->second;
                                 active_w.erase(it1);
                                 target_solver.add(forced_b);
@@ -2233,7 +2333,7 @@ int main(int argc, char** argv) {
         uint64_t conf_start = CaDiCaL::GlassBox::conflicts(*primal_solver);
         int rounds = 0;
         while (static_cast<int>(CaDiCaL::GlassBox::conflicts(*primal_solver) - conf_start) < conf_budget_total &&
-               elapsed_sec(t_lns) < safety_wall && !coord.optimal_by_bounds() && rounds < 12) {
+               !should_stop() && elapsed_sec(t_lns) < safety_wall && !coord.optimal_by_bounds() && rounds < 12) {
             ++rounds;
             for (int v : free_list) is_free[v] = 0;
             free_list.clear();
@@ -2334,7 +2434,7 @@ int main(int argc, char** argv) {
         uint64_t conf_start = CaDiCaL::GlassBox::conflicts(*primal_solver);
         bool proved_opt = false;
 
-        while (!coord.optimal_by_bounds() && elapsed_sec(t_lsu) < safety_wall) {
+        while (!should_stop() && !coord.optimal_by_bounds() && elapsed_sec(t_lsu) < safety_wall) {
             int used = static_cast<int>(CaDiCaL::GlassBox::conflicts(*primal_solver) - conf_start);
             if (used >= conf_budget_total) break;
 
@@ -2405,7 +2505,8 @@ int main(int argc, char** argv) {
 
     auto harden_above_gap = [&]() {
         if (!coord.has_model || coord.optimal_by_bounds()) return;
-        uint64_t g_scaled = coord.gap_scaled();
+        if (!coord.oll_lb_valid) { dual_ascent_and_rc_fix(); return; }
+        uint64_t g_scaled = coord.oll_gap_scaled();
         std::vector<int> to_harden;
         for (const auto& kv : active_w) {
             if (kv.second > g_scaled) to_harden.push_back(kv.first);
@@ -2476,8 +2577,9 @@ int main(int argc, char** argv) {
             if (sprop == 20) {
                 dual_solver.reset_assumptions();
                 uint64_t w = it->second;
-                coord.lb_scaled += w;
+                coord.oll_lb_scaled += w;
                 dual_lb_orig += w;
+                coord.dual_orig_lb_scaled = std::max<uint64_t>(coord.dual_orig_lb_scaled, dual_lb_orig);
                 orig_used_w[b] += w;
                 active_w.erase(it);
                 dual_solver.add(b);
@@ -2533,7 +2635,7 @@ int main(int argc, char** argv) {
                 for (int b : clique) w_min = std::min<uint64_t>(w_min, active_w[b]);
                 if (w_min == 0) continue;
 
-                coord.lb_scaled += static_cast<uint64_t>(clique.size() - 1) * w_min;
+                coord.oll_lb_scaled += static_cast<uint64_t>(clique.size() - 1) * w_min;
                 for (int b : clique) {
                     auto it = active_w.find(b);
                     it->second -= w_min;
@@ -2556,6 +2658,7 @@ int main(int argc, char** argv) {
                 }
                 if (d_orig > 0) {
                     dual_lb_orig += static_cast<uint64_t>(clique.size() - 1) * d_orig;
+                    coord.dual_orig_lb_scaled = std::max<uint64_t>(coord.dual_orig_lb_scaled, dual_lb_orig);
                     for (int b : clique) orig_used_w[b] += d_orig;
                     if (clique.size() == 2 && coord.dual_cores.size() < 512) {
                         coord.dual_cores.push_back({clique, d_orig});
@@ -2724,7 +2827,8 @@ int main(int argc, char** argv) {
         if (!coord.has_model || coord.optimal_by_bounds()) return false;
         bool all_unit = true;
         for (const auto& kv : active_w) if (kv.second != 1) { all_unit = false; break; }
-        uint64_t g_scaled = coord.gap_scaled();
+        if (!coord.oll_lb_valid) return false;
+        uint64_t g_scaled = coord.oll_gap_scaled();
         if (!all_unit || g_scaled == 0 || g_scaled > 32) return false;
 
         int gap_init = static_cast<int>(g_scaled);
@@ -2757,7 +2861,7 @@ int main(int argc, char** argv) {
         while (!coord.optimal_by_bounds()) {
             int used = static_cast<int>(CaDiCaL::GlassBox::conflicts(dual_solver) - c0);
             if (used >= conf_budget) break;
-            int k = static_cast<int>(coord.gap_scaled());
+            int k = static_cast<int>(coord.oll_gap_scaled());
             if (k <= 0) return true;
             if (k > res_tot.size()) break;
             int out_k = checked_tot_output(res_tot, dual_solver, dual_next_var, k);
@@ -2765,11 +2869,15 @@ int main(int argc, char** argv) {
             dual_solver.add(-out_k);
             dual_solver.add(0);
 
+            if (should_stop()) return false;
+            SignalTerminator sig_t;
+            dual_solver.connect_terminator(&sig_t);
             dual_solver.assume(loandra_act);
             dual_solver.limit("conflicts", std::max(500, conf_budget - used));
             ++sat_calls;
             int sres = dual_solver.solve();
             dual_solver.limit("conflicts", -1);
+            dual_solver.disconnect_terminator();
 
             if (sres == 20) return true;
             else if (sres == 10) {
@@ -2803,7 +2911,7 @@ int main(int argc, char** argv) {
         auto t_slice = std::chrono::steady_clock::now();
         uint64_t conf_start = CaDiCaL::GlassBox::conflicts(dual_solver);
 
-        while (!coord.optimal_by_bounds() && elapsed_sec(t_slice) < safety_wall) {
+        while (!should_stop() && !coord.optimal_by_bounds() && elapsed_sec(t_slice) < safety_wall) {
             int used_conf = static_cast<int>(CaDiCaL::GlassBox::conflicts(dual_solver) - conf_start);
             if (used_conf >= conf_budget) return;
 
@@ -2820,7 +2928,7 @@ int main(int argc, char** argv) {
                 return;
             }
 
-            if (cores_found >= 25 && tots.size() >= 15 && coord.gap_scaled() <= 24) {
+            if (coord.oll_lb_valid && cores_found >= 25 && tots.size() >= 15 && coord.oll_gap_scaled() <= 24) {
                 if (try_reversible_loandra(std::max(3000, conf_budget / 2))) {
                     coord.claim_optimum("loandra_res_ub", true, format_stats("loandra_res_ub").c_str());
                 }
@@ -2911,10 +3019,12 @@ int main(int argc, char** argv) {
 
                     if (!extracted_any_core) {
                         if (strat_thresh <= 1) {
-                            std::fprintf(stderr, "WARN [I3]: OLL SAT at strat=1 with lb=%llu < ub=%llu; halting dual safely.\n",
+                            std::fprintf(stderr, "WARN [I3/I4]: OLL SAT at strat=1 with lb=%llu < ub=%llu; invalidating OLL bound & halting dual.\n",
                                          static_cast<unsigned long long>(coord.real_lb_clamped()),
                                          static_cast<unsigned long long>(coord.ub));
+                            coord.oll_lb_valid = false;
                             dual_halted_safely = true;
+                            if (g_strict_mode) std::exit(2);
                             return;
                         }
                         lower_strat();
@@ -2974,6 +3084,7 @@ int main(int argc, char** argv) {
                         if (all_orig && core.size() >= 2 && core.size() <= 96 && coord.dual_cores.size() < 512) {
                             if (d_orig > 0) {
                                 dual_lb_orig += d_orig;
+                                coord.dual_orig_lb_scaled = std::max<uint64_t>(coord.dual_orig_lb_scaled, dual_lb_orig);
                                 for (int b : core) orig_used_w[b] += d_orig;
                             }
                             coord.dual_cores.push_back({core, d_orig});
@@ -2983,7 +3094,7 @@ int main(int argc, char** argv) {
                     if (core.size() == 1) {
                         int b = core[0];
                         uint64_t w = active_w[b];
-                        coord.lb_scaled += w;
+                        coord.oll_lb_scaled += w;
                         active_w.erase(b);
                         advance_if_totalizer(b, w);
                         dual_solver.add(b);
@@ -2994,7 +3105,7 @@ int main(int argc, char** argv) {
                         }
                         if (std::abs(b) <= wcnf.orig_vars) nuwls.import_fixed_lit(b);
                     } else {
-                        coord.lb_scaled += w_min;
+                        coord.oll_lb_scaled += w_min;
                         for (int b : core) {
                             auto it = active_w.find(b);
                             it->second -= w_min;
@@ -3036,7 +3147,7 @@ int main(int argc, char** argv) {
                                 }
 
                                 if (eres == 20) {
-                                    coord.lb_scaled += w_min;
+                                    coord.oll_lb_scaled += w_min;
                                     dual_solver.add(out_k);
                                     dual_solver.add(0);
                                     ++exhausted_steps;
@@ -3100,8 +3211,11 @@ int main(int argc, char** argv) {
         run_dual_oll_slice(init_dual_conf, 1.40);
     }
 
+    if (should_stop()) coord.emit_anytime_and_exit();
+
     int epoch = 0;
     while (!coord.optimal_by_bounds()) {
+        if (should_stop()) coord.emit_anytime_and_exit();
         ++epoch;
 
         bool avail[NUM_ARMS] = {
