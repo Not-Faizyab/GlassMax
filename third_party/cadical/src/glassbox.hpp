@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -9,17 +8,17 @@ namespace CaDiCaL {
 class Solver;
 
 enum class GlassPhase {
-    CORE_EXTRACT,
-    SAT_SEARCH
+    SAT_SEARCH,
+    CORE_EXTRACT
 };
 
-class GlassBox {
-public:
-    static void configure_maxsat(Solver& s, bool huge_formula);
+struct GlassBox {
+    static void configure_maxsat(Solver& s, bool allow_init_elim);
     static void set_phase(Solver& s, GlassPhase phase);
     static int trail_size(const Solver& s);
     static void bias_objective_variables(Solver& s, const std::vector<int>& obj_lits,
                                          const std::vector<uint64_t>& weights);
+    static void bump_core_literals(Solver& s, const std::vector<int>& core);
 };
 
 }  // namespace CaDiCaL

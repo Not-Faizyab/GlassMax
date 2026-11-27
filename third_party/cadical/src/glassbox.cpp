@@ -6,21 +6,20 @@
 
 namespace CaDiCaL {
 
-void GlassBox::configure_maxsat(Solver& s, bool heavy_formula) {
+void GlassBox::configure_maxsat(Solver& s, bool allow_init_elim) {
     Internal* in = s.internal;
     in->opts.walk = false;
     in->opts.lucky = false;
     in->opts.factor = false;
-    if (heavy_formula) {
-        in->opts.elim = false;
-        in->opts.probe = false;
-        in->opts.vivify = false;
-    }
+    in->opts.probe = false;
+    in->opts.vivify = false;
+    in->opts.elim = allow_init_elim;
 }
 
 void GlassBox::set_phase(Solver& s, GlassPhase phase) {
     Internal* in = s.internal;
     if (phase == GlassPhase::CORE_EXTRACT) {
+        in->opts.elim = false;
         in->opts.vivify = false;
         in->opts.probe = false;
     }
@@ -55,6 +54,21 @@ void GlassBox::bias_objective_variables(Solver& s, const std::vector<int>& obj_l
         int bumps = 1 + static_cast<int>(std::round(4.0 * std::sqrt(ratio)));
         for (int b = 0; b < bumps; ++b) {
             in->bump_variable_score(ilit);
+        }
+    }
+}
+
+void GlassBox::bump_core_literals(Solver& s, const std::vector<int>& core) {
+    Internal* in = s.internal;
+    if (core.empty() || core.size() > 16) return;
+    for (int elit : core) {
+        int ilit = s.external->internalize(elit);
+        if (!ilit) continue;
+        int idx = std::abs(ilit);
+        if (idx <= 0 || idx > in->max_var) continue;
+        in->bump_variable_score(ilit);
+        if (idx < static_cast<int>(in->phases.saved.size())) {
+            in->phases.saved[idx] = (ilit > 0) ? -1 : 1;
         }
     }
 }

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -355,7 +356,7 @@ int main(int argc, char** argv) {
     }
 
     WCNF wcnf = parse_wcnf(wcnf_path);
-    std::printf("c GlassMax v0.7 | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
+    std::printf("c GlassMax v0.8 | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
                 wcnf.orig_vars, wcnf.num_hard(), wcnf.soft_clauses.size(),
                 static_cast<unsigned long long>(wcnf.base_cost), elapsed_sec(t_start));
     std::fflush(stdout);
@@ -386,11 +387,20 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Lock out heavy inprocessing on formulas >= 250k hard lits or >= 80k vars so incremental OLL stays fast
-    bool heavy_formula = (wcnf.hard_lits.size() > 250000ULL) || (wcnf.orig_vars > 80000);
+    // Weight GCD normalization (exact scaling of soft weights)
+    uint64_t w_gcd = 0;
+    for (const auto& sc : wcnf.soft_clauses) {
+        w_gcd = (w_gcd == 0) ? sc.weight : std::gcd(w_gcd, sc.weight);
+        if (w_gcd == 1) break;
+    }
+    if (w_gcd == 0) w_gcd = 1;
+
+    // Two-stage inprocessing: allow bounded startup BVE on <= 1.5M hard lits (objective vars frozen)
+    bool allow_init_elim = (wcnf.hard_lits.size() <= 1500000ULL) && (wcnf.orig_vars <= 150000);
+    bool heavy_formula = (wcnf.hard_lits.size() > 350000ULL) || (wcnf.orig_vars > 80000);
 
     CaDiCaL::Solver solver;
-    CaDiCaL::GlassBox::configure_maxsat(solver, heavy_formula);
+    CaDiCaL::GlassBox::configure_maxsat(solver, allow_init_elim);
 
     int next_var = wcnf.orig_vars + 1;
 
@@ -403,38 +413,50 @@ int main(int argc, char** argv) {
         solver.add(0);
     }
 
-    // 3. Load soft clauses and record each soft clause's objective literal
-    uint64_t lb_offset = wcnf.base_cost;
+    // 3. Load soft clauses, normalize weights by w_gcd, and freeze objective variables
+    uint64_t lb_scaled = 0;
+    auto real_lb = [&]() -> uint64_t {
+        return wcnf.base_cost + lb_scaled * w_gcd;
+    };
+
     std::unordered_map<int, uint64_t> active_w;
     active_w.reserve(wcnf.soft_clauses.size() * 2 + 16);
     std::vector<int> soft_obj_lit;
     soft_obj_lit.reserve(wcnf.soft_clauses.size());
 
-    auto add_obj_lit = [&](int b, uint64_t w) {
-        if (w == 0) return;
+    auto add_obj_lit = [&](int b, uint64_t sw) {
+        if (sw == 0) return;
         auto opp = active_w.find(-b);
         if (opp != active_w.end()) {
-            uint64_t cancel = std::min(w, opp->second);
-            lb_offset += cancel;
-            w -= cancel;
+            uint64_t cancel = std::min(sw, opp->second);
+            lb_scaled += cancel;
+            sw -= cancel;
             opp->second -= cancel;
             if (opp->second == 0) active_w.erase(opp);
         }
-        if (w > 0) active_w[b] += w;
+        if (sw > 0) active_w[b] += sw;
     };
 
     for (const auto& sc : wcnf.soft_clauses) {
+        uint64_t sw = sc.weight / w_gcd;
         if (sc.lits.size() == 1) {
             int b = -sc.lits[0];
             soft_obj_lit.push_back(b);
-            add_obj_lit(b, sc.weight);
+            add_obj_lit(b, sw);
         } else {
             int r = next_var++;
             for (int l : sc.lits) solver.add(l);
             solver.add(r);
             solver.add(0);
             soft_obj_lit.push_back(r);
-            add_obj_lit(r, sc.weight);
+            add_obj_lit(r, sw);
+        }
+    }
+
+    // Freeze objective variables so Stage 1 BVE simplifies hard clauses without touching active assumptions
+    if (allow_init_elim) {
+        for (const auto& kv : active_w) {
+            solver.freeze(std::abs(kv.first));
         }
     }
 
@@ -460,29 +482,8 @@ int main(int argc, char** argv) {
         return m;
     };
 
-    // 4. Budgeted initial feasibility search on ALL partial MaxSAT formulas
-    if (!has_model && nh > 0) {
-        solver.limit("conflicts", heavy_formula ? 1200 : 2500);
-        int init_res = solver.solve();
-        solver.limit("conflicts", -1);
-        if (init_res == 20) {
-            std::printf("s UNSATISFIABLE\n");
-            return 0;
-        } else if (init_res == 10) {
-            auto m = extract_model();
-            uint64_t cost = 0;
-            if (wcnf.verify_and_eval(m, cost)) {
-                ub = cost;
-                best_model = std::move(m);
-                has_model = true;
-                std::printf("o %llu\n", static_cast<unsigned long long>(ub));
-                std::fflush(stdout);
-            }
-        }
-    }
-
-    // Clause-Aware Fast Trim-SAT (capped at 0.20s)
-    if (has_model && !active_w.empty() && !heavy_formula && ub > lb_offset) {
+    auto run_trim_sat = [&](double time_cap_sec, int max_cand, int conf_budget) {
+        if (!has_model || active_w.empty() || ub <= real_lb()) return;
         auto clause_sat_in_best = [&](size_t idx) -> bool {
             for (int lit : wcnf.soft_clauses[idx].lits) {
                 int v = std::abs(lit);
@@ -510,15 +511,15 @@ int main(int argc, char** argv) {
             }
         }
         std::sort(cand.begin(), cand.end(), std::greater<>());
-        if (cand.size() > 60) cand.resize(60);
+        if (static_cast<int>(cand.size()) > max_cand) cand.resize(static_cast<size_t>(max_cand));
 
         auto t_trim = std::chrono::steady_clock::now();
         for (const auto& [w, b] : cand) {
-            if (elapsed_sec(t_trim) > 0.20 || ub <= lb_offset) break;
+            if (elapsed_sec(t_trim) > time_cap_sec || ub <= real_lb()) break;
             if (locked_set.count(b)) continue;
             for (int l : locked) solver.assume(l);
             solver.assume(-b);
-            solver.limit("conflicts", 120);
+            solver.limit("conflicts", conf_budget);
             int tres = solver.solve();
             solver.limit("conflicts", -1);
             if (tres == 10) {
@@ -534,10 +535,35 @@ int main(int argc, char** argv) {
                 }
             }
         }
+    };
+
+    // 4. Stage 1: Budgeted initial feasibility solve (also triggers light startup BVE if allowed)
+    if (!has_model && nh > 0) {
+        solver.limit("conflicts", heavy_formula ? 1200 : 2500);
+        int init_res = solver.solve();
+        solver.limit("conflicts", -1);
+        if (init_res == 20) {
+            std::printf("s UNSATISFIABLE\n");
+            return 0;
+        } else if (init_res == 10) {
+            auto m = extract_model();
+            uint64_t cost = 0;
+            if (wcnf.verify_and_eval(m, cost)) {
+                ub = cost;
+                best_model = std::move(m);
+                has_model = true;
+                std::printf("o %llu\n", static_cast<unsigned long long>(ub));
+                std::fflush(stdout);
+            }
+        }
     }
 
-    // Lock out heavy inprocessing before OLL core extraction starts
+    // Lock out heavy inprocessing permanently before incremental probing / Trim-SAT / OLL
     CaDiCaL::GlassBox::set_phase(solver, CaDiCaL::GlassPhase::CORE_EXTRACT);
+
+    if (!heavy_formula) {
+        run_trim_sat(0.18, 60, 100);
+    }
 
     std::vector<Totalizer> tots;
     std::unordered_map<int, TotRef> tot_owner;
@@ -558,11 +584,11 @@ int main(int argc, char** argv) {
     };
 
     auto harden_above_gap = [&]() {
-        if (!has_model || ub < lb_offset) return;
-        uint64_t gap = ub - lb_offset;
+        if (!has_model || ub < real_lb()) return;
+        uint64_t gap_scaled = (ub - real_lb()) / w_gcd;
         std::vector<int> to_harden;
         for (const auto& kv : active_w) {
-            if (kv.second > gap) to_harden.push_back(kv.first);
+            if (kv.second > gap_scaled) to_harden.push_back(kv.first);
         }
         for (int b : to_harden) {
             auto it = active_w.find(b);
@@ -576,7 +602,7 @@ int main(int argc, char** argv) {
 
     harden_above_gap();
 
-    // 5. Intrinsic AtMost1 (mutex) + Sign-Exact Free-Unit & Backbone Core Harvesting
+    // 5. Sign-Exact Free-Unit, AtMost1 Mutex, and Backbone Core Harvesting
     std::unordered_map<int, std::unordered_set<int>> mutex_adj;
     if (!active_w.empty()) {
         auto t_probe = std::chrono::steady_clock::now();
@@ -626,7 +652,7 @@ int main(int argc, char** argv) {
             int sprop = solver.propagate();
             solver.reset_assumptions();
             if (sprop == 20) {
-                lb_offset += it->second;
+                lb_scaled += it->second;
                 active_w.erase(it);
                 solver.add(b);
                 solver.add(0);
@@ -634,8 +660,8 @@ int main(int argc, char** argv) {
             }
         }
 
-        // C. Fast 60-conflict backbone check when compact (nh <= 50k, active <= 250)
-        if (nh <= 50000 && active_w.size() <= 250 && (!has_model || lb_offset < ub)) {
+        // C. Fast 60-conflict backbone check when compact
+        if (nh <= 50000 && active_w.size() <= 250 && (!has_model || real_lb() < ub)) {
             std::vector<int> bb_lits;
             bb_lits.reserve(active_w.size());
             for (const auto& kv : active_w) bb_lits.push_back(kv.first);
@@ -643,7 +669,7 @@ int main(int argc, char** argv) {
                 return active_w[a] > active_w[b];
             });
             for (int b : bb_lits) {
-                if (elapsed_sec(t_probe) > 0.30 || (has_model && lb_offset >= ub)) break;
+                if (elapsed_sec(t_probe) > 0.28 || (has_model && real_lb() >= ub)) break;
                 auto it = active_w.find(b);
                 if (it == active_w.end()) continue;
                 solver.assume(-b);
@@ -651,7 +677,7 @@ int main(int argc, char** argv) {
                 int bres = solver.solve();
                 solver.limit("conflicts", -1);
                 if (bres == 20) {
-                    lb_offset += it->second;
+                    lb_scaled += it->second;
                     active_w.erase(it);
                     solver.add(b);
                     solver.add(0);
@@ -672,7 +698,7 @@ int main(int argc, char** argv) {
         harden_above_gap();
     }
 
-    if (has_model && lb_offset >= ub) {
+    if (has_model && real_lb() >= ub) {
         std::printf("c stats mode=preproc sat_calls=0 cores=0 forced=%llu hard_u=%llu t=%.3fs\n",
                     static_cast<unsigned long long>(forced_units),
                     static_cast<unsigned long long>(hardened_units),
@@ -694,13 +720,18 @@ int main(int argc, char** argv) {
         return true;
     };
 
-    // 6. Fast Core Trimming + Wall-Clock-Capped Minimization (<=15ms/core)
+    // 6. Shuffled Core Trimming + Chunked Deletion Minimization (handles cores up to sz=128 within 25ms)
+    std::mt19937 trim_rng(20270801U);
     auto minimize_core = [&](std::vector<int>& core) {
         if (!use_min || core.size() <= 1) return;
         auto t_min = std::chrono::steady_clock::now();
 
+        // Phase A: Reversed + Shuffled Core Trimming
         int trim_budget = heavy_formula ? 40 : 120;
-        for (int tr = 0; tr < 3 && core.size() > 1 && elapsed_sec(t_min) < 0.010; ++tr) {
+        for (int tr = 0; tr < 4 && core.size() > 1 && elapsed_sec(t_min) < 0.012; ++tr) {
+            if (tr == 0) std::reverse(core.begin(), core.end());
+            else std::shuffle(core.begin(), core.end(), trim_rng);
+
             for (int b : core) solver.assume(-b);
             solver.limit("conflicts", trim_budget);
             int tres = solver.solve();
@@ -715,30 +746,64 @@ int main(int argc, char** argv) {
                     core.clear();
                     return;
                 }
-                if (shrunk.size() == core.size()) break;
+                bool improved = (shrunk.size() < core.size());
                 core = std::move(shrunk);
+                if (!improved && tr >= 1) break;
             } else {
                 break;
             }
         }
 
-        if (core.size() <= 2 || core.size() > 32) {
+        if (core.size() <= 2 || core.size() > 128) {
             std::sort(core.begin(), core.end());
             return;
         }
 
+        // Sort ascending by weight so lightest literals are tested for removal first (maximizes w_min)
         std::sort(core.begin(), core.end(), [&](int a, int b) {
             uint64_t wa = active_w.count(a) ? active_w[a] : 0;
             uint64_t wb = active_w.count(b) ? active_w[b] : 0;
             return (wa != wb) ? (wa < wb) : (a < b);
         });
 
+        // Phase B: Chunked deletion for medium/large cores (sz 21..128)
+        int conf_budget = heavy_formula ? 25 : 60;
+        if (core.size() > 20) {
+            size_t chunk = std::max<size_t>(4, core.size() / 8);
+            size_t pos = 0;
+            while (pos < core.size() && core.size() > 12 && elapsed_sec(t_min) < 0.020) {
+                size_t end = std::min(core.size(), pos + chunk);
+                for (size_t j = 0; j < core.size(); ++j) {
+                    if (j < pos || j >= end) solver.assume(-core[j]);
+                }
+                solver.limit("conflicts", conf_budget);
+                int mres = solver.solve();
+                solver.limit("conflicts", -1);
+                if (mres == 20) {
+                    std::vector<int> shrunk;
+                    shrunk.reserve(core.size() - (end - pos));
+                    for (size_t j = 0; j < core.size(); ++j) {
+                        if ((j < pos || j >= end) && solver.failed(-core[j])) {
+                            shrunk.push_back(core[j]);
+                        }
+                    }
+                    if (shrunk.empty()) {
+                        core.clear();
+                        return;
+                    }
+                    core = std::move(shrunk);
+                    chunk = std::max<size_t>(2, core.size() / 8);
+                } else {
+                    pos = end;
+                }
+            }
+        }
+
+        // Phase C: 1-by-1 deletion on compact residual core
         size_t i = 0;
         int attempts = 0;
-        int max_attempts = heavy_formula ? 8 : 16;
-        int conf_budget = heavy_formula ? 20 : 50;
-
-        while (i < core.size() && core.size() > 2 && attempts < max_attempts && elapsed_sec(t_min) < 0.015) {
+        int max_attempts = heavy_formula ? 10 : 20;
+        while (i < core.size() && core.size() > 2 && attempts < max_attempts && elapsed_sec(t_min) < 0.025) {
             ++attempts;
             for (size_t j = 0; j < core.size(); ++j) {
                 if (j != i) solver.assume(-core[j]);
@@ -775,7 +840,7 @@ int main(int argc, char** argv) {
     uint64_t amo_cores = 0;
 
     auto print_done = [&](const char* mode) {
-        std::printf("c stats mode=%s sat_calls=%llu cores=%llu exhaust=%llu amo=%llu forced=%llu hard_u=%llu tot=%zu t=%.3fs\n",
+        std::printf("c stats mode=%s sat_calls=%llu cores=%llu exhaust=%llu amo=%llu forced=%llu hard_u=%llu tot=%zu gcd=%llu t=%.3fs\n",
                     mode,
                     static_cast<unsigned long long>(sat_calls),
                     static_cast<unsigned long long>(cores_found),
@@ -783,7 +848,7 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(amo_cores),
                     static_cast<unsigned long long>(forced_units),
                     static_cast<unsigned long long>(hardened_units),
-                    tots.size(), elapsed_sec(t_start));
+                    tots.size(), static_cast<unsigned long long>(w_gcd), elapsed_sec(t_start));
         std::printf("s OPTIMUM FOUND\n");
         print_model(best_model, wcnf.orig_vars);
     };
@@ -802,11 +867,11 @@ int main(int argc, char** argv) {
         }
     };
 
-    // 7. Hybrid Core-Guided OLL + Core Exhaustion + Tight Loandra Residual Switch
+    // 7. Hybrid Core-Guided OLL + Exact Exhaustion + Tight Loandra Residual Switch
     while (true) {
         harden_above_gap();
 
-        if (has_model && lb_offset >= ub) {
+        if (has_model && real_lb() >= ub) {
             print_done("oll");
             return 0;
         }
@@ -827,15 +892,15 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        // Tight Loandra Residual Switch: only when gap <= 10 and residual literals <= 350
+        // Tight Loandra Residual Switch: unit scaled weights, gap <= 12, compact residual set
         bool all_unit = true;
         for (const auto& kv : active_w) {
             if (kv.second != 1) { all_unit = false; break; }
         }
-        if (has_model && all_unit && ub > lb_offset &&
-            (ub - lb_offset) <= 10 && active_w.size() <= 350 &&
+        if (has_model && all_unit && ub > real_lb() &&
+            ((ub - real_lb()) / w_gcd) <= 12 && active_w.size() <= 350 &&
             (cores_found >= 40 && tots.size() >= 30)) {
-            int gap_init = static_cast<int>(ub - lb_offset);
+            int gap_init = static_cast<int>((ub - real_lb()) / w_gcd);
             std::vector<int> res_lits;
             res_lits.reserve(active_w.size() * 2);
             std::unordered_set<int> res_seen;
@@ -858,13 +923,13 @@ int main(int argc, char** argv) {
                 if (trace) {
                     std::fprintf(stderr, "[t=%.3f] LOANDRA_SWITCH gap=%d res_lits=%zu tots=%zu lb=%llu ub=%llu\n",
                                  elapsed_sec(t_start), gap_init, res_lits.size(), tots.size(),
-                                 static_cast<unsigned long long>(lb_offset), static_cast<unsigned long long>(ub));
+                                 static_cast<unsigned long long>(real_lb()), static_cast<unsigned long long>(ub));
                 }
                 std::sort(res_lits.begin(), res_lits.end());
                 Totalizer res_tot(res_lits);
 
-                while (ub > lb_offset) {
-                    int k = static_cast<int>(ub - lb_offset);
+                while (ub > real_lb()) {
+                    int k = static_cast<int>((ub - real_lb()) / w_gcd);
                     int out_k = res_tot.get_output(solver, next_var, k);
                     solver.add(-out_k);
                     solver.add(0);
@@ -904,7 +969,15 @@ int main(int argc, char** argv) {
             lower_strat();
             continue;
         }
-        std::sort(stratum.begin(), stratum.end());
+        // Order original soft literals BEFORE Totalizer outputs, descending weight, to prevent core snowballs
+        std::sort(stratum.begin(), stratum.end(), [&](int a, int b) {
+            bool ta = (tot_owner.find(a) != tot_owner.end());
+            bool tb = (tot_owner.find(b) != tot_owner.end());
+            if (ta != tb) return !ta;
+            uint64_t wa = active_w[a], wb = active_w[b];
+            if (wa != wb) return wa > wb;
+            return a < b;
+        });
 
         std::unordered_set<int> excluded;
         bool extracted_any_core = false;
@@ -929,7 +1002,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[t=%.3f] call=%llu dt=%.3fs res=%d assump=%zu lb=%llu ub=%llu active=%zu tots=%zu strat=%llu\n",
                              elapsed_sec(t_start), static_cast<unsigned long long>(sat_calls),
                              elapsed_sec(t_start) - t_call, res, round_assump.size(),
-                             static_cast<unsigned long long>(lb_offset),
+                             static_cast<unsigned long long>(real_lb()),
                              has_model ? static_cast<unsigned long long>(ub) : 0ULL,
                              active_w.size(), tots.size(), static_cast<unsigned long long>(strat_thresh));
             }
@@ -947,10 +1020,13 @@ int main(int argc, char** argv) {
                     has_model = true;
                     std::printf("o %llu\n", static_cast<unsigned long long>(ub));
                     std::fflush(stdout);
+                    if (!heavy_formula && ub > real_lb()) {
+                        run_trim_sat(0.012, 15, 30);
+                    }
                     harden_above_gap();
                 }
 
-                if (has_model && lb_offset >= ub) {
+                if (has_model && real_lb() >= ub) {
                     print_done("oll");
                     return 0;
                 }
@@ -981,6 +1057,8 @@ int main(int argc, char** argv) {
                     return 0;
                 }
 
+                CaDiCaL::GlassBox::bump_core_literals(solver, core);
+
                 ++cores_found;
                 extracted_any_core = true;
                 for (int b : core) excluded.insert(b);
@@ -993,7 +1071,7 @@ int main(int argc, char** argv) {
                 if (core.size() == 1) {
                     int b = core[0];
                     uint64_t w = active_w[b];
-                    lb_offset += w;
+                    lb_scaled += w;
                     active_w.erase(b);
                     advance_if_totalizer(b, w);
                     solver.add(b);
@@ -1005,7 +1083,7 @@ int main(int argc, char** argv) {
                         if (wb < w_min) w_min = wb;
                     }
 
-                    lb_offset += w_min;
+                    lb_scaled += w_min;
 
                     for (int b : core) {
                         auto it = active_w.find(b);
@@ -1022,11 +1100,13 @@ int main(int argc, char** argv) {
                         size_t new_tid = tots.size();
                         tots.emplace_back(core);
 
+                        // RC2 Core Exhaustion with leak-free propagate() + wall-capped conflict probe
+                        auto t_ex = std::chrono::steady_clock::now();
                         int bound = 2;
-                        int exhaust_budget = heavy_formula ? 40 : 120;
+                        int exhaust_budget = heavy_formula ? 0 : 60;
                         while (bound <= tots[new_tid].size()) {
                             int out_k = tots[new_tid].get_output(solver, next_var, bound);
-                            if (!use_exhaust || heavy_formula) {
+                            if (!use_exhaust) {
                                 active_w[out_k] += w_min;
                                 tot_owner[out_k] = {new_tid, bound};
                                 break;
@@ -1034,7 +1114,9 @@ int main(int argc, char** argv) {
 
                             solver.assume(-out_k);
                             int eres = solver.propagate();
-                            if (eres != 20) {
+                            solver.reset_assumptions();
+
+                            if (eres != 20 && exhaust_budget > 0 && elapsed_sec(t_ex) < 0.010) {
                                 solver.assume(-out_k);
                                 solver.limit("conflicts", exhaust_budget);
                                 eres = solver.solve();
@@ -1042,12 +1124,12 @@ int main(int argc, char** argv) {
                             }
 
                             if (eres == 20) {
-                                lb_offset += w_min;
+                                lb_scaled += w_min;
                                 solver.add(out_k);
                                 solver.add(0);
                                 ++exhausted_steps;
                                 ++bound;
-                                if (has_model && lb_offset >= ub) break;
+                                if (has_model && real_lb() >= ub) break;
                             } else {
                                 if (eres == 10) {
                                     auto m = extract_model();
@@ -1070,7 +1152,7 @@ int main(int argc, char** argv) {
 
                 harden_above_gap();
 
-                if (has_model && lb_offset >= ub) {
+                if (has_model && real_lb() >= ub) {
                     print_done("oll");
                     return 0;
                 }

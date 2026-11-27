@@ -1,93 +1,97 @@
 #pragma once
 
 #include <algorithm>
-#include <memory>
 #include <vector>
-
 #include "cadical.hpp"
 
 namespace glassmax {
 
-struct TotNode {
-    std::unique_ptr<TotNode> left;
-    std::unique_ptr<TotNode> right;
-    std::vector<int> out;
-    int size = 0;
-    int encoded_ub = 0;
+class Totalizer {
+public:
+    explicit Totalizer(const std::vector<int>& lits) : total_size_(static_cast<int>(lits.size())) {
+        if (lits.empty()) return;
+        nodes_.reserve(lits.size() * 2);
+        root_ = build_tree(lits, 0, total_size_);
+    }
 
-    void ensure_bound(CaDiCaL::Solver& solver, int& next_var, int target_ub) {
-        int cap = std::min(target_ub, size);
-        if (cap <= encoded_ub) return;
+    int size() const { return total_size_; }
 
-        left->ensure_bound(solver, next_var, cap);
-        right->ensure_bound(solver, next_var, cap);
+    // Lazily encodes sum(lits) >= bound_1idx and returns the corresponding output literal.
+    int get_output(CaDiCaL::Solver& solver, int& next_var, int bound_1idx) {
+        if (bound_1idx < 1) bound_1idx = 1;
+        if (bound_1idx > total_size_) bound_1idx = total_size_;
+        ensure(solver, next_var, root_, bound_1idx);
+        return nodes_[root_].out[static_cast<size_t>(bound_1idx - 1)];
+    }
 
-        for (int k = encoded_ub + 1; k <= cap; ++k) {
-            int v = next_var++;
-            out.push_back(v);
-            if (k >= 2) {
-                solver.add(-out[k - 1]);
-                solver.add(out[k - 2]);
+private:
+    struct Node {
+        int left = -1;
+        int right = -1;
+        int size = 0;
+        int encoded = 0;
+        std::vector<int> out;
+    };
+
+    int total_size_ = 0;
+    int root_ = -1;
+    std::vector<Node> nodes_;
+
+    int build_tree(const std::vector<int>& lits, int l, int r) {
+        int id = static_cast<int>(nodes_.size());
+        nodes_.push_back(Node{});
+        if (r - l == 1) {
+            nodes_[id].size = 1;
+            nodes_[id].encoded = 1;
+            nodes_[id].out.push_back(lits[static_cast<size_t>(l)]);
+            return id;
+        }
+        int mid = l + (r - l) / 2;
+        int lid = build_tree(lits, l, mid);
+        int rid = build_tree(lits, mid, r);
+        nodes_[id].left = lid;
+        nodes_[id].right = rid;
+        nodes_[id].size = r - l;
+        return id;
+    }
+
+    void ensure(CaDiCaL::Solver& solver, int& next_var, int uid, int target) {
+        Node& u = nodes_[static_cast<size_t>(uid)];
+        if (u.encoded >= target) return;
+
+        int lid = u.left;
+        int rid = u.right;
+        int lsize = nodes_[static_cast<size_t>(lid)].size;
+        int rsize = nodes_[static_cast<size_t>(rid)].size;
+
+        ensure(solver, next_var, lid, std::min(lsize, target));
+        ensure(solver, next_var, rid, std::min(rsize, target));
+
+        while (static_cast<int>(u.out.size()) < target) {
+            u.out.push_back(next_var++);
+        }
+
+        const auto& lout = nodes_[static_cast<size_t>(lid)].out;
+        const auto& rout = nodes_[static_cast<size_t>(rid)].out;
+
+        for (int s = u.encoded + 1; s <= target; ++s) {
+            int out_s = u.out[static_cast<size_t>(s - 1)];
+            if (s >= 2) {
+                solver.add(-out_s);
+                solver.add(u.out[static_cast<size_t>(s - 2)]);
+                solver.add(0);
+            }
+            int i_min = std::max(0, s - rsize);
+            int i_max = std::min(s, lsize);
+            for (int i = i_min; i <= i_max; ++i) {
+                int j = s - i;
+                if (i > 0) solver.add(-lout[static_cast<size_t>(i - 1)]);
+                if (j > 0) solver.add(-rout[static_cast<size_t>(j - 1)]);
+                solver.add(out_s);
                 solver.add(0);
             }
         }
-
-        int nl = std::min(left->size, cap);
-        int nr = std::min(right->size, cap);
-
-        for (int i = 0; i <= nl; ++i) {
-            for (int j = 0; j <= nr; ++j) {
-                int s = i + j;
-                if (s <= encoded_ub || s > cap) continue;
-                if (i == 0) {
-                    solver.add(-right->out[j - 1]);
-                    solver.add(out[s - 1]);
-                    solver.add(0);
-                } else if (j == 0) {
-                    solver.add(-left->out[i - 1]);
-                    solver.add(out[s - 1]);
-                    solver.add(0);
-                } else {
-                    solver.add(-left->out[i - 1]);
-                    solver.add(-right->out[j - 1]);
-                    solver.add(out[s - 1]);
-                    solver.add(0);
-                }
-            }
-        }
-
-        encoded_ub = cap;
-    }
-};
-
-struct Totalizer {
-    std::unique_ptr<TotNode> root;
-
-    static std::unique_ptr<TotNode> build_node(const std::vector<int>& lits, size_t lo, size_t hi) {
-        auto node = std::make_unique<TotNode>();
-        if (hi - lo == 1) {
-            node->out.push_back(lits[lo]);
-            node->size = 1;
-            node->encoded_ub = 1;
-            return node;
-        }
-        size_t mid = lo + (hi - lo) / 2;
-        node->left = build_node(lits, lo, mid);
-        node->right = build_node(lits, mid, hi);
-        node->size = node->left->size + node->right->size;
-        node->encoded_ub = 0;
-        return node;
-    }
-
-    explicit Totalizer(const std::vector<int>& core_lits) {
-        root = build_node(core_lits, 0, core_lits.size());
-    }
-
-    int size() const { return root->size; }
-
-    int get_output(CaDiCaL::Solver& solver, int& next_var, int bound_1idx) {
-        root->ensure_bound(solver, next_var, bound_1idx);
-        return root->out[bound_1idx - 1];
+        u.encoded = target;
     }
 };
 
