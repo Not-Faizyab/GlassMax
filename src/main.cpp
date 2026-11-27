@@ -43,27 +43,38 @@ static void print_model(const std::vector<int8_t>& model, int orig_vars) {
     std::fflush(stdout);
 }
 
-// Exact Per-Clause Dist-Weighting NuWLS Local Search with O(1) good_vars BMS & Stagnation Early-Exit
+// Exact Per-Clause Dist-Weighting NuWLS Local Search with Lazy Init, O(1) good_vars BMS & Stagnation Exit
 struct NuWLSEngine {
     const WCNF& wcnf;
+    uint64_t w_gcd = 1;
     int n = 0;
     size_t nh = 0;
     size_t ns = 0;
+    bool built = false;
     bool ready = false;
 
     std::vector<std::vector<size_t>> h_pos, h_neg;
     std::vector<std::vector<size_t>> s_pos, s_neg;
     std::vector<uint8_t> h_taut, s_taut;
     std::vector<int64_t> base_soft_w;
-    int64_t h_init_w = 150;
-    int64_t h_inc_w = 100;
+    int64_t h_init_w = 130;
+    int64_t h_inc_w = 90;
 
-    NuWLSEngine(const WCNF& w, uint64_t w_gcd) : wcnf(w) {
+    NuWLSEngine(const WCNF& w, uint64_t gcd) : wcnf(w), w_gcd(gcd) {
         n = wcnf.orig_vars;
         nh = wcnf.num_hard();
         ns = wcnf.soft_clauses.size();
-        if (n <= 0 || ns == 0) return;
-        if (n > 250000 || (wcnf.hard_lits.size() + ns * 3) > 3000000) return;
+    }
+
+    bool eligible() const {
+        if (n <= 0 || ns == 0) return false;
+        return (n <= 120000) && ((wcnf.hard_lits.size() + ns * 3) <= 1200000ULL);
+    }
+
+    void ensure_built() {
+        if (built) return;
+        built = true;
+        if (!eligible()) return;
 
         h_pos.resize(static_cast<size_t>(n) + 1);
         h_neg.resize(static_cast<size_t>(n) + 1);
@@ -72,7 +83,6 @@ struct NuWLSEngine {
         h_taut.assign(nh, 0);
         s_taut.assign(ns, 0);
 
-        // Build deduplicated hard incidence lists (skipping tautologies)
         std::vector<int8_t> seen(static_cast<size_t>(n) + 1, 0);
         std::vector<int> touched;
         touched.reserve(64);
@@ -99,7 +109,6 @@ struct NuWLSEngine {
             for (int v : touched) seen[v] = 0;
         }
 
-        // Normalize soft weights around avg = 100 so hard tunneling barrier (150) is balanced
         long double sum_w = 0.0L;
         for (size_t i = 0; i < ns; ++i) {
             sum_w += static_cast<long double>(std::max<uint64_t>(1, wcnf.soft_clauses[i].weight / w_gcd));
@@ -131,14 +140,14 @@ struct NuWLSEngine {
             }
             for (int v : touched) seen[v] = 0;
         }
-
         ready = true;
     }
 
     void search(uint64_t& ub, bool& has_model, std::vector<int8_t>& best_model,
                 double max_time_sec, double stag_cap_sec, int max_restarts, uint64_t seed) {
-        if (!ready) return;
         if (nh > 0 && !has_model) return;
+        ensure_built();
+        if (!ready) return;
 
         auto t0 = std::chrono::steady_clock::now();
         auto t_last_imp = t0;
@@ -230,7 +239,7 @@ struct NuWLSEngine {
             if (has_model && static_cast<int>(best_model.size()) > n) {
                 val = best_model;
                 if (restart > 0) {
-                    int kflips = std::max(1, std::min(16, n / 60));
+                    int kflips = std::max(1, std::min(14, n / 60));
                     for (int k = 0; k < kflips; ++k) {
                         int v = 1 + static_cast<int>(rng() % static_cast<uint64_t>(n));
                         val[v] ^= 1;
@@ -247,7 +256,6 @@ struct NuWLSEngine {
                 for (int v = 1; v <= n; ++v) val[v] = static_cast<int8_t>(rng() & 1ULL);
             }
 
-            // Initialize exact sat counts and scores using deduplicated incidence lists
             for (int v = 1; v <= n; ++v) {
                 const auto& h_true = (val[v] == 1) ? h_pos[v] : h_neg[v];
                 for (size_t ci : h_true) {
@@ -310,7 +318,7 @@ struct NuWLSEngine {
 
             auto flip_var = [&](int v, uint32_t step) {
                 bool was_one = (val[v] == 1);
-                val[v] ^= 1;  // Flip FIRST so post-flip truth values are exact!
+                val[v] ^= 1;
                 last_flip[v] = step;
 
                 const auto& h_lose = was_one ? h_pos[v] : h_neg[v];
@@ -432,7 +440,6 @@ struct NuWLSEngine {
 
                 int chosen_v = -1;
 
-                // 1. O(1) BMS over good_vars (score > 0)
                 if (!good_vars.empty()) {
                     size_t gsz = good_vars.size();
                     size_t samples = std::min<size_t>(gsz, 45);
@@ -458,7 +465,6 @@ struct NuWLSEngine {
                     }
                     if (best_safe_v != -1) chosen_v = best_safe_v;
                 } else {
-                    // 2. Local Minimum -> NuWLS Dist-Weighting per-clause bump
                     if (!unsat_h.empty()) {
                         for (size_t ci : unsat_h) {
                             if (h_w[ci] < 100000000LL) {
@@ -489,7 +495,6 @@ struct NuWLSEngine {
                             }
                         }
                     } else {
-                        // Feasible local minimum: bump falsified soft clauses to tunnel over hard barrier
                         size_t bcnt = std::min<size_t>(20, unsat_s.size());
                         for (size_t k = 0; k < bcnt; ++k) {
                             size_t ci = (unsat_s.size() <= 20) ? unsat_s[k] : unsat_s[rng() % unsat_s.size()];
@@ -715,25 +720,25 @@ int main(int argc, char** argv) {
     bool use_min = true;
     bool use_amo = true;
     bool use_exhaust = true;
-    bool use_polosat = true;
+    bool use_beaver = true;
     bool trace = false;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--no-min") == 0) use_min = false;
         else if (std::strcmp(argv[i], "--no-amo") == 0) use_amo = false;
         else if (std::strcmp(argv[i], "--no-exhaust") == 0) use_exhaust = false;
-        else if (std::strcmp(argv[i], "--no-polosat") == 0) use_polosat = false;
+        else if (std::strcmp(argv[i], "--no-beaver") == 0) use_beaver = false;
         else if (std::strcmp(argv[i], "--trace") == 0) trace = true;
         else if (argv[i][0] != '-') wcnf_path = argv[i];
     }
 
     if (wcnf_path.empty()) {
-        std::fprintf(stderr, "Usage: %s [--no-min] [--no-amo] [--no-exhaust] [--no-polosat] [--trace] <instance.wcnf[.gz|.xz]>\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s [--no-min] [--no-amo] [--no-exhaust] [--no-beaver] [--trace] <instance.wcnf[.gz|.xz]>\n", argv[0]);
         return 1;
     }
 
     WCNF wcnf = parse_wcnf(wcnf_path);
-    std::printf("c GlassMax v1.2 | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
+    std::printf("c GlassMax v1.3 | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
                 wcnf.orig_vars, wcnf.num_hard(), wcnf.soft_clauses.size(),
                 static_cast<unsigned long long>(wcnf.base_cost), elapsed_sec(t_start));
     std::fflush(stdout);
@@ -754,11 +759,12 @@ int main(int argc, char** argv) {
     uint64_t ub = std::numeric_limits<uint64_t>::max();
     std::vector<int8_t> best_model;
 
+    // Lazy engine (zero allocation/build cost until actually called after INITSAT!)
     NuWLSEngine nuwls(wcnf, w_gcd);
 
     // 1. Pure MaxSAT (hard == 0): Exact NuWLS seed + 64-bit Bitboard BnB
     if (wcnf.num_hard() == 0) {
-        nuwls.search(ub, has_model, best_model, 0.25, 0.08, 8, 20271201ULL);
+        nuwls.search(ub, has_model, best_model, 0.25, 0.08, 8, 20271301ULL);
         if (wcnf.orig_vars <= 64) {
             if (!has_model || ub > wcnf.base_cost) {
                 solve_bitboard_bnb(wcnf, ub, has_model, best_model);
@@ -769,7 +775,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    bool allow_init_elim = (wcnf.hard_lits.size() <= 1500000ULL) && (wcnf.orig_vars <= 150000);
+    bool allow_init_elim = (wcnf.hard_lits.size() <= 1200000ULL) && (wcnf.orig_vars <= 120000);
     bool heavy_formula = (wcnf.hard_lits.size() > 350000ULL) || (wcnf.orig_vars > 80000);
 
     CaDiCaL::Solver solver;
@@ -786,7 +792,7 @@ int main(int argc, char** argv) {
         solver.add(0);
     }
 
-    // 3. Load soft clauses, normalize weights by w_gcd, and freeze objective variables
+    // 3. Load soft clauses, map objective literals back to soft clauses, normalize weights by w_gcd
     uint64_t lb_scaled = 0;
     auto real_lb = [&]() -> uint64_t {
         return wcnf.base_cost + lb_scaled * w_gcd;
@@ -796,6 +802,8 @@ int main(int argc, char** argv) {
     active_w.reserve(wcnf.soft_clauses.size() * 2 + 16);
     std::vector<int> soft_obj_lit;
     soft_obj_lit.reserve(wcnf.soft_clauses.size());
+    std::unordered_map<int, std::vector<size_t>> lit_to_softs;
+    lit_to_softs.reserve(wcnf.soft_clauses.size() * 2 + 16);
 
     auto add_obj_lit = [&](int b, uint64_t sw) {
         if (sw == 0) return;
@@ -810,11 +818,13 @@ int main(int argc, char** argv) {
         if (sw > 0) active_w[b] += sw;
     };
 
-    for (const auto& sc : wcnf.soft_clauses) {
+    for (size_t i = 0; i < wcnf.soft_clauses.size(); ++i) {
+        const auto& sc = wcnf.soft_clauses[i];
         uint64_t sw = sc.weight / w_gcd;
         if (sc.lits.size() == 1) {
             int b = -sc.lits[0];
             soft_obj_lit.push_back(b);
+            lit_to_softs[b].push_back(i);
             add_obj_lit(b, sw);
         } else {
             int r = next_var++;
@@ -822,6 +832,7 @@ int main(int argc, char** argv) {
             solver.add(r);
             solver.add(0);
             soft_obj_lit.push_back(r);
+            lit_to_softs[r].push_back(i);
             add_obj_lit(r, sw);
         }
     }
@@ -832,6 +843,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Soft phase & EVSIDS hint (writes to phases.saved, NEVER locks phases.forced before INITSAT!)
     {
         std::vector<int> obj_lits;
         std::vector<uint64_t> obj_wts;
@@ -844,17 +856,6 @@ int main(int argc, char** argv) {
         CaDiCaL::GlassBox::bias_objective_variables(solver, obj_lits, obj_wts);
     }
 
-    // True TORC polarity heuristic: non-objective vars -> best_model, ALL objective lits -> satisfied (-b)
-    auto apply_torc_polarities = [&]() {
-        if (!has_model) return;
-        for (int v = 1; v <= wcnf.orig_vars; ++v) {
-            solver.phase(best_model[v] == 1 ? v : -v);
-        }
-        for (const auto& kv : active_w) {
-            solver.phase(-kv.first);
-        }
-    };
-
     auto extract_model = [&]() -> std::vector<int8_t> {
         std::vector<int8_t> m(static_cast<size_t>(wcnf.orig_vars) + 1, 0);
         int svars = solver.vars();
@@ -864,21 +865,31 @@ int main(int argc, char** argv) {
         return m;
     };
 
-    auto clause_sat_in_model = [&](size_t idx, const std::vector<int8_t>& m) -> bool {
-        for (int lit : wcnf.soft_clauses[idx].lits) {
-            int v = std::abs(lit);
-            if (v <= wcnf.orig_vars) {
-                bool tv = (lit > 0) ? (m[v] == 1) : (m[v] == 0);
-                if (tv) return true;
-            }
+    auto lit_satisfied_in_model = [&](int b, const std::vector<int8_t>& m) -> bool {
+        // Returns true iff objective literal b can be set to FALSE (all associated soft clauses satisfied)
+        if (std::abs(b) <= wcnf.orig_vars) {
+            int v = std::abs(b);
+            return (b > 0) ? (m[v] == 0) : (m[v] == 1);
         }
-        return false;
+        auto it = lit_to_softs.find(b);
+        if (it == lit_to_softs.end()) return false;
+        for (size_t idx : it->second) {
+            bool cl_sat = false;
+            for (int lit : wcnf.soft_clauses[idx].lits) {
+                int v = std::abs(lit);
+                if (v <= wcnf.orig_vars && ((lit > 0 && m[v] == 1) || (lit < 0 && m[v] == 0))) {
+                    cl_sat = true;
+                    break;
+                }
+            }
+            if (!cl_sat) return false;
+        }
+        return true;
     };
 
-    // 4. Stage 1: INITSAT feasibility solve (zero soft assumptions -> clean feasible model)
+    // 4. Stage 1: Clean Unbiased INITSAT (zero forced phases -> instant feasible model!)
     if (!has_model && nh > 0) {
-        for (const auto& kv : active_w) solver.phase(-kv.first);
-        solver.limit("conflicts", heavy_formula ? 4000 : 10000);
+        solver.limit("conflicts", heavy_formula ? 1200 : 2500);
         int init_res = solver.solve();
         solver.limit("conflicts", -1);
         if (init_res == 20) {
@@ -900,185 +911,193 @@ int main(int argc, char** argv) {
     // Lock out heavy inprocessing permanently before incremental search
     CaDiCaL::GlassBox::set_phase(solver, CaDiCaL::GlassPhase::CORE_EXTRACT);
 
-    // Stage 2: Feasibility-Seeded Exact NuWLS (adaptive stagnation exit -> zero wasted time!)
-    if (has_model && ub > real_lb() && nuwls.ready) {
+    // Stage 2: Lazy Feasibility-Seeded NuWLS (only builds/runs if has_model && eligible!)
+    if (has_model && ub > real_lb() && nuwls.eligible()) {
         nuwls.search(ub, has_model, best_model,
-                     heavy_formula ? 0.55 : 1.15,
-                     heavy_formula ? 0.14 : 0.24,
-                     heavy_formula ? 4 : 10,
-                     20271202ULL);
+                     heavy_formula ? 0.35 : 0.75,
+                     heavy_formula ? 0.10 : 0.18,
+                     heavy_formula ? 3 : 8,
+                     20271302ULL);
     }
 
     uint64_t forced_units = 0;
-    uint64_t polosat_drops = 0;
+    uint64_t beaver_drops = 0;
 
-    // Stage 3: Polosat + Polosat-OBV (SAT-Based Local Search with TORC & Mutation Combination)
-    // Runs BEFORE any gap hardening so UNSAT on assume(-b) is an unconditional sz=1 backbone core!
-    if (use_polosat && has_model && !active_w.empty() && ub > real_lb()) {
+    // Stage 3: MRS-Beaver (Multi-Restart Shuffled OBV-BS with Chunked Acceleration) + Polosat
+    // Zero auxiliary clauses added; strictly unphases all forced literals before OLL!
+    if (use_beaver && has_model && !active_w.empty() && ub > real_lb()) {
         bool is_weighted = false;
         for (const auto& kv : active_w) {
             if (kv.second != 1) { is_weighted = true; break; }
         }
 
-        auto t_polo = std::chrono::steady_clock::now();
-        auto t_polo_imp = t_polo;
-        double polo_max = heavy_formula ? 0.85 : 1.40;
-        double polo_stag = heavy_formula ? 0.25 : 0.35;
-        int base_conf = heavy_formula ? 80 : 180;
+        // Cap working set to top 8000 active literals so 265k-soft formulas stay lightning fast
+        std::vector<std::pair<uint64_t, int>> work;
+        work.reserve(active_w.size());
+        for (const auto& kv : active_w) work.push_back({kv.second, kv.first});
+        std::sort(work.begin(), work.end(), std::greater<>());
+        if (work.size() > 8000) work.resize(8000);
 
-        apply_torc_polarities();
+        // Temporarily set optimistic forced phases on working objective literals + saved best_model phases
+        CaDiCaL::GlassBox::set_saved_model_phases(solver, best_model, wcnf.orig_vars);
+        for (const auto& [w, b] : work) solver.phase(-b);
 
-        for (int epoch = 0; epoch < 6; ++epoch) {
-            if (elapsed_sec(t_polo) > polo_max || ub <= real_lb()) break;
-            if (epoch > 0 && elapsed_sec(t_polo_imp) > polo_stag) break;
+        auto t_bv = std::chrono::steady_clock::now();
+        auto t_bv_imp = t_bv;
+        double bv_max = heavy_formula ? 0.90 : 1.75;
+        double bv_stag = heavy_formula ? 0.25 : 0.40;
+        int max_iters = heavy_formula ? 4 : 10;
+        int base_conf = heavy_formula ? 120 : 280;
+        std::mt19937_64 bv_rng(1971603567ULL);
 
-            // Collect currently violated (bad) and satisfied (good) objective literals
-            std::unordered_set<int> bad_seen, good_seen;
-            std::vector<std::pair<uint64_t, int>> bad_lits, good_lits;
+        for (int iter = 0; iter < max_iters; ++iter) {
+            if (elapsed_sec(t_bv) > bv_max || ub <= real_lb()) break;
+            if (iter > 0 && elapsed_sec(t_bv_imp) > bv_stag) break;
 
-            for (size_t i = 0; i < wcnf.soft_clauses.size(); ++i) {
-                int b = soft_obj_lit[i];
-                auto it = active_w.find(b);
-                if (it == active_w.end()) continue;
-                if (!clause_sat_in_model(i, best_model)) {
-                    if (bad_seen.insert(b).second) bad_lits.push_back({it->second, b});
+            // Build iteration ordering:
+            // iter 0: strict weight descending (for weighted); violated-first shuffled (for unweighted)
+            // iter >= 1: MRS-Beaver restarts (mix violated-first and random weight-bucket shuffles)
+            std::vector<int> order;
+            order.reserve(work.size());
+            if (iter == 0 && is_weighted) {
+                for (const auto& [w, b] : work) {
+                    if (active_w.count(b)) order.push_back(b);
+                }
+            } else if (iter % 2 == 1 || (!is_weighted && iter == 0)) {
+                // Violated literals first (shuffled within weight tiers), then satisfied
+                std::vector<std::pair<uint64_t, int>> viol, satl;
+                for (const auto& [w, b] : work) {
+                    if (!active_w.count(b)) continue;
+                    if (lit_satisfied_in_model(b, best_model)) satl.push_back({w, b});
+                    else viol.push_back({w, b});
+                }
+                if (is_weighted) {
+                    std::shuffle(viol.begin(), viol.end(), bv_rng);
+                    std::stable_sort(viol.begin(), viol.end(),
+                                     [](const auto& a, const auto& b) { return a.first > b.first; });
+                    std::shuffle(satl.begin(), satl.end(), bv_rng);
+                    std::stable_sort(satl.begin(), satl.end(),
+                                     [](const auto& a, const auto& b) { return a.first > b.first; });
+                } else {
+                    std::shuffle(viol.begin(), viol.end(), bv_rng);
+                    std::shuffle(satl.begin(), satl.end(), bv_rng);
+                }
+                for (const auto& [w, b] : viol) order.push_back(b);
+                for (const auto& [w, b] : satl) order.push_back(b);
+            } else {
+                // Pure MRS-Beaver shuffled OBV-BS (randomized priority across all working literals)
+                for (const auto& [w, b] : work) {
+                    if (active_w.count(b)) order.push_back(b);
+                }
+                std::shuffle(order.begin(), order.end(), bv_rng);
+                if (is_weighted) {
+                    // Preserve coarse log2 weight bands so heavy soft clauses still lead
+                    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                        int ba = std::bit_width(active_w[a]);
+                        int bb = std::bit_width(active_w[b]);
+                        return ba > bb;
+                    });
                 }
             }
-            for (size_t i = 0; i < wcnf.soft_clauses.size(); ++i) {
-                int b = soft_obj_lit[i];
-                auto it = active_w.find(b);
-                if (it == active_w.end() || bad_seen.count(b)) continue;
-                if (good_seen.insert(b).second) good_lits.push_back({it->second, b});
-            }
 
-            if (bad_lits.empty()) break;
-            std::sort(bad_lits.begin(), bad_lits.end(), std::greater<>());
-            std::sort(good_lits.begin(), good_lits.end(), std::greater<>());
-            if (bad_lits.size() > 180) bad_lits.resize(180);
+            std::vector<int8_t> cur_m = best_model;
+            std::vector<int> locked_A;
+            locked_A.reserve(std::min<size_t>(order.size(), 4096));
+            int calls_this_iter = 0;
+            int max_calls_iter = heavy_formula ? 45 : 140;
 
-            std::vector<int8_t> epoch_base = best_model;
-            std::vector<std::vector<int8_t>> mut_models;
-            mut_models.reserve(6);
-            bool epoch_improved = false;
-            int tested = 0;
+            size_t idx = 0;
+            while (idx < order.size() && calls_this_iter < max_calls_iter) {
+                if (elapsed_sec(t_bv) > bv_max || ub <= real_lb()) break;
+                if (calls_this_iter >= 20 && elapsed_sec(t_bv_imp) > bv_stag) break;
 
-            for (const auto& [wb, b] : bad_lits) {
-                if (elapsed_sec(t_polo) > polo_max || ub <= real_lb()) break;
-                if (tested >= 25 && elapsed_sec(t_polo_imp) > polo_stag) break;
-                auto it = active_w.find(b);
-                if (it == active_w.end()) continue;
+                int b = order[idx];
+                auto ait = active_w.find(b);
+                if (ait == active_w.end()) { ++idx; continue; }
 
-                // Skip if an earlier improvement in this epoch already satisfied b
-                if (std::abs(b) <= wcnf.orig_vars) {
-                    int v = std::abs(b);
-                    bool b_true = (b > 0) ? (best_model[v] == 1) : (best_model[v] == 0);
-                    if (!b_true) continue;
-                }
-                ++tested;
-
-                bool improved_this = false;
-
-                // A. Weighted Polosat-OBV Context Query: protect heavier already-satisfied literals
-                if (is_weighted && !good_lits.empty()) {
-                    int ctx_cnt = 0;
-                    for (const auto& [wg, g] : good_lits) {
-                        if (wg < wb || ctx_cnt >= 100) break;
-                        if (active_w.count(g)) {
-                            solver.assume(-g);
-                            ++ctx_cnt;
-                        }
-                    }
-                    if (ctx_cnt > 0) {
-                        solver.assume(-b);
-                        solver.limit("conflicts", std::max(40, base_conf / 2));
-                        int cres = solver.solve();
-                        solver.limit("conflicts", -1);
-                        if (cres == 10) {
-                            auto m = extract_model();
-                            uint64_t cost = 0;
-                            if (wcnf.verify_and_eval(m, cost) && cost < ub) {
-                                ub = cost;
-                                best_model = std::move(m);
-                                ++polosat_drops;
-                                epoch_improved = true;
-                                improved_this = true;
-                                t_polo_imp = std::chrono::steady_clock::now();
-                                std::printf("o %llu\n", static_cast<unsigned long long>(ub));
-                                std::fflush(stdout);
-                                apply_torc_polarities();
-                                if (mut_models.size() < 6) mut_models.push_back(best_model);
-                            }
-                        }
-                    }
+                // Free-lock: if cur_m already satisfies b, add -b to locked_A with ZERO SAT calls!
+                if (lit_satisfied_in_model(b, cur_m)) {
+                    if (locked_A.size() < 4096) locked_A.push_back(-b);
+                    ++idx;
+                    continue;
                 }
 
-                // B. Pure Polosat Single-Literal Flip Query (zero locked clauses!)
-                if (!improved_this && ub > real_lb()) {
-                    solver.assume(-b);
-                    solver.limit("conflicts", base_conf);
-                    int fres = solver.solve();
+                // Collect up to 16 consecutive violated literals for chunked optimistic probing
+                std::vector<int> chunk;
+                size_t scan = idx;
+                while (scan < order.size() && chunk.size() < 16) {
+                    int cand_b = order[scan];
+                    if (active_w.count(cand_b) && !lit_satisfied_in_model(cand_b, cur_m)) {
+                        chunk.push_back(cand_b);
+                    }
+                    ++scan;
+                    if (!chunk.empty() && is_weighted && chunk.size() >= 4) break;
+                }
+
+                // Halving chunk probe: if chunk succeeds, we knock off up to 16 violated softs in 1 call!
+                size_t csz = chunk.size();
+                bool flipped = false;
+                while (csz >= 1 && calls_this_iter < max_calls_iter) {
+                    if (elapsed_sec(t_bv) > bv_max || ub <= real_lb()) break;
+                    for (int l : locked_A) solver.assume(l);
+                    for (size_t k = 0; k < csz; ++k) solver.assume(-chunk[k]);
+                    solver.limit("conflicts", (csz > 1) ? std::max(40, base_conf / 2) : base_conf);
+                    int r = solver.solve();
                     solver.limit("conflicts", -1);
+                    ++calls_this_iter;
 
-                    if (fres == 20) {
-                        // Unconditional sz=1 backbone core proof!
-                        lb_scaled += it->second;
-                        active_w.erase(it);
-                        solver.add(b);
-                        solver.add(0);
-                        ++forced_units;
-                    } else if (fres == 10) {
+                    if (r == 10) {
                         auto m = extract_model();
                         uint64_t cost = 0;
                         if (wcnf.verify_and_eval(m, cost)) {
+                            cur_m = m;
                             if (cost < ub) {
                                 ub = cost;
-                                best_model = m;
-                                ++polosat_drops;
-                                epoch_improved = true;
-                                t_polo_imp = std::chrono::steady_clock::now();
+                                best_model = std::move(m);
+                                ++beaver_drops;
+                                t_bv_imp = std::chrono::steady_clock::now();
                                 std::printf("o %llu\n", static_cast<unsigned long long>(ub));
                                 std::fflush(stdout);
-                                apply_torc_polarities();
-                                if (mut_models.size() < 6) mut_models.push_back(std::move(m));
-                            } else if (mut_models.size() < 6 && cost <= ub + (ub / 8) + 8) {
-                                mut_models.push_back(std::move(m));
+                                CaDiCaL::GlassBox::set_saved_model_phases(solver, best_model, wcnf.orig_vars);
                             }
+                            for (size_t k = 0; k < csz && locked_A.size() < 4096; ++k) {
+                                locked_A.push_back(-chunk[k]);
+                            }
+                            flipped = true;
                         }
+                        break;
+                    } else if (r == 20 && csz == 1 && locked_A.empty()) {
+                        // Unconditional sz=1 backbone core proof!
+                        auto it1 = active_w.find(chunk[0]);
+                        if (it1 != active_w.end()) {
+                            lb_scaled += it1->second;
+                            active_w.erase(it1);
+                            solver.add(chunk[0]);
+                            solver.add(0);
+                            ++forced_units;
+                        }
+                        break;
                     }
+                    if (csz == 1) break;
+                    csz /= 2;
                 }
+                ++idx;
+                (void)flipped;
             }
 
-            // C. QuickSampler Mutation Combination across epoch models
-            if (mut_models.size() >= 2 && ub > real_lb()) {
-                std::vector<int8_t> comb(static_cast<size_t>(wcnf.orig_vars) + 1, 0);
-                for (size_t i = 0; i < mut_models.size(); ++i) {
-                    for (size_t j = i + 1; j < mut_models.size(); ++j) {
-                        for (int v = 1; v <= wcnf.orig_vars; ++v) {
-                            comb[v] = epoch_base[v] ^ mut_models[i][v] ^ mut_models[j][v];
-                        }
-                        uint64_t cost = 0;
-                        if (wcnf.verify_and_eval(comb, cost) && cost < ub) {
-                            ub = cost;
-                            best_model = comb;
-                            ++polosat_drops;
-                            epoch_improved = true;
-                            t_polo_imp = std::chrono::steady_clock::now();
-                            std::printf("o %llu\n", static_cast<unsigned long long>(ub));
-                            std::fflush(stdout);
-                            apply_torc_polarities();
-                        }
-                    }
-                }
+            if (beaver_drops > 0 && iter == 1 && nuwls.eligible() && ub > real_lb()) {
+                // Mid-stream NuWLS polish on the improved OBV-BS basin!
+                nuwls.search(ub, has_model, best_model, 0.15, 0.05, 2, 20271303ULL);
+                CaDiCaL::GlassBox::set_saved_model_phases(solver, best_model, wcnf.orig_vars);
             }
-
-            if (!epoch_improved) break;
-            base_conf = std::min(500, base_conf + 60);
+            base_conf = std::min(600, base_conf + 60);
         }
 
-        // Fast NuWLS follow-up polish if Polosat found a deeper basin
-        if (polosat_drops > 0 && ub > real_lb() && nuwls.ready) {
-            nuwls.search(ub, has_model, best_model, 0.35, 0.12, 4, 20271203ULL);
-            apply_torc_polarities();
+        // CRITICAL: clear ALL forced phases before entering OLL so CaDiCaL's CDCL phase saving is 100% free!
+        for (const auto& [w, b] : work) solver.unphase(b);
+
+        if (beaver_drops > 0 && ub > real_lb() && nuwls.eligible()) {
+            nuwls.search(ub, has_model, best_model, 0.25, 0.08, 3, 20271304ULL);
         }
     }
 
@@ -1177,8 +1196,8 @@ int main(int argc, char** argv) {
     }
 
     if (has_model && real_lb() >= ub) {
-        std::printf("c stats mode=preproc sat_calls=0 cores=0 polo=%llu forced=%llu hard_u=%llu t=%.3fs\n",
-                    static_cast<unsigned long long>(polosat_drops),
+        std::printf("c stats mode=preproc sat_calls=0 cores=0 beaver=%llu forced=%llu hard_u=%llu t=%.3fs\n",
+                    static_cast<unsigned long long>(beaver_drops),
                     static_cast<unsigned long long>(forced_units),
                     static_cast<unsigned long long>(hardened_units),
                     elapsed_sec(t_start));
@@ -1315,11 +1334,11 @@ int main(int argc, char** argv) {
     uint64_t amo_cores = 0;
 
     auto print_done = [&](const char* mode) {
-        std::printf("c stats mode=%s sat_calls=%llu cores=%llu polo=%llu exhaust=%llu amo=%llu forced=%llu hard_u=%llu tot=%zu gcd=%llu t=%.3fs\n",
+        std::printf("c stats mode=%s sat_calls=%llu cores=%llu beaver=%llu exhaust=%llu amo=%llu forced=%llu hard_u=%llu tot=%zu gcd=%llu t=%.3fs\n",
                     mode,
                     static_cast<unsigned long long>(sat_calls),
                     static_cast<unsigned long long>(cores_found),
-                    static_cast<unsigned long long>(polosat_drops),
+                    static_cast<unsigned long long>(beaver_drops),
                     static_cast<unsigned long long>(exhausted_steps),
                     static_cast<unsigned long long>(amo_cores),
                     static_cast<unsigned long long>(forced_units),
@@ -1495,10 +1514,9 @@ int main(int argc, char** argv) {
                     has_model = true;
                     std::printf("o %llu\n", static_cast<unsigned long long>(ub));
                     std::fflush(stdout);
-                    if (nuwls.ready && ub > real_lb()) {
-                        nuwls.search(ub, has_model, best_model, 0.08, 0.03, 2, 20271204ULL + sat_calls);
+                    if (nuwls.eligible() && ub > real_lb()) {
+                        nuwls.search(ub, has_model, best_model, 0.06, 0.025, 2, 20271305ULL + sat_calls);
                     }
-                    apply_torc_polarities();
                     harden_above_gap();
                 }
 

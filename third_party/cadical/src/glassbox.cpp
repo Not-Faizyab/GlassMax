@@ -73,4 +73,18 @@ void GlassBox::bump_core_literals(Solver& s, const std::vector<int>& core) {
     }
 }
 
+void GlassBox::set_saved_model_phases(Solver& s, const std::vector<int8_t>& model, int orig_vars) {
+    Internal* in = s.internal;
+    int lim = std::min<int>(orig_vars, static_cast<int>(model.size()) - 1);
+    int saved_sz = static_cast<int>(in->phases.saved.size());
+    for (int v = 1; v <= lim; ++v) {
+        int ilit = s.external->internalize(v);
+        if (!ilit) continue;
+        int idx = std::abs(ilit);
+        if (idx <= 0 || idx >= saved_sz) continue;
+        int8_t want = (model[v] == 1) ? 1 : -1;
+        in->phases.saved[idx] = (ilit > 0) ? want : static_cast<int8_t>(-want);
+    }
+}
+
 }  // namespace CaDiCaL

@@ -19,6 +19,7 @@ struct GlassBox {
     static void bias_objective_variables(Solver& s, const std::vector<int>& obj_lits,
                                          const std::vector<uint64_t>& weights);
     static void bump_core_literals(Solver& s, const std::vector<int>& core);
+    static void set_saved_model_phases(Solver& s, const std::vector<int8_t>& model, int orig_vars);
 };
 
 }  // namespace CaDiCaL
