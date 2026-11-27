@@ -42,127 +42,262 @@ static void print_model(const std::vector<int8_t>& model, int orig_vars) {
     std::fflush(stdout);
 }
 
-// Fast WalkSAT / greedy local search for pure MaxSAT (hard == 0)
-static void seed_walksat_pure_maxsat(const WCNF& wcnf, uint64_t& ub, bool& has_model,
-                                     std::vector<int8_t>& best_model) {
-    if (wcnf.num_hard() != 0 || wcnf.orig_vars <= 0 || wcnf.soft_clauses.empty()) return;
+// NuWeighting-style Clause-Weighted Local Search with BMS sampling & flip-age tabu tie-breaking
+static void run_nuweighting_ls(const WCNF& wcnf, uint64_t w_gcd,
+                               uint64_t& ub, bool& has_model,
+                               std::vector<int8_t>& best_model,
+                               double time_cap_sec, int max_restarts) {
     int n = wcnf.orig_vars;
-    size_t m = wcnf.soft_clauses.size();
+    size_t nh = wcnf.num_hard();
+    size_t ns = wcnf.soft_clauses.size();
+    if (n <= 0 || ns == 0) return;
+    if (nh > 0 && !has_model) return;  // On partial MaxSAT, always seed from a feasible SAT model
+    if (n > 100000 || (wcnf.hard_lits.size() + ns * 3) > 1000000) return;
 
-    std::vector<std::vector<size_t>> pos_occ(n + 1), neg_occ(n + 1);
-    for (size_t i = 0; i < m; ++i) {
-        for (int l : wcnf.soft_clauses[i].lits) {
-            if (l > 0) pos_occ[l].push_back(i);
-            else neg_occ[-l].push_back(i);
+    auto t0 = std::chrono::steady_clock::now();
+
+    std::vector<std::vector<size_t>> h_pos(n + 1), h_neg(n + 1);
+    for (size_t i = 0; i < nh; ++i) {
+        for (uint32_t idx = wcnf.hard_offsets[i]; idx < wcnf.hard_offsets[i + 1]; ++idx) {
+            int l = wcnf.hard_lits[idx];
+            if (l > 0) h_pos[l].push_back(i);
+            else h_neg[-l].push_back(i);
         }
     }
 
-    std::mt19937_64 rng(20270515ULL);
+    std::vector<std::vector<size_t>> s_pos(n + 1), s_neg(n + 1);
+    std::vector<uint64_t> base_soft_dw(ns, 1);
+    uint64_t max_scaled_w = 1;
+    for (size_t i = 0; i < ns; ++i) {
+        uint64_t sw = std::max<uint64_t>(1, wcnf.soft_clauses[i].weight / w_gcd);
+        if (sw > 1000000ULL) sw = 1000000ULL;
+        base_soft_dw[i] = sw;
+        if (sw > max_scaled_w) max_scaled_w = sw;
+        for (int l : wcnf.soft_clauses[i].lits) {
+            if (l > 0) s_pos[l].push_back(i);
+            else s_neg[-l].push_back(i);
+        }
+    }
+
+    std::mt19937_64 rng(20271001ULL);
     std::vector<int8_t> val(n + 1, 0);
-    std::vector<int> sat_cnt(m, 0);
-    std::vector<size_t> unsat_list;
-    std::vector<int> pos_in_unsat(m, -1);
+    std::vector<int> h_sat(nh, 0), s_sat(ns, 0);
+    std::vector<size_t> unsat_h, unsat_s;
+    std::vector<int> pos_h(nh, -1), pos_s(ns, -1);
+    std::vector<uint64_t> soft_dw = base_soft_dw;
+    std::vector<uint32_t> last_flip(n + 1, 0);
 
-    auto add_unsat = [&](size_t ci) {
-        if (pos_in_unsat[ci] == -1) {
-            pos_in_unsat[ci] = static_cast<int>(unsat_list.size());
-            unsat_list.push_back(ci);
+    auto add_h = [&](size_t ci) {
+        if (pos_h[ci] == -1) {
+            pos_h[ci] = static_cast<int>(unsat_h.size());
+            unsat_h.push_back(ci);
         }
     };
-    auto rem_unsat = [&](size_t ci) {
-        int idx = pos_in_unsat[ci];
+    auto rem_h = [&](size_t ci) {
+        int idx = pos_h[ci];
         if (idx != -1) {
-            size_t last = unsat_list.back();
-            unsat_list[idx] = last;
-            pos_in_unsat[last] = idx;
-            unsat_list.pop_back();
-            pos_in_unsat[ci] = -1;
+            size_t last = unsat_h.back();
+            unsat_h[idx] = last;
+            pos_h[last] = idx;
+            unsat_h.pop_back();
+            pos_h[ci] = -1;
+        }
+    };
+    auto add_s = [&](size_t ci) {
+        if (pos_s[ci] == -1) {
+            pos_s[ci] = static_cast<int>(unsat_s.size());
+            unsat_s.push_back(ci);
+        }
+    };
+    auto rem_s = [&](size_t ci) {
+        int idx = pos_s[ci];
+        if (idx != -1) {
+            size_t last = unsat_s.back();
+            unsat_s[idx] = last;
+            pos_s[last] = idx;
+            unsat_s.pop_back();
+            pos_s[ci] = -1;
         }
     };
 
-    for (int restarts = 0; restarts < 6; ++restarts) {
-        std::fill(sat_cnt.begin(), sat_cnt.end(), 0);
-        std::fill(pos_in_unsat.begin(), pos_in_unsat.end(), -1);
-        unsat_list.clear();
+    for (int restart = 0; restart < max_restarts; ++restart) {
+        if (elapsed_sec(t0) > time_cap_sec) break;
+
+        std::fill(h_sat.begin(), h_sat.end(), 0);
+        std::fill(s_sat.begin(), s_sat.end(), 0);
+        std::fill(pos_h.begin(), pos_h.end(), -1);
+        std::fill(pos_s.begin(), pos_s.end(), -1);
+        std::fill(last_flip.begin(), last_flip.end(), 0);
+        unsat_h.clear();
+        unsat_s.clear();
+        soft_dw = base_soft_dw;
+        uint64_t hard_dw = max_scaled_w * 8ULL + 20ULL;
+
+        if (has_model && static_cast<int>(best_model.size()) > n) {
+            val = best_model;
+            if (restart > 0) {
+                // Small feasible-neighborhood perturbation
+                int flips = std::max(1, std::min(12, n / 40));
+                for (int k = 0; k < flips; ++k) {
+                    int v = 1 + static_cast<int>(rng() % static_cast<uint64_t>(n));
+                    val[v] ^= 1;
+                }
+            }
+        } else if (restart == 0) {
+            for (int v = 1; v <= n; ++v) {
+                uint64_t pw = 0, nw = 0;
+                for (size_t ci : s_pos[v]) pw += base_soft_dw[ci];
+                for (size_t ci : s_neg[v]) nw += base_soft_dw[ci];
+                val[v] = (pw >= nw) ? 1 : 0;
+            }
+        } else {
+            for (int v = 1; v <= n; ++v) val[v] = static_cast<int8_t>(rng() & 1ULL);
+        }
+
+        for (size_t i = 0; i < nh; ++i) {
+            int sc = 0;
+            for (uint32_t idx = wcnf.hard_offsets[i]; idx < wcnf.hard_offsets[i + 1]; ++idx) {
+                int l = wcnf.hard_lits[idx];
+                int v = std::abs(l);
+                if ((l > 0 && val[v] == 1) || (l < 0 && val[v] == 0)) ++sc;
+            }
+            h_sat[i] = sc;
+            if (sc == 0) add_h(i);
+        }
 
         uint64_t cur_cost = wcnf.base_cost;
-        for (int v = 1; v <= n; ++v) {
-            if (restarts == 0) {
-                uint64_t pw = 0, nw = 0;
-                for (size_t ci : pos_occ[v]) pw += wcnf.soft_clauses[ci].weight;
-                for (size_t ci : neg_occ[v]) nw += wcnf.soft_clauses[ci].weight;
-                val[v] = (pw >= nw) ? 1 : 0;
-            } else {
-                val[v] = static_cast<int8_t>(rng() & 1ULL);
-            }
-        }
-
-        for (size_t i = 0; i < m; ++i) {
+        for (size_t i = 0; i < ns; ++i) {
             int sc = 0;
             for (int l : wcnf.soft_clauses[i].lits) {
                 int v = std::abs(l);
                 if ((l > 0 && val[v] == 1) || (l < 0 && val[v] == 0)) ++sc;
             }
-            sat_cnt[i] = sc;
+            s_sat[i] = sc;
             if (sc == 0) {
                 cur_cost += wcnf.soft_clauses[i].weight;
-                add_unsat(i);
+                add_s(i);
             }
         }
 
-        if (!has_model || cur_cost < ub) {
-            ub = cur_cost;
-            best_model = val;
-            has_model = true;
+        if (unsat_h.empty() && (!has_model || cur_cost < ub)) {
+            uint64_t verified = 0;
+            if (wcnf.verify_and_eval(val, verified) && (!has_model || verified < ub)) {
+                ub = verified;
+                best_model = val;
+                has_model = true;
+                std::printf("o %llu\n", static_cast<unsigned long long>(ub));
+                std::fflush(stdout);
+            }
         }
 
-        int max_flips = std::min<int>(30000, std::max<int>(2000, n * 200));
-        for (int step = 0; step < max_flips && !unsat_list.empty(); ++step) {
-            size_t ci = unsat_list[rng() % unsat_list.size()];
-            const auto& cl = wcnf.soft_clauses[ci].lits;
-            if (cl.empty()) continue;
+        int max_flips = std::min<int>(35000, std::max<int>(4000, n * 150));
+        for (int step = 1; step <= max_flips; ++step) {
+            if ((step & 255) == 0 && elapsed_sec(t0) > time_cap_sec) break;
+            if (unsat_h.empty() && unsat_s.empty()) break;
 
-            int chosen_v = std::abs(cl[rng() % cl.size()]);
-            if ((rng() % 100) >= 25) {
-                int64_t best_delta = std::numeric_limits<int64_t>::max();
-                for (int l : cl) {
-                    int v = std::abs(l);
-                    int64_t delta = 0;
-                    const auto& sat_now = (val[v] == 1) ? pos_occ[v] : neg_occ[v];
-                    const auto& unsat_now = (val[v] == 1) ? neg_occ[v] : pos_occ[v];
-                    for (size_t idx : sat_now) {
-                        if (sat_cnt[idx] == 1) delta += static_cast<int64_t>(wcnf.soft_clauses[idx].weight);
+            bool pick_hard = !unsat_h.empty();
+            int chosen_v = -1;
+            int64_t best_delta = std::numeric_limits<int64_t>::max();
+            uint32_t best_flip_age = std::numeric_limits<uint32_t>::max();
+
+            auto eval_var = [&](int v) -> int64_t {
+                int64_t delta = 0;
+                const auto& h_lose = (val[v] == 1) ? h_pos[v] : h_neg[v];
+                const auto& h_gain = (val[v] == 1) ? h_neg[v] : h_pos[v];
+                for (size_t idx : h_lose) if (h_sat[idx] == 1) delta += static_cast<int64_t>(hard_dw);
+                for (size_t idx : h_gain) if (h_sat[idx] == 0) delta -= static_cast<int64_t>(hard_dw);
+
+                const auto& s_lose = (val[v] == 1) ? s_pos[v] : s_neg[v];
+                const auto& s_gain = (val[v] == 1) ? s_neg[v] : s_pos[v];
+                for (size_t idx : s_lose) if (s_sat[idx] == 1) delta += static_cast<int64_t>(soft_dw[idx]);
+                for (size_t idx : s_gain) if (s_sat[idx] == 0) delta -= static_cast<int64_t>(soft_dw[idx]);
+                return delta;
+            };
+
+            if (pick_hard) {
+                size_t ci = unsat_h[rng() % unsat_h.size()];
+                uint32_t beg = wcnf.hard_offsets[ci], end = wcnf.hard_offsets[ci + 1];
+                if (beg == end) break;
+                uint32_t len = end - beg;
+                chosen_v = std::abs(wcnf.hard_lits[beg + (rng() % len)]);
+                if ((rng() % 100) >= 12) {
+                    uint32_t samples = std::min<uint32_t>(len, 24U);
+                    for (uint32_t k = 0; k < samples; ++k) {
+                        uint32_t off = (len <= 24U) ? k : static_cast<uint32_t>(rng() % len);
+                        int v = std::abs(wcnf.hard_lits[beg + off]);
+                        int64_t d = eval_var(v);
+                        if (d < best_delta || (d == best_delta && last_flip[v] < best_flip_age)) {
+                            best_delta = d;
+                            best_flip_age = last_flip[v];
+                            chosen_v = v;
+                        }
                     }
-                    for (size_t idx : unsat_now) {
-                        if (sat_cnt[idx] == 0) delta -= static_cast<int64_t>(wcnf.soft_clauses[idx].weight);
-                    }
-                    if (delta < best_delta) {
-                        best_delta = delta;
-                        chosen_v = v;
+                }
+            } else {
+                size_t ci = unsat_s[rng() % unsat_s.size()];
+                const auto& cl = wcnf.soft_clauses[ci].lits;
+                if (cl.empty()) continue;
+                uint32_t len = static_cast<uint32_t>(cl.size());
+                chosen_v = std::abs(cl[rng() % len]);
+                if ((rng() % 100) >= 15) {
+                    uint32_t samples = std::min<uint32_t>(len, 24U);
+                    for (uint32_t k = 0; k < samples; ++k) {
+                        uint32_t off = (len <= 24U) ? k : static_cast<uint32_t>(rng() % len);
+                        int v = std::abs(cl[off]);
+                        int64_t d = eval_var(v);
+                        if (d < best_delta || (d == best_delta && last_flip[v] < best_flip_age)) {
+                            best_delta = d;
+                            best_flip_age = last_flip[v];
+                            chosen_v = v;
+                        }
                     }
                 }
             }
 
-            const auto& losing = (val[chosen_v] == 1) ? pos_occ[chosen_v] : neg_occ[chosen_v];
-            const auto& gaining = (val[chosen_v] == 1) ? neg_occ[chosen_v] : pos_occ[chosen_v];
-            for (size_t idx : losing) {
-                if (--sat_cnt[idx] == 0) {
+            // NuWeighting dynamic weight smoothing on local minima
+            if (best_delta >= 0) {
+                if (!unsat_h.empty()) {
+                    hard_dw += max_scaled_w * 2ULL + 5ULL;
+                } else {
+                    size_t bump_cnt = std::min<size_t>(10, unsat_s.size());
+                    for (size_t k = 0; k < bump_cnt; ++k) {
+                        size_t uci = unsat_s[rng() % unsat_s.size()];
+                        soft_dw[uci] += std::max<uint64_t>(1, base_soft_dw[uci]);
+                    }
+                }
+            }
+
+            const auto& h_lose = (val[chosen_v] == 1) ? h_pos[chosen_v] : h_neg[chosen_v];
+            const auto& h_gain = (val[chosen_v] == 1) ? h_neg[chosen_v] : h_pos[chosen_v];
+            for (size_t idx : h_lose) if (--h_sat[idx] == 0) add_h(idx);
+            for (size_t idx : h_gain) if (++h_sat[idx] == 1) rem_h(idx);
+
+            const auto& s_lose = (val[chosen_v] == 1) ? s_pos[chosen_v] : s_neg[chosen_v];
+            const auto& s_gain = (val[chosen_v] == 1) ? s_neg[chosen_v] : s_pos[chosen_v];
+            for (size_t idx : s_lose) {
+                if (--s_sat[idx] == 0) {
                     cur_cost += wcnf.soft_clauses[idx].weight;
-                    add_unsat(idx);
+                    add_s(idx);
                 }
             }
-            for (size_t idx : gaining) {
-                if (++sat_cnt[idx] == 1) {
+            for (size_t idx : s_gain) {
+                if (++s_sat[idx] == 1) {
                     cur_cost -= wcnf.soft_clauses[idx].weight;
-                    rem_unsat(idx);
+                    rem_s(idx);
                 }
             }
             val[chosen_v] ^= 1;
+            last_flip[chosen_v] = static_cast<uint32_t>(step);
 
-            if (cur_cost < ub) {
-                ub = cur_cost;
-                best_model = val;
-                has_model = true;
+            if (unsat_h.empty() && (!has_model || cur_cost < ub)) {
+                uint64_t verified = 0;
+                if (wcnf.verify_and_eval(val, verified) && (!has_model || verified < ub)) {
+                    ub = verified;
+                    best_model = val;
+                    has_model = true;
+                    std::printf("o %llu\n", static_cast<unsigned long long>(ub));
+                    std::fflush(stdout);
+                }
             }
         }
     }
@@ -340,23 +475,25 @@ int main(int argc, char** argv) {
     bool use_min = true;
     bool use_amo = true;
     bool use_exhaust = true;
+    bool use_linearsu = true;
     bool trace = false;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--no-min") == 0) use_min = false;
         else if (std::strcmp(argv[i], "--no-amo") == 0) use_amo = false;
         else if (std::strcmp(argv[i], "--no-exhaust") == 0) use_exhaust = false;
+        else if (std::strcmp(argv[i], "--no-linearsu") == 0) use_linearsu = false;
         else if (std::strcmp(argv[i], "--trace") == 0) trace = true;
         else if (argv[i][0] != '-') wcnf_path = argv[i];
     }
 
     if (wcnf_path.empty()) {
-        std::fprintf(stderr, "Usage: %s [--no-min] [--no-amo] [--no-exhaust] [--trace] <instance.wcnf[.gz|.xz]>\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s [--no-min] [--no-amo] [--no-exhaust] [--no-linearsu] [--trace] <instance.wcnf[.gz|.xz]>\n", argv[0]);
         return 1;
     }
 
     WCNF wcnf = parse_wcnf(wcnf_path);
-    std::printf("c GlassMax v0.8 | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
+    std::printf("c GlassMax v1.0 | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
                 wcnf.orig_vars, wcnf.num_hard(), wcnf.soft_clauses.size(),
                 static_cast<unsigned long long>(wcnf.base_cost), elapsed_sec(t_start));
     std::fflush(stdout);
@@ -366,17 +503,20 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    uint64_t w_gcd = 0;
+    for (const auto& sc : wcnf.soft_clauses) {
+        w_gcd = (w_gcd == 0) ? sc.weight : std::gcd(w_gcd, sc.weight);
+        if (w_gcd == 1) break;
+    }
+    if (w_gcd == 0) w_gcd = 1;
+
     bool has_model = false;
     uint64_t ub = std::numeric_limits<uint64_t>::max();
     std::vector<int8_t> best_model;
 
-    // 1. Pure MaxSAT (hard == 0): WalkSAT UB seed + 64-bit Bitboard BnB when vars <= 64
+    // 1. Pure MaxSAT (hard == 0): NuWeighting LS seed + 64-bit Bitboard BnB
     if (wcnf.num_hard() == 0) {
-        seed_walksat_pure_maxsat(wcnf, ub, has_model, best_model);
-        if (has_model) {
-            std::printf("o %llu\n", static_cast<unsigned long long>(ub));
-            std::fflush(stdout);
-        }
+        run_nuweighting_ls(wcnf, w_gcd, ub, has_model, best_model, 0.10, 6);
         if (wcnf.orig_vars <= 64) {
             if (!has_model || ub > wcnf.base_cost) {
                 solve_bitboard_bnb(wcnf, ub, has_model, best_model);
@@ -387,15 +527,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Weight GCD normalization (exact scaling of soft weights)
-    uint64_t w_gcd = 0;
-    for (const auto& sc : wcnf.soft_clauses) {
-        w_gcd = (w_gcd == 0) ? sc.weight : std::gcd(w_gcd, sc.weight);
-        if (w_gcd == 1) break;
-    }
-    if (w_gcd == 0) w_gcd = 1;
-
-    // Two-stage inprocessing: allow bounded startup BVE on <= 1.5M hard lits (objective vars frozen)
     bool allow_init_elim = (wcnf.hard_lits.size() <= 1500000ULL) && (wcnf.orig_vars <= 150000);
     bool heavy_formula = (wcnf.hard_lits.size() > 350000ULL) || (wcnf.orig_vars > 80000);
 
@@ -453,14 +584,12 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Freeze objective variables so Stage 1 BVE simplifies hard clauses without touching active assumptions
     if (allow_init_elim) {
         for (const auto& kv : active_w) {
             solver.freeze(std::abs(kv.first));
         }
     }
 
-    // Bias EVSIDS variable activities & saved phases by objective weight
     {
         std::vector<int> obj_lits;
         std::vector<uint64_t> obj_wts;
@@ -482,8 +611,103 @@ int main(int argc, char** argv) {
         return m;
     };
 
-    auto run_trim_sat = [&](double time_cap_sec, int max_cand, int conf_budget) {
-        if (!has_model || active_w.empty() || ub <= real_lb()) return;
+    // 4. Stage 1: INITSAT feasibility solve -> Feasibility-Seeded NuWeighting Local Search
+    if (!has_model && nh > 0) {
+        solver.limit("conflicts", heavy_formula ? 1200 : 2500);
+        int init_res = solver.solve();
+        solver.limit("conflicts", -1);
+        if (init_res == 20) {
+            std::printf("s UNSATISFIABLE\n");
+            return 0;
+        } else if (init_res == 10) {
+            auto m = extract_model();
+            uint64_t cost = 0;
+            if (wcnf.verify_and_eval(m, cost)) {
+                ub = cost;
+                best_model = std::move(m);
+                has_model = true;
+                std::printf("o %llu\n", static_cast<unsigned long long>(ub));
+                std::fflush(stdout);
+                // Seed NuWeighting LS directly from the verified SAT model (unsat_h == 0)!
+                run_nuweighting_ls(wcnf, w_gcd, ub, has_model, best_model,
+                                   heavy_formula ? 0.12 : 0.25,
+                                   heavy_formula ? 3 : 6);
+            }
+        }
+    }
+
+    // Lock out heavy inprocessing permanently before incremental search
+    CaDiCaL::GlassBox::set_phase(solver, CaDiCaL::GlassPhase::CORE_EXTRACT);
+
+    // Native C++ 2-Watched-Literal Totalizer LINEARSU UB Descent (zero virtual callback overhead!)
+    uint64_t linearsu_drops = 0;
+    bool initial_all_unit = true;
+    for (const auto& kv : active_w) {
+        if (kv.second != 1) { initial_all_unit = false; break; }
+    }
+
+    if (use_linearsu && has_model && initial_all_unit && ub > real_lb() &&
+        active_w.size() >= 2 && active_w.size() <= 900) {
+        uint64_t gap0 = (ub - real_lb()) / w_gcd;
+        if (gap0 >= 1 && gap0 <= 450) {
+            std::vector<int> root_lits;
+            root_lits.reserve(active_w.size());
+            for (const auto& kv : active_w) root_lits.push_back(kv.first);
+            std::sort(root_lits.begin(), root_lits.end());
+
+            Totalizer root_tot(root_lits);
+            auto t_lsu = std::chrono::steady_clock::now();
+            double lsu_cap = heavy_formula ? 0.20 : 0.45;
+            int lsu_budget = heavy_formula ? 120 : 250;
+
+            while (elapsed_sec(t_lsu) < lsu_cap && ub > real_lb()) {
+                uint64_t cur_gap = (ub - real_lb()) / w_gcd;
+                if (cur_gap == 0) break;
+
+                // Permanently forbid cost > ub (100% sound: best_model satisfies sum <= cur_gap)
+                if (cur_gap < static_cast<uint64_t>(root_tot.size())) {
+                    int out_keep = root_tot.get_output(solver, next_var, static_cast<int>(cur_gap + 1));
+                    solver.add(-out_keep);
+                    solver.add(0);
+                }
+
+                // Assume sum <= cur_gap - 1 (cost < ub)
+                int out_strict = root_tot.get_output(solver, next_var, static_cast<int>(cur_gap));
+                solver.assume(-out_strict);
+                for (int v = 1; v <= wcnf.orig_vars; ++v) {
+                    solver.phase(best_model[v] == 1 ? v : -v);
+                }
+                solver.limit("conflicts", lsu_budget);
+                int lres = solver.solve();
+                solver.limit("conflicts", -1);
+
+                if (lres == 10) {
+                    auto m = extract_model();
+                    uint64_t cost = 0;
+                    if (wcnf.verify_and_eval(m, cost) && cost < ub) {
+                        ub = cost;
+                        best_model = std::move(m);
+                        ++linearsu_drops;
+                        std::printf("o %llu\n", static_cast<unsigned long long>(ub));
+                        std::fflush(stdout);
+                    } else {
+                        break;
+                    }
+                } else if (lres == 20) {
+                    std::printf("c stats mode=linearsu_exact lsu_drops=%llu t=%.3fs\n",
+                                static_cast<unsigned long long>(linearsu_drops), elapsed_sec(t_start));
+                    std::printf("s OPTIMUM FOUND\n");
+                    print_model(best_model, wcnf.orig_vars);
+                    return 0;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Fast Clause-Aware Trim-SAT when LINEARSU didn't run (e.g., weighted instances)
+    if (has_model && !active_w.empty() && !heavy_formula && ub > real_lb() && linearsu_drops == 0) {
         auto clause_sat_in_best = [&](size_t idx) -> bool {
             for (int lit : wcnf.soft_clauses[idx].lits) {
                 int v = std::abs(lit);
@@ -511,15 +735,15 @@ int main(int argc, char** argv) {
             }
         }
         std::sort(cand.begin(), cand.end(), std::greater<>());
-        if (static_cast<int>(cand.size()) > max_cand) cand.resize(static_cast<size_t>(max_cand));
+        if (cand.size() > 60) cand.resize(60);
 
         auto t_trim = std::chrono::steady_clock::now();
         for (const auto& [w, b] : cand) {
-            if (elapsed_sec(t_trim) > time_cap_sec || ub <= real_lb()) break;
+            if (elapsed_sec(t_trim) > 0.16 || ub <= real_lb()) break;
             if (locked_set.count(b)) continue;
             for (int l : locked) solver.assume(l);
             solver.assume(-b);
-            solver.limit("conflicts", conf_budget);
+            solver.limit("conflicts", 100);
             int tres = solver.solve();
             solver.limit("conflicts", -1);
             if (tres == 10) {
@@ -535,34 +759,6 @@ int main(int argc, char** argv) {
                 }
             }
         }
-    };
-
-    // 4. Stage 1: Budgeted initial feasibility solve (also triggers light startup BVE if allowed)
-    if (!has_model && nh > 0) {
-        solver.limit("conflicts", heavy_formula ? 1200 : 2500);
-        int init_res = solver.solve();
-        solver.limit("conflicts", -1);
-        if (init_res == 20) {
-            std::printf("s UNSATISFIABLE\n");
-            return 0;
-        } else if (init_res == 10) {
-            auto m = extract_model();
-            uint64_t cost = 0;
-            if (wcnf.verify_and_eval(m, cost)) {
-                ub = cost;
-                best_model = std::move(m);
-                has_model = true;
-                std::printf("o %llu\n", static_cast<unsigned long long>(ub));
-                std::fflush(stdout);
-            }
-        }
-    }
-
-    // Lock out heavy inprocessing permanently before incremental probing / Trim-SAT / OLL
-    CaDiCaL::GlassBox::set_phase(solver, CaDiCaL::GlassPhase::CORE_EXTRACT);
-
-    if (!heavy_formula) {
-        run_trim_sat(0.18, 60, 100);
     }
 
     std::vector<Totalizer> tots;
@@ -623,7 +819,6 @@ int main(int argc, char** argv) {
             auto it = active_w.find(b);
             if (it == active_w.end()) continue;
 
-            // A. Assume violation (b = 1): if UNSAT, soft clause is unconditionally satisfied for FREE
             solver.assume(b);
             int pres = solver.propagate();
             if (pres == 20) {
@@ -647,7 +842,6 @@ int main(int argc, char** argv) {
             }
             solver.reset_assumptions();
 
-            // B. Assume satisfaction (-b = 1): if UP-UNSAT, b is a forced sz=1 core (+weight to LB)
             solver.assume(-b);
             int sprop = solver.propagate();
             solver.reset_assumptions();
@@ -660,7 +854,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // C. Fast 60-conflict backbone check when compact
         if (nh <= 50000 && active_w.size() <= 250 && (!has_model || real_lb() < ub)) {
             std::vector<int> bb_lits;
             bb_lits.reserve(active_w.size());
@@ -669,7 +862,7 @@ int main(int argc, char** argv) {
                 return active_w[a] > active_w[b];
             });
             for (int b : bb_lits) {
-                if (elapsed_sec(t_probe) > 0.28 || (has_model && real_lb() >= ub)) break;
+                if (elapsed_sec(t_probe) > 0.25 || (has_model && real_lb() >= ub)) break;
                 auto it = active_w.find(b);
                 if (it == active_w.end()) continue;
                 solver.assume(-b);
@@ -699,7 +892,8 @@ int main(int argc, char** argv) {
     }
 
     if (has_model && real_lb() >= ub) {
-        std::printf("c stats mode=preproc sat_calls=0 cores=0 forced=%llu hard_u=%llu t=%.3fs\n",
+        std::printf("c stats mode=preproc sat_calls=0 cores=0 lsu=%llu forced=%llu hard_u=%llu t=%.3fs\n",
+                    static_cast<unsigned long long>(linearsu_drops),
                     static_cast<unsigned long long>(forced_units),
                     static_cast<unsigned long long>(hardened_units),
                     elapsed_sec(t_start));
@@ -720,13 +914,12 @@ int main(int argc, char** argv) {
         return true;
     };
 
-    // 6. Shuffled Core Trimming + Chunked Deletion Minimization (handles cores up to sz=128 within 25ms)
+    // 6. Shuffled Core Trimming + Chunked Deletion Minimization
     std::mt19937 trim_rng(20270801U);
     auto minimize_core = [&](std::vector<int>& core) {
         if (!use_min || core.size() <= 1) return;
         auto t_min = std::chrono::steady_clock::now();
 
-        // Phase A: Reversed + Shuffled Core Trimming
         int trim_budget = heavy_formula ? 40 : 120;
         for (int tr = 0; tr < 4 && core.size() > 1 && elapsed_sec(t_min) < 0.012; ++tr) {
             if (tr == 0) std::reverse(core.begin(), core.end());
@@ -759,14 +952,12 @@ int main(int argc, char** argv) {
             return;
         }
 
-        // Sort ascending by weight so lightest literals are tested for removal first (maximizes w_min)
         std::sort(core.begin(), core.end(), [&](int a, int b) {
             uint64_t wa = active_w.count(a) ? active_w[a] : 0;
             uint64_t wb = active_w.count(b) ? active_w[b] : 0;
             return (wa != wb) ? (wa < wb) : (a < b);
         });
 
-        // Phase B: Chunked deletion for medium/large cores (sz 21..128)
         int conf_budget = heavy_formula ? 25 : 60;
         if (core.size() > 20) {
             size_t chunk = std::max<size_t>(4, core.size() / 8);
@@ -799,7 +990,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Phase C: 1-by-1 deletion on compact residual core
         size_t i = 0;
         int attempts = 0;
         int max_attempts = heavy_formula ? 10 : 20;
@@ -840,10 +1030,11 @@ int main(int argc, char** argv) {
     uint64_t amo_cores = 0;
 
     auto print_done = [&](const char* mode) {
-        std::printf("c stats mode=%s sat_calls=%llu cores=%llu exhaust=%llu amo=%llu forced=%llu hard_u=%llu tot=%zu gcd=%llu t=%.3fs\n",
+        std::printf("c stats mode=%s sat_calls=%llu cores=%llu lsu=%llu exhaust=%llu amo=%llu forced=%llu hard_u=%llu tot=%zu gcd=%llu t=%.3fs\n",
                     mode,
                     static_cast<unsigned long long>(sat_calls),
                     static_cast<unsigned long long>(cores_found),
+                    static_cast<unsigned long long>(linearsu_drops),
                     static_cast<unsigned long long>(exhausted_steps),
                     static_cast<unsigned long long>(amo_cores),
                     static_cast<unsigned long long>(forced_units),
@@ -892,7 +1083,7 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        // Tight Loandra Residual Switch: unit scaled weights, gap <= 12, compact residual set
+        // Tight Loandra Residual Switch
         bool all_unit = true;
         for (const auto& kv : active_w) {
             if (kv.second != 1) { all_unit = false; break; }
@@ -969,7 +1160,6 @@ int main(int argc, char** argv) {
             lower_strat();
             continue;
         }
-        // Order original soft literals BEFORE Totalizer outputs, descending weight, to prevent core snowballs
         std::sort(stratum.begin(), stratum.end(), [&](int a, int b) {
             bool ta = (tot_owner.find(a) != tot_owner.end());
             bool tb = (tot_owner.find(b) != tot_owner.end());
@@ -1020,9 +1210,8 @@ int main(int argc, char** argv) {
                     has_model = true;
                     std::printf("o %llu\n", static_cast<unsigned long long>(ub));
                     std::fflush(stdout);
-                    if (!heavy_formula && ub > real_lb()) {
-                        run_trim_sat(0.012, 15, 30);
-                    }
+                    // Quick 25ms NuWeighting polish on every new OLL model!
+                    run_nuweighting_ls(wcnf, w_gcd, ub, has_model, best_model, 0.025, 2);
                     harden_above_gap();
                 }
 
@@ -1100,7 +1289,6 @@ int main(int argc, char** argv) {
                         size_t new_tid = tots.size();
                         tots.emplace_back(core);
 
-                        // RC2 Core Exhaustion with leak-free propagate() + wall-capped conflict probe
                         auto t_ex = std::chrono::steady_clock::now();
                         int bound = 2;
                         int exhaust_budget = heavy_formula ? 0 : 60;
