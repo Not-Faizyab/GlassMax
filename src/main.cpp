@@ -1170,7 +1170,7 @@ struct NuWLSEngine {
                     size_t lim = std::min<size_t>(512, unsat_s.size());
                     for (size_t k = 0; k < lim; ++k) {
                         uint32_t ci = (unsat_s.size() <= 512) ? unsat_s[k] : unsat_s[rng() % unsat_s.size()];
-                        double inc = (is_weighted ? tuned_soft_w[ci] : s_inc_base);
+                        double inc = is_weighted ? (s_inc_base * tuned_soft_w[ci]) : s_inc_base;
                         s_w[ci] += inc;
                         if (s_w[ci] > max_s_w) max_s_w = s_w[ci];
                         for (uint32_t idx = s_cl_off[ci]; idx < s_cl_off[ci + 1]; ++idx) {
@@ -1184,7 +1184,7 @@ struct NuWLSEngine {
                 size_t lim = std::min<size_t>(512, unsat_s.size());
                 for (size_t k = 0; k < lim; ++k) {
                     uint32_t ci = (unsat_s.size() <= 512) ? unsat_s[k] : unsat_s[rng() % unsat_s.size()];
-                    double inc = is_weighted ? tuned_soft_w[ci] : s_inc_base;
+                    double inc = is_weighted ? (s_inc_base * tuned_soft_w[ci]) : s_inc_base;
                     s_w[ci] += inc;
                     if (s_w[ci] > max_s_w) max_s_w = s_w[ci];
                     for (uint32_t idx = s_cl_off[ci]; idx < s_cl_off[ci + 1]; ++idx) {
@@ -1514,7 +1514,7 @@ int main(int argc, char** argv) {
     }
 
     WCNF wcnf = parse_wcnf(wcnf_path);
-    std::printf("c GlassMax v2.1 | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
+    std::printf("c GlassMax v2.2 | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
                 wcnf.orig_vars, wcnf.num_hard(), wcnf.soft_clauses.size(),
                 static_cast<unsigned long long>(wcnf.base_cost), elapsed_sec(t_start));
     std::fflush(stdout);
@@ -2015,8 +2015,10 @@ int main(int argc, char** argv) {
 
         // Rule 4: Falsified original softs FIRST + their variable-neighbors, rotating cursor across ALL init_obj!
         std::vector<int> falsified;
+        std::vector<int> sat_pool;
         std::unordered_set<int> selected_set;
         falsified.reserve(std::min<size_t>(init_obj.size(), 4096));
+        sat_pool.reserve(std::min<size_t>(init_obj.size(), 8192));
 
         const size_t N = init_obj.size();
         const size_t scan_lim = std::min<size_t>(N, 65536);
@@ -2026,6 +2028,8 @@ int main(int argc, char** argv) {
             if (primal_fixed_obj.count(b)) continue;
             if (!lit_satisfied_in_model(b, coord.best_model)) {
                 if (selected_set.insert(b).second) falsified.push_back(b);
+            } else if (sat_pool.size() < 8192) {
+                sat_pool.push_back(b);
             }
         }
         beaver_cursor = (beaver_cursor + scan_lim) % N;
@@ -2059,19 +2063,28 @@ int main(int argc, char** argv) {
             }
         }
 
+        std::vector<int> sat_rest;
+        sat_rest.reserve(sat_pool.size());
+        for (int b : sat_pool) {
+            if (selected_set.insert(b).second) sat_rest.push_back(b);
+        }
+
         if (all_init_unit) {
             std::shuffle(falsified.begin(), falsified.end(), bv_rng);
             std::shuffle(neighbors.begin(), neighbors.end(), bv_rng);
+            std::shuffle(sat_rest.begin(), sat_rest.end(), bv_rng);
         } else {
             auto wcmp = [&](int a, int b) { return init_w_map[a] > init_w_map[b]; };
             std::stable_sort(falsified.begin(), falsified.end(), wcmp);
             std::stable_sort(neighbors.begin(), neighbors.end(), wcmp);
+            std::stable_sort(sat_rest.begin(), sat_rest.end(), wcmp);
         }
 
         std::vector<int> order;
-        order.reserve(falsified.size() + neighbors.size());
+        order.reserve(falsified.size() + neighbors.size() + sat_rest.size());
         for (int b : falsified) order.push_back(b);
         for (int b : neighbors) order.push_back(b);
+        for (int b : sat_rest) order.push_back(b);
 
         // If SLS found a near-feasible lower-cost assignment, try seeding phases from it on alternating waves!
         if (is_primal && nuwls.has_near_feas && (seed_salt & 1ULL)) {
