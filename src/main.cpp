@@ -172,17 +172,17 @@ struct Coordinator {
         if (has_model) {
             uint64_t verified = 0;
             if (wcnf.verify_and_eval(best_model, verified) && verified == ub) {
-                std::printf("s SATISFIABLE
-");
+                std::printf("s SATISFIABLE\n");
                 print_model(best_model, wcnf.orig_vars);
                 std::exit(0);
             }
         }
-        std::printf("s UNKNOWN
-");
+        std::printf("s UNKNOWN\n");
         std::fflush(stdout);
         std::exit(0);
     }
+
+    std::chrono::steady_clock::time_point last_v_flush = std::chrono::steady_clock::now();
 
     // Invariant I1: sole authority that verifies on untouched WCNF and lowers ub
     bool try_model(std::vector<int8_t> m, uint64_t* out_cost = nullptr) {
@@ -194,7 +194,12 @@ struct Coordinator {
             best_model = std::move(m);
             has_model = true;
             std::printf("o %llu\n", static_cast<unsigned long long>(ub));
-            std::fflush(stdout);
+            if (elapsed_sec(last_v_flush) >= 10.0 && wcnf.orig_vars <= 250000) {
+                print_model(best_model, wcnf.orig_vars);
+                last_v_flush = std::chrono::steady_clock::now();
+            } else {
+                std::fflush(stdout);
+            }
             return true;
         }
         return false;
@@ -238,9 +243,9 @@ public:
         int lit;
     };
 
-    std::vector<ObjEntry> obj;                  // Sorted descending by original weight w
-    std::unordered_map<int, uint32_t> var_idx;  // abs(lit) -> index in obj
-    std::vector<int8_t> val_state;              // 0=unassigned, +1=penalty true, -1=penalty false
+    std::vector<ObjEntry> obj;        // Sorted descending by original weight w
+    std::vector<int32_t> var_idx;     // Flat O(1) lookup: abs(lit) -> index in obj (-1 if unobserved)
+    std::vector<int8_t> val_state;    // 0=unassigned, +1=penalty true, -1=penalty false
     std::vector<std::vector<uint32_t>> lit_cores;
 
     struct CoreState {
@@ -248,6 +253,14 @@ public:
         uint32_t true_cnt = 0;
     };
     std::vector<CoreState> cores;
+    std::vector<uint32_t> tmp_core_cnt;
+    std::vector<uint32_t> tmp_core_gen;
+    uint32_t cur_gen = 1;
+
+    std::vector<DualCore> staged_dcores;
+    bool has_staged_dcores = false;
+    uint64_t core_sync_count = 0;
+
     __uint128_t dual_lb_sum = 0;
     __uint128_t raw_trail_cost = 0;
     __uint128_t res_trail_cost = 0;
@@ -257,25 +270,28 @@ public:
     std::vector<std::pair<uint32_t, int8_t>> trail;
     std::vector<size_t> level_starts;
 
-    // Multi-reason table (never overwritten across consecutive propagations!)
     std::unordered_map<int, std::vector<int>> reason_map;
     std::unordered_map<int, size_t> reason_cursor;
     std::vector<int> in_flight_props;
     int props_this_level = 0;
     size_t scan_cursor = 0;
 
-    // Lazy external conflict / model-blocking clause
     std::vector<int> pending_clause;
     size_t pending_cursor = 0;
     bool has_pending_clause = false;
 
     void init(CaDiCaL::Solver& s, const std::vector<std::pair<uint64_t, int>>& init_obj_desc) {
+        // Disable chronological backtracking so trail levels stay strictly monotonic (reason_map safety!)
+        s.set("chrono", 0);
+        int max_v = 0;
         obj.reserve(init_obj_desc.size());
-        var_idx.reserve(init_obj_desc.size() * 2 + 16);
         for (const auto& [w, lit] : init_obj_desc) {
-            uint32_t idx = static_cast<uint32_t>(obj.size());
             obj.push_back({w, w, lit});
-            var_idx[std::abs(lit)] = idx;
+            max_v = std::max(max_v, std::abs(lit));
+        }
+        var_idx.assign(static_cast<size_t>(max_v) + 1, -1);
+        for (uint32_t i = 0; i < obj.size(); ++i) {
+            var_idx[std::abs(obj[i].lit)] = static_cast<int32_t>(i);
         }
         val_state.assign(obj.size(), 0);
         lit_cores.assign(obj.size(), {});
@@ -285,7 +301,11 @@ public:
         }
     }
 
-    // Monotonic budget tightening at decision level 0 (Invariant I6: budget never loosens!)
+    inline int32_t lookup_idx(int lit) const {
+        int v = std::abs(lit);
+        return (v > 0 && static_cast<size_t>(v) < var_idx.size()) ? var_idx[v] : -1;
+    }
+
     void tighten_budget(uint64_t new_K) {
         __uint128_t nk = static_cast<__uint128_t>(new_K);
         if (nk < budget) {
@@ -296,26 +316,26 @@ public:
         }
     }
 
-    // Sync U-valid dual cores at decision level 0 (Invariant I7: sum_{j ni b} y_j <= w_b)
-    void sync_dual_cores(const std::vector<DualCore>& dcores) {
-        if (!level_starts.empty()) return;  // Only refresh at decision level 0!
+    void apply_staged_cores() {
+        if (!has_staged_dcores || !level_starts.empty()) return;
+        has_staged_dcores = false;
+        ++core_sync_count;
         cores.clear();
         for (auto& lc : lit_cores) lc.clear();
         for (auto& e : obj) e.res_w = e.w;
         dual_lb_sum = 0;
 
-        for (const auto& dc : dcores) {
+        for (const auto& dc : staged_dcores) {
             if (dc.y == 0 || dc.lits.empty()) continue;
             uint64_t ok_y = dc.y;
             std::vector<uint32_t> idxs;
             idxs.reserve(dc.lits.size());
             bool all_ok = true;
             for (int b : dc.lits) {
-                auto it = var_idx.find(std::abs(b));
-                if (it == var_idx.end() || obj[it->second].lit != b) { all_ok = false; break; }
-                uint32_t idx = it->second;
+                int32_t idx = lookup_idx(b);
+                if (idx < 0 || obj[idx].lit != b) { all_ok = false; break; }
                 if (obj[idx].res_w < ok_y) ok_y = obj[idx].res_w;
-                idxs.push_back(idx);
+                idxs.push_back(static_cast<uint32_t>(idx));
             }
             if (!all_ok || ok_y == 0) continue;
             uint32_t cid = static_cast<uint32_t>(cores.size());
@@ -326,8 +346,9 @@ public:
                 lit_cores[idx].push_back(cid);
             }
         }
+        tmp_core_cnt.assign(cores.size(), 0U);
+        tmp_core_gen.assign(cores.size(), 0U);
 
-        // Recompute level-0 trail accumulators cleanly
         raw_trail_cost = 0;
         res_trail_cost = 0;
         core_extra_lb = 0;
@@ -342,18 +363,23 @@ public:
         }
     }
 
+    // Stage dual cores; apply immediately if at level 0, else automatically on next notify_backtrack(0)!
+    void sync_dual_cores(const std::vector<DualCore>& dcores) {
+        staged_dcores = dcores;
+        has_staged_dcores = true;
+        if (level_starts.empty()) apply_staged_cores();
+    }
+
     inline __uint128_t current_lb() const {
         return dual_lb_sum + res_trail_cost + core_extra_lb;
     }
 
     void assign_one(int lit) {
-        auto it = var_idx.find(std::abs(lit));
-        if (it == var_idx.end()) return;
-        uint32_t idx = it->second;
-        if (val_state[idx] != 0) return;
+        int32_t idx = lookup_idx(lit);
+        if (idx < 0 || val_state[idx] != 0) return;
         int8_t sgn = (lit == obj[idx].lit) ? 1 : -1;
         val_state[idx] = sgn;
-        trail.push_back({idx, sgn});
+        trail.push_back({static_cast<uint32_t>(idx), sgn});
         if (sgn == 1) {
             raw_trail_cost += obj[idx].w;
             res_trail_cost += obj[idx].res_w;
@@ -400,10 +426,9 @@ public:
                 }
             }
         }
-        // Only clear in-flight reasons whose literal never entered the trail
         for (int plit : in_flight_props) {
-            auto vit = var_idx.find(std::abs(plit));
-            if (vit == var_idx.end() || val_state[vit->second] == 0) {
+            int32_t idx = lookup_idx(plit);
+            if (idx < 0 || val_state[idx] == 0) {
                 reason_map.erase(plit);
                 reason_cursor.erase(plit);
             }
@@ -413,23 +438,78 @@ public:
         has_pending_clause = false;
         pending_clause.clear();
         pending_cursor = 0;
+        if (new_level == 0 && has_staged_dcores) {
+            apply_staged_cores();
+        }
+    }
+
+    // Build minimal sound subset S of true trail literals (plus optional seed_idx) whose LB exceeds budget!
+    void fill_minimal_explanation(int32_t seed_idx, std::vector<int>& out_lits) {
+        out_lits.clear();
+        if (seed_idx >= 0) out_lits.push_back(-obj[seed_idx].lit);
+
+        std::vector<uint32_t> trues;
+        trues.reserve(trail.size());
+        for (const auto& [tidx, sgn] : trail) {
+            if (sgn == 1) trues.push_back(tidx);
+        }
+        // Sort ascending by idx == descending by original weight w (obj is sorted descending by w!)
+        std::sort(trues.begin(), trues.end());
+
+        if (cores.empty()) {
+            __uint128_t acc = (seed_idx >= 0) ? static_cast<__uint128_t>(obj[seed_idx].w) : 0;
+            for (uint32_t tidx : trues) {
+                out_lits.push_back(-obj[tidx].lit);
+                acc += obj[tidx].w;
+                if (acc > budget) break;
+            }
+            return;
+        }
+
+        if (++cur_gen == 0) {
+            std::fill(tmp_core_gen.begin(), tmp_core_gen.end(), 0U);
+            cur_gen = 1;
+        }
+        __uint128_t acc = dual_lb_sum;
+        auto add_idx = [&](uint32_t idx) {
+            acc += obj[idx].res_w;
+            for (uint32_t cid : lit_cores[idx]) {
+                if (tmp_core_gen[cid] != cur_gen) {
+                    tmp_core_gen[cid] = cur_gen;
+                    tmp_core_cnt[cid] = 1U;
+                } else {
+                    if (++tmp_core_cnt[cid] >= 2U) acc += cores[cid].y;
+                }
+            }
+        };
+        if (seed_idx >= 0) add_idx(static_cast<uint32_t>(seed_idx));
+        for (uint32_t tidx : trues) {
+            out_lits.push_back(-obj[tidx].lit);
+            add_idx(tidx);
+            if (acc > budget) break;
+        }
     }
 
     bool cb_check_found_model(const std::vector<int>& model) override {
         __uint128_t cost = 0;
-        std::vector<int> true_lits;
+        std::vector<uint32_t> true_idxs;
         for (int lit : model) {
-            auto it = var_idx.find(std::abs(lit));
-            if (it != var_idx.end() && lit == obj[it->second].lit) {
-                cost += obj[it->second].w;
-                true_lits.push_back(lit);
+            int32_t idx = lookup_idx(lit);
+            if (idx >= 0 && lit == obj[idx].lit) {
+                cost += obj[idx].w;
+                true_idxs.push_back(static_cast<uint32_t>(idx));
             }
         }
         if (cost <= budget) return true;
-        // Exact B(ub)-valid blocking clause over true objective literals in this model (I6)
+        // Minimal B(ub)-valid blocking clause over highest-weight true objective literals (I6)
+        std::sort(true_idxs.begin(), true_idxs.end());
         pending_clause.clear();
-        pending_clause.reserve(true_lits.size());
-        for (int l : true_lits) pending_clause.push_back(-l);
+        __uint128_t acc = 0;
+        for (uint32_t idx : true_idxs) {
+            pending_clause.push_back(-obj[idx].lit);
+            acc += obj[idx].w;
+            if (acc > budget) break;
+        }
         pending_cursor = 0;
         has_pending_clause = true;
         return false;
@@ -453,10 +533,7 @@ public:
 #endif
 
     void build_trail_conflict() {
-        pending_clause.clear();
-        for (const auto& [idx, sgn] : trail) {
-            if (sgn == 1) pending_clause.push_back(-obj[idx].lit);
-        }
+        fill_minimal_explanation(-1, pending_clause);
         pending_cursor = 0;
         has_pending_clause = true;
     }
@@ -479,7 +556,6 @@ public:
         if (props_this_level >= 192 || obj.empty()) return 0;
 
         __uint128_t slack = budget - lb;
-        // Sorted descending by original weight w: since delta_i <= obj[i].w, break immediately when w <= slack!
         if (static_cast<__uint128_t>(obj[0].w) <= slack) return 0;
 
         const size_t N = obj.size();
@@ -489,7 +565,7 @@ public:
         for (size_t step = 0; step < max_scan; ++step) {
             size_t i = (start + step < N) ? (start + step) : (start + step - N);
             if (static_cast<__uint128_t>(obj[i].w) <= slack) {
-                if (start == 0) break;  // Sorted descending -> all subsequent weights are <= slack!
+                if (start == 0) break;
                 continue;
             }
             if (val_state[i] != 0) continue;
@@ -502,11 +578,7 @@ public:
                 int prop_lit = -obj[i].lit;
                 if (reason_map.count(prop_lit)) continue;
                 auto& rvec = reason_map[prop_lit];
-                rvec.clear();
-                rvec.push_back(prop_lit);
-                for (const auto& [tidx, sgn] : trail) {
-                    if (sgn == 1) rvec.push_back(-obj[tidx].lit);
-                }
+                fill_minimal_explanation(static_cast<int32_t>(i), rvec);
                 reason_cursor[prop_lit] = 0;
                 in_flight_props.push_back(prop_lit);
                 ++props_this_level;
@@ -519,7 +591,10 @@ public:
 
     int cb_add_reason_clause_lit(int propagated_lit) override {
         auto it = reason_map.find(propagated_lit);
-        if (it == reason_map.end()) return 0;
+        if (it == reason_map.end()) {
+            std::fprintf(stderr, "FATAL [NativeProp]: missing reason clause for lit=%d\n", propagated_lit);
+            std::exit(2);
+        }
         size_t& cur = reason_cursor[propagated_lit];
         if (cur >= it->second.size()) {
             cur = 0;
@@ -1565,6 +1640,7 @@ int main(int argc, char** argv) {
     bool force_native_prop = false;
     bool force_dual_split = false;
     bool force_bnb = false;
+    bool exact_track = false;
     bool trace = false;
     double time_limit_sec = 0.0;
 
@@ -1579,6 +1655,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--test-bnb") == 0) force_bnb = true;
         else if (std::strcmp(argv[i], "--strict") == 0) g_strict_mode = true;
         else if (std::strcmp(argv[i], "--time-limit") == 0 && i + 1 < argc) time_limit_sec = std::atof(argv[++i]);
+        else if (std::strcmp(argv[i], "--track") == 0 && i + 1 < argc) { ++i; exact_track = (std::strcmp(argv[i], "exact") == 0); }
         else if (std::strcmp(argv[i], "--trace") == 0) trace = true;
         else if (argv[i][0] != '-') wcnf_path = argv[i];
     }
@@ -1913,10 +1990,7 @@ int main(int argc, char** argv) {
     const size_t live_clauses_est = std::max<size_t>(50000, nh + wcnf.soft_clauses.size());
     bool adder_fits_63 = false;
     size_t est_adder_cl = WeightedAdder::estimate_clauses(init_obj, adder_fits_63);
-    size_t est_tot_cl = init_obj.size() * std::min<size_t>(init_obj.size(), 128) * 2ULL;
-
-    bool admit_tot = !force_native_prop && all_init_unit && init_obj.size() >= 2 &&
-                     init_obj.size() <= 6000 && est_tot_cl <= std::max<size_t>(250000, live_clauses_est);
+    const uint64_t init_max_w = init_obj.empty() ? 1ULL : init_obj[0].first;
     bool admit_adder = !force_native_prop && !all_init_unit && adder_fits_63 &&
                        init_obj.size() >= 2 && init_obj.size() <= 3500 &&
                        est_adder_cl <= std::max<size_t>(180000, live_clauses_est);
@@ -1976,7 +2050,14 @@ int main(int argc, char** argv) {
         for (int u : shared_u_units) { primal_solver->add(u); primal_solver->add(0); }
         for (int b : primal_fixed_obj) { primal_solver->add(-b); primal_solver->add(0); }
 
-        if (admit_tot) {
+        uint64_t ub_sc_now = (coord.ub >= wcnf.base_cost) ? ((coord.ub - wcnf.base_cost) / w_gcd) : 0ULL;
+        uint64_t cur_K = (ub_sc_now > init_lb_scaled) ? (ub_sc_now - init_lb_scaled - 1) : 0ULL;
+        __uint128_t actual_tot_cl = static_cast<__uint128_t>(init_obj.size()) *
+                                    std::min<__uint128_t>(init_obj.size(), std::max<__uint128_t>(1, cur_K)) * 2;
+        bool tot_fits_actual_K = !force_native_prop && all_init_unit && init_obj.size() >= 2 &&
+                                 actual_tot_cl <= static_cast<__uint128_t>(std::max<size_t>(300000, live_clauses_est * 2));
+
+        if (tot_fits_actual_K) {
             std::vector<int> ulits; ulits.reserve(init_obj.size());
             for (const auto& [w, b] : init_obj) ulits.push_back(b);
             primal_tot = std::make_unique<Totalizer>(ulits);
@@ -2503,22 +2584,26 @@ int main(int argc, char** argv) {
         }
     };
 
+    uint64_t last_harden_gap = std::numeric_limits<uint64_t>::max();
     auto harden_above_gap = [&]() {
         if (!coord.has_model || coord.optimal_by_bounds()) return;
         if (!coord.oll_lb_valid) { dual_ascent_and_rc_fix(); return; }
         uint64_t g_scaled = coord.oll_gap_scaled();
-        std::vector<int> to_harden;
-        for (const auto& kv : active_w) {
-            if (kv.second > g_scaled) to_harden.push_back(kv.first);
-        }
-        for (int b : to_harden) {
-            auto it = active_w.find(b);
-            if (it == active_w.end()) continue;
-            active_w.erase(it);
-            dual_solver.add(-b);
-            dual_solver.add(0);
-            if (init_w_map.count(b)) push_b_valid_orig_fixing(b);
-            ++hardened_units;
+        if (g_scaled < init_max_w && g_scaled < last_harden_gap) {
+            last_harden_gap = g_scaled;
+            std::vector<int> to_harden;
+            for (const auto& kv : active_w) {
+                if (kv.second > g_scaled) to_harden.push_back(kv.first);
+            }
+            for (int b : to_harden) {
+                auto it = active_w.find(b);
+                if (it == active_w.end()) continue;
+                active_w.erase(it);
+                dual_solver.add(-b);
+                dual_solver.add(0);
+                if (init_w_map.count(b)) push_b_valid_orig_fixing(b);
+                ++hardened_units;
+            }
         }
         dual_ascent_and_rc_fix();
     };
@@ -2689,10 +2774,9 @@ int main(int argc, char** argv) {
     std::mt19937 trim_rng(20270801U);
     auto minimize_core = [&](std::vector<int>& core, uint64_t core_confs) {
         if (!use_min || core.size() <= 1) return;
-        auto t_min = std::chrono::steady_clock::now();
-
+        
         int trim_budget = std::clamp(static_cast<int>(core_confs / 4 + 35), 40, 180);
-        for (int tr = 0; tr < 4 && core.size() > 1 && elapsed_sec(t_min) < 0.014; ++tr) {
+        for (int tr = 0; tr < 4 && core.size() > 1 && !should_stop(); ++tr) {
             if (tr == 0) std::reverse(core.begin(), core.end());
             else std::shuffle(core.begin(), core.end(), trim_rng);
 
@@ -2727,7 +2811,7 @@ int main(int argc, char** argv) {
         if (core.size() > 20) {
             size_t chunk = std::max<size_t>(4, core.size() / 8);
             size_t pos = 0;
-            while (pos < core.size() && core.size() > 12 && elapsed_sec(t_min) < 0.020) {
+            while (pos < core.size() && core.size() > 12 && !should_stop()) {
                 size_t end = std::min(core.size(), pos + chunk);
                 for (size_t j = 0; j < core.size(); ++j) {
                     if (j < pos || j >= end) dual_solver.assume(-core[j]);
@@ -2752,7 +2836,7 @@ int main(int argc, char** argv) {
         std::unordered_set<int> essential;
         int attempts = 0;
         size_t i = 0;
-        while (i < core.size() && core.size() > 2 && attempts < 24 && elapsed_sec(t_min) < 0.025) {
+        while (i < core.size() && core.size() > 2 && attempts < 24 && !should_stop()) {
             int cand = core[i];
             if (essential.count(cand)) { ++i; continue; }
             ++attempts;
@@ -3122,8 +3206,7 @@ int main(int argc, char** argv) {
                             tots.emplace_back(core);
 
                             // Core exhaustion proportional to actual core-finding conflicts & success rate!
-                            auto t_ex = std::chrono::steady_clock::now();
-                            int bound = 2;
+                                                        int bound = 2;
                             int exhaust_budget = std::clamp(
                                 static_cast<int>((static_cast<double>(core_confs) * 0.25 + 12.0) * (0.3 + exhaust_hit_rate)),
                                 10, 400);
@@ -3139,7 +3222,7 @@ int main(int argc, char** argv) {
                                 int eres = dual_solver.propagate();
                                 dual_solver.reset_assumptions();
 
-                                if (eres != 20 && exhaust_budget > 0 && elapsed_sec(t_ex) < 0.015) {
+                                if (eres != 20 && exhaust_budget > 0 && !should_stop() && (bound - 2) < 16) {
                                     dual_solver.assume(-out_k);
                                     dual_solver.limit("conflicts", exhaust_budget);
                                     eres = dual_solver.solve();
@@ -3293,7 +3376,8 @@ int main(int argc, char** argv) {
         bool productive = (d_ub > 0 || d_lb > 0);
 
         // True yield per unit solver work (normalized to 10k work units for stable UCB scaling)
-        double frac_closed = static_cast<double>(d_ub + d_lb) / static_cast<double>(gap_before);
+        double lb_weight = exact_track ? 1.0 : 0.05;
+        double frac_closed = (static_cast<double>(d_ub) + lb_weight * static_cast<double>(d_lb)) / static_cast<double>(gap_before);
         double instant_yield = std::min(2.5, (frac_closed * 10000.0) / std::max(500.0, work_spent));
         arm_yield[chosen] = 0.65 * arm_yield[chosen] + 0.35 * instant_yield;
 
