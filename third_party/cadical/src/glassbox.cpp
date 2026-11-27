@@ -6,12 +6,12 @@
 
 namespace CaDiCaL {
 
-void GlassBox::configure_maxsat(Solver& s, bool huge_formula) {
+void GlassBox::configure_maxsat(Solver& s, bool heavy_formula) {
     Internal* in = s.internal;
     in->opts.walk = false;
     in->opts.lucky = false;
     in->opts.factor = false;
-    if (huge_formula) {
+    if (heavy_formula) {
         in->opts.elim = false;
         in->opts.probe = false;
         in->opts.vivify = false;
@@ -23,9 +23,6 @@ void GlassBox::set_phase(Solver& s, GlassPhase phase) {
     if (phase == GlassPhase::CORE_EXTRACT) {
         in->opts.vivify = false;
         in->opts.probe = false;
-    } else {
-        in->opts.vivify = true;
-        in->opts.probe = true;
     }
 }
 

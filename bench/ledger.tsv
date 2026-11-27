@@ -2,3 +2,4 @@ run_id	git_sha	branch	config	unw_solved	w_solved	total_solved	par2	max_rss_mb	fu
 20261125_120321_smoke10	04ef92d	main	smoke10(5s)	0/10	0/0	0/10	10.00	0.0	300/300_pass	harness smoke test
 20261125_120558_smoke10	04ef92d	main	smoke10(10s)	0/10	0/0	0/10	20.00	0.0	300/300_pass	real runsolver smoke10
 20261125_141029_v0.2-glassbox-60s	5b250ea	main	v0.2-glassbox-60s(60s)	0/175	0/211	0/386	120.00	0.0	300/300_pass	Phase 2 GlassBox OLL + CoreMin + Disjoint + AMO
+20261126_132504_v0.3-smoke20	fef6d97	exp/phase3-native-opt	v0.3-smoke20(10s)	0/20	0/0	0/20	20.00	0.0	300/300_pass	v0.3 native trail-cost pruning + WalkSAT + CSR smoke20
