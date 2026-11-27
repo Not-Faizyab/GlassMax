@@ -236,7 +236,6 @@ struct NuWLSEngine {
         ensure_built();
         if (!ready) return;
 
-        // Scale down budgets automatically on tiny fuzz instances so 500 fuzz tests finish in seconds
         bool tiny = (n <= 200 && nh <= 1000 && ns <= 1000);
         if (tiny) {
             max_time_sec = std::min(max_time_sec, 0.012);
@@ -252,7 +251,6 @@ struct NuWLSEngine {
             return static_cast<double>(rng() >> 11) * (1.0 / 9007199254740992.0);
         };
 
-        // Exact NuWeighting hyperparameters
         const double h_inc = (nh == 0) ? 0.0 : (is_weighted ? 1.0 : 2.0);
         const double s_inc = is_weighted ? (nh > 0 ? 6.0 : 3.0) : 1.0;
         const double soft_inc_ratio = is_weighted ? 1.00144 : 1.00003;
@@ -279,7 +277,6 @@ struct NuWLSEngine {
         std::vector<int32_t> good_vars;
         std::vector<int32_t> pos_good(static_cast<size_t>(n) + 1, -1);
 
-        // Discounted-reward BandMaxSAT state (NuWeighting.h:1095-1270)
         std::vector<double> clause_score(ns, 0.0);
         std::vector<uint32_t> selected_times(ns, 0);
         std::vector<uint32_t> selected_clauses(static_cast<size_t>(backward_step), 0);
@@ -349,7 +346,6 @@ struct NuWLSEngine {
             }
         }
 
-        // Exact initial sat_cnt, sat_xor, cur_cost, and unified score[v]
         for (uint32_t ci = 0; ci < nh; ++ci) {
             int32_t sc = 0, sx = 0;
             uint32_t beg = h_cl_off[ci], end = h_cl_off[ci + 1];
@@ -526,7 +522,6 @@ struct NuWLSEngine {
 
         auto update_clause_weights = [&]() {
             if (nh > 0) {
-                // 1. Always bump unsatisfied hard clauses by h_inc
                 for (uint32_t ci : unsat_h) {
                     h_w[ci] += h_inc;
                     for (uint32_t idx = h_cl_off[ci]; idx < h_cl_off[ci + 1]; ++idx) {
@@ -535,7 +530,6 @@ struct NuWLSEngine {
                         sync_good(u);
                     }
                 }
-                // 2. NuWeighting Conditional Soft Update: ONLY grow soft weights when cur_cost >= ub!
                 if (!has_model || cur_cost >= ub) {
                     if (ns <= 20000) {
                         for (uint32_t ci = 0; ci < ns; ++ci) {
@@ -571,7 +565,6 @@ struct NuWLSEngine {
                     }
                 }
             } else {
-                // Pure MaxSAT (nh == 0): bump unsatisfied soft clauses
                 for (uint32_t ci : unsat_s) {
                     double inc = is_weighted ? tuned_soft_w[ci] : s_inc;
                     s_w[ci] += inc;
@@ -671,7 +664,6 @@ struct NuWLSEngine {
                         }
                     }
                 } else {
-                    // Feasible local minimum -> BandMaxSAT UCB over ArmNum = 12 sampled unsat soft clauses
                     uint32_t sel_c = unsat_s[rng() % unsat_s.size()];
                     if (unsat_s.size() > 1) {
                         uint32_t sampled[12];
@@ -750,7 +742,6 @@ struct NuWLSEngine {
             if (chosen_v <= 0) break;
             flip_var(chosen_v, step);
 
-            // O(1) improvement check (ZERO verify_and_eval scans in hot loop!)
             if (unsat_h.empty() && (!has_model || cur_cost < ub)) {
                 ub = cur_cost;
                 best_model = val;
@@ -763,7 +754,6 @@ struct NuWLSEngine {
             }
         }
 
-        // Single final sanity check after exiting hot loop
         if (improved_any && has_model) {
             uint64_t verified = 0;
             if (!wcnf.verify_and_eval(best_model, verified) || verified != ub) {
@@ -966,7 +956,7 @@ int main(int argc, char** argv) {
     }
 
     WCNF wcnf = parse_wcnf(wcnf_path);
-    std::printf("c GlassMax v1.6 | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
+    std::printf("c GlassMax v1.7 | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
                 wcnf.orig_vars, wcnf.num_hard(), wcnf.soft_clauses.size(),
                 static_cast<unsigned long long>(wcnf.base_cost), elapsed_sec(t_start));
     std::fflush(stdout);
@@ -995,7 +985,7 @@ int main(int argc, char** argv) {
 
     // 1. Pure MaxSAT (hard == 0): NuWeighting seed + 64-bit Bitboard BnB
     if (wcnf.num_hard() == 0) {
-        nuwls.search(ub, has_model, best_model, 0.30, 0.08, 0.15, 20271601ULL);
+        nuwls.search(ub, has_model, best_model, 0.30, 0.08, 0.15, 20271701ULL);
         if (wcnf.orig_vars <= 64) {
             if (!has_model || ub > wcnf.base_cost) {
                 solve_bitboard_bnb(wcnf, ub, has_model, best_model);
@@ -1006,13 +996,15 @@ int main(int argc, char** argv) {
         }
     }
 
+    size_t nh = wcnf.num_hard();
     bool allow_init_elim = (wcnf.hard_lits.size() <= 150000ULL) && (wcnf.orig_vars <= 40000);
     bool heavy_formula = (wcnf.hard_lits.size() > 350000ULL) || (wcnf.orig_vars > 80000);
-    bool ultra_heavy = (wcnf.orig_vars > 250000) || (wcnf.hard_lits.size() > 3000000ULL);
+    bool ultra_heavy = (wcnf.orig_vars > 250000) || (wcnf.hard_lits.size() > 3000000ULL) || (nh > 1500000);
+    bool use_neg_default_phase = (unit_neg_soft >= unit_pos_soft) && !ultra_heavy;
 
     CaDiCaL::Solver solver;
-    // Align CaDiCaL's global default polarity with dominant soft-clause sign (Glucose = false when unit_neg >= unit_pos!)
-    if (unit_neg_soft >= unit_pos_soft) {
+    // Keep CaDiCaL's native phase=1 on >1.5M-clause industrial encodings; align to phase=0 on <=1.5M negative-unit formulas
+    if (use_neg_default_phase) {
         solver.set("phase", 0);
     }
     CaDiCaL::GlassBox::configure_maxsat(solver, allow_init_elim);
@@ -1020,7 +1012,6 @@ int main(int argc, char** argv) {
     int next_var = wcnf.orig_vars + 1;
 
     // 2. Stream hard clauses from flat CSR into CaDiCaL
-    size_t nh = wcnf.num_hard();
     for (size_t i = 0; i < nh; ++i) {
         for (uint32_t idx = wcnf.hard_offsets[i]; idx < wcnf.hard_offsets[i + 1]; ++idx) {
             solver.add(wcnf.hard_lits[idx]);
@@ -1079,7 +1070,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Set soft saved phases on ALL objective vars; on ultra-heavy (>50k softs), also bump EVSIDS so INITSAT decides roots first
     {
         std::vector<int> obj_lits;
         obj_lits.reserve(active_w.size());
@@ -1127,10 +1117,11 @@ int main(int argc, char** argv) {
         return true;
     };
 
-    // 4. Stage 1: Terminator-Capped Optimistic INITSAT (with phase=0 alignment) -> Unbiased Fallback
+    // 4. Stage 1: 3-Shot INITSAT (Optimistic -> Soft-Aligned Fallback -> Native phase=1 Industrial Rescue)
     if (!has_model && nh > 0) {
         int init_res = 0;
 
+        // Shot 1A: Optimistic forced polarities (<= 50k softs, non-ultra-heavy)
         if (active_w.size() <= 50000 && !ultra_heavy) {
             for (const auto& kv : active_w) solver.phase(-kv.first);
             WallClockTerminator term(heavy_formula ? 0.35 : 0.55);
@@ -1142,17 +1133,36 @@ int main(int argc, char** argv) {
             for (const auto& kv : active_w) solver.unphase(kv.first);
         }
 
+        // Shot 1B: Unbiased fallback (exact v1.3 1200-conflict budget on ultra_heavy!)
         if (init_res == 0) {
-            // Re-seed soft saved objective phases before fallback so Phase 1A conflicts don't flip them!
             if (active_w.size() <= 50000) {
                 std::vector<int> obj_lits;
                 obj_lits.reserve(active_w.size());
                 for (const auto& kv : active_w) obj_lits.push_back(kv.first);
                 CaDiCaL::GlassBox::set_saved_objective_phases(solver, obj_lits);
             }
-            solver.limit("conflicts", heavy_formula ? 2000 : 3500);
+            int conf_b = ultra_heavy ? 1200 : (heavy_formula ? 2000 : 3500);
+            WallClockTerminator term(ultra_heavy ? 1.80 : (heavy_formula ? 0.85 : 1.20));
+            solver.connect_terminator(&term);
+            solver.limit("conflicts", conf_b);
             init_res = solver.solve();
             solver.limit("conflicts", -1);
+            solver.disconnect_terminator();
+        }
+
+        // Shot 1C: Native CaDiCaL phase=1 industrial rescue if phase=0 stalled
+        if (init_res == 0 && use_neg_default_phase) {
+            solver.set("phase", 1);
+            std::vector<int> obj_lits;
+            obj_lits.reserve(active_w.size());
+            for (const auto& kv : active_w) obj_lits.push_back(kv.first);
+            CaDiCaL::GlassBox::set_saved_objective_phases(solver, obj_lits);
+            WallClockTerminator term(0.90);
+            solver.connect_terminator(&term);
+            solver.limit("conflicts", 2000);
+            init_res = solver.solve();
+            solver.limit("conflicts", -1);
+            solver.disconnect_terminator();
         }
 
         if (init_res == 20) {
@@ -1175,16 +1185,13 @@ int main(int argc, char** argv) {
     CaDiCaL::GlassBox::set_phase(solver, CaDiCaL::GlassPhase::CORE_EXTRACT);
 
     // Stage 2: Zero-Overhead NuWeighting + Discounted-Reward BandMaxSAT
-    // Exits in 0.22s if cold; runs deep (up to 3.2s) while actively slashing UB!
     if (has_model && ub > real_lb() && nuwls.eligible()) {
-        nuwls.search(ub, has_model, best_model,
-                     heavy_formula ? 2.40 : 3.20,
-                     heavy_formula ? 0.18 : 0.22,
-                     heavy_formula ? 0.70 : 0.90,
-                     20271602ULL);
+        double max_ls = ultra_heavy ? 1.80 : (heavy_formula ? 2.40 : 3.25);
+        double cold_ls = heavy_formula ? 0.18 : 0.22;
+        double hot_ls = (nh <= 300000) ? 1.15 : (heavy_formula ? 0.70 : 0.90);
+        nuwls.search(ub, has_model, best_model, max_ls, cold_ls, hot_ls, 20271702ULL);
     }
 
-    // Bias objective EVSIDS scores for MRS-Beaver & OLL (skip if already biased on ultra-heavy)
     if (!ultra_heavy && active_w.size() <= 50000) {
         std::vector<int> obj_lits;
         std::vector<uint64_t> obj_wts;
@@ -1342,10 +1349,36 @@ int main(int argc, char** argv) {
             base_conf = std::min(600, base_conf + 60);
         }
 
+        // Photo-finish 1-flip Polosat sweep when gap <= 25 (catches 1-clause local minima like 63->62, 51->50!)
+        if (!ultra_heavy && ub > real_lb() && ((ub - real_lb()) / w_gcd) <= 25) {
+            auto t_pf = std::chrono::steady_clock::now();
+            CaDiCaL::GlassBox::set_saved_model_phases(solver, best_model, wcnf.orig_vars);
+            for (const auto& [w, b] : work) {
+                if (elapsed_sec(t_pf) > 0.25 || ub <= real_lb()) break;
+                if (!active_w.count(b) || lit_satisfied_in_model(b, best_model)) continue;
+                solver.assume(-b);
+                solver.limit("conflicts", 250);
+                int r = solver.solve();
+                solver.limit("conflicts", -1);
+                if (r == 10) {
+                    auto m = extract_model();
+                    uint64_t cost = 0;
+                    if (wcnf.verify_and_eval(m, cost) && cost < ub) {
+                        ub = cost;
+                        best_model = std::move(m);
+                        ++beaver_drops;
+                        std::printf("o %llu\n", static_cast<unsigned long long>(ub));
+                        std::fflush(stdout);
+                        CaDiCaL::GlassBox::set_saved_model_phases(solver, best_model, wcnf.orig_vars);
+                    }
+                }
+            }
+        }
+
         for (const auto& [w, b] : work) solver.unphase(b);
 
         if (beaver_drops > 0 && ub > real_lb() && nuwls.eligible()) {
-            nuwls.search(ub, has_model, best_model, 0.45, 0.10, 0.22, 20271603ULL);
+            nuwls.search(ub, has_model, best_model, 0.45, 0.10, 0.22, 20271703ULL);
         }
     }
 
@@ -1635,7 +1668,6 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        // Tight Loandra Residual Switch
         bool all_unit = true;
         for (const auto& kv : active_w) {
             if (kv.second != 1) { all_unit = false; break; }
@@ -1763,7 +1795,7 @@ int main(int argc, char** argv) {
                     std::printf("o %llu\n", static_cast<unsigned long long>(ub));
                     std::fflush(stdout);
                     if (nuwls.eligible() && ub > real_lb()) {
-                        nuwls.search(ub, has_model, best_model, 0.30, 0.05, 0.14, 20271605ULL + sat_calls);
+                        nuwls.search(ub, has_model, best_model, 0.30, 0.05, 0.14, 20271705ULL + sat_calls);
                     }
                     harden_above_gap();
                 }
