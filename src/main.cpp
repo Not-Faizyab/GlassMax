@@ -60,13 +60,14 @@ static void print_model(const std::vector<int8_t>& model, int orig_vars) {
     std::fflush(stdout);
 }
 
-// Flat-CSR O(1) sat_xor Feasible-First BandMaxSAT + NuWLS Local Search Engine
+// Flat-CSR O(1) sat_xor True NuWeighting + Discounted-Reward BandMaxSAT Engine (Zero Hot-Loop O(m) Scans)
 struct NuWLSEngine {
     const WCNF& wcnf;
     uint64_t w_gcd = 1;
     int n = 0;
     size_t nh_raw = 0;
     size_t ns_raw = 0;
+    bool is_weighted = false;
     bool built = false;
     bool ready = false;
 
@@ -75,22 +76,19 @@ struct NuWLSEngine {
     std::vector<uint32_t> h_cl_off, s_cl_off;
     std::vector<int32_t> h_cl_lits, s_cl_lits;
     std::vector<uint64_t> s_real_w;
-    std::vector<int64_t> base_soft_w;
-    int64_t max_base_soft_w = 100;
-    double avg_real_w = 1.0;
+    std::vector<double> tuned_soft_w;
 
     std::vector<uint32_t> h_pos_off, h_neg_off, s_pos_off, s_neg_off;
     std::vector<uint32_t> h_pos_cl, h_neg_cl, s_pos_cl, s_neg_cl;
     std::vector<int8_t> unit_fixed;
 
-    int64_t h_init_w = 100;
-    int64_t h_inc_w = 35;
-    int64_t h_max_w = 6000;
-
     NuWLSEngine(const WCNF& w, uint64_t gcd) : wcnf(w), w_gcd(gcd) {
         n = wcnf.orig_vars;
         nh_raw = wcnf.num_hard();
         ns_raw = wcnf.soft_clauses.size();
+        for (const auto& sc : wcnf.soft_clauses) {
+            if (sc.weight / w_gcd != 1) { is_weighted = true; break; }
+        }
     }
 
     bool eligible() const {
@@ -145,22 +143,18 @@ struct NuWLSEngine {
         nh = static_cast<uint32_t>(h_cl_off.size() - 1);
 
         long double sum_w = 0.0L;
-        long double sum_real = 0.0L;
         for (size_t i = 0; i < ns_raw; ++i) {
             sum_w += static_cast<long double>(std::max<uint64_t>(1, wcnf.soft_clauses[i].weight / w_gcd));
-            sum_real += static_cast<long double>(wcnf.soft_clauses[i].weight);
         }
         long double avg_w = std::max<long double>(1.0L, sum_w / static_cast<long double>(ns_raw));
-        avg_real_w = std::max<double>(1.0, static_cast<double>(sum_real / static_cast<long double>(ns_raw)));
 
         std::vector<uint32_t> sp_cnt(static_cast<size_t>(n) + 1, 0);
         std::vector<uint32_t> sn_cnt(static_cast<size_t>(n) + 1, 0);
         s_cl_off.reserve(ns_raw + 1);
         s_cl_lits.reserve(ns_raw * 2);
         s_real_w.reserve(ns_raw);
-        base_soft_w.reserve(ns_raw);
+        tuned_soft_w.reserve(ns_raw);
         s_cl_off.push_back(0);
-        max_base_soft_w = 100;
 
         for (size_t i = 0; i < ns_raw; ++i) {
             bool taut = false;
@@ -178,13 +172,17 @@ struct NuWLSEngine {
             for (int l : tmp) seen[std::abs(l)] = 0;
             if (taut || tmp.empty()) continue;
 
-            long double sw = static_cast<long double>(std::max<uint64_t>(1, wcnf.soft_clauses[i].weight / w_gcd));
-            long double norm = (sw * 100.0L) / avg_w;
-            int64_t bw = std::max<int64_t>(1, static_cast<int64_t>(std::llround(std::clamp<long double>(norm, 1.0L, 4000.0L))));
-            if (bw > max_base_soft_w) max_base_soft_w = bw;
+            double tw = 1.0;
+            if (is_weighted) {
+                long double sw = static_cast<long double>(std::max<uint64_t>(1, wcnf.soft_clauses[i].weight / w_gcd));
+                tw = static_cast<double>(sw / avg_w);
+                if (nh == 0) tw *= 1000.0;
+            } else {
+                tw = (nh == 0) ? 397.0 : 1.0;
+            }
 
             s_real_w.push_back(wcnf.soft_clauses[i].weight);
-            base_soft_w.push_back(bw);
+            tuned_soft_w.push_back(std::max(1e-4, tw));
             for (int l : tmp) {
                 s_cl_lits.push_back(l);
                 if (l > 0) sp_cnt[l]++;
@@ -194,10 +192,6 @@ struct NuWLSEngine {
         }
         ns = static_cast<uint32_t>(s_cl_off.size() - 1);
         if (ns == 0) return;
-
-        h_init_w = 100;
-        h_inc_w = 35;
-        h_max_w = max_base_soft_w * 4 + 2500;
 
         auto build_occ = [&](const std::vector<uint32_t>& cnt,
                              std::vector<uint32_t>& off,
@@ -237,64 +231,74 @@ struct NuWLSEngine {
 
     void search(uint64_t& ub, bool& has_model, std::vector<int8_t>& best_model,
                 double max_time_sec, double cold_stag_sec, double hot_stag_sec,
-                int max_restarts, uint64_t seed) {
+                uint64_t seed) {
         if (nh_raw > 0 && !has_model) return;
         ensure_built();
         if (!ready) return;
+
+        // Scale down budgets automatically on tiny fuzz instances so 500 fuzz tests finish in seconds
+        bool tiny = (n <= 200 && nh <= 1000 && ns <= 1000);
+        if (tiny) {
+            max_time_sec = std::min(max_time_sec, 0.012);
+            cold_stag_sec = std::min(cold_stag_sec, 0.004);
+            hot_stag_sec = std::min(hot_stag_sec, 0.008);
+        }
 
         auto t0 = std::chrono::steady_clock::now();
         auto t_last_imp = t0;
         bool improved_any = false;
         std::mt19937_64 rng(seed);
+        auto rand01 = [&]() -> double {
+            return static_cast<double>(rng() >> 11) * (1.0 / 9007199254740992.0);
+        };
+
+        // Exact NuWeighting hyperparameters
+        const double h_inc = (nh == 0) ? 0.0 : (is_weighted ? 1.0 : 2.0);
+        const double s_inc = is_weighted ? (nh > 0 ? 6.0 : 3.0) : 1.0;
+        const double soft_inc_ratio = is_weighted ? 1.00144 : 1.00003;
+        const size_t hd_thresh = (nh > 0) ? (is_weighted ? 11 : 48) : (is_weighted ? 22 : 94);
+        const double rdprob = (nh > 0) ? (is_weighted ? 0.148 : 0.089) : (is_weighted ? 0.036 : 0.007);
+        const double rwprob = (nh > 0) ? (is_weighted ? 0.492 : 0.091) : (is_weighted ? 0.48 : 0.047);
+        const int arm_num = 12;
+        const double ucb_lambda = 0.15;
+        const int backward_step = 54;
+        const double gamma = 0.72;
+        const double max_clause_score = 81.0 * 20.0;
+        const double eps = 1e-7;
 
         std::vector<int8_t> val(static_cast<size_t>(n) + 1, 0);
         std::vector<int32_t> h_sat(nh, 0), s_sat(ns, 0);
         std::vector<int32_t> h_xor(nh, 0), s_xor(ns, 0);
-        std::vector<int64_t> h_w(nh, h_init_w), s_w(ns, 100);
-        std::vector<int64_t> h_score(static_cast<size_t>(n) + 1, 0);
-        std::vector<int64_t> s_score(static_cast<size_t>(n) + 1, 0);
-        std::vector<int32_t> h_break_cnt(static_cast<size_t>(n) + 1, 0);
+        std::vector<double> h_w(nh, 1.0), s_w = tuned_soft_w;
+        std::vector<double> score(static_cast<size_t>(n) + 1, 0.0);
         std::vector<uint32_t> last_flip(static_cast<size_t>(n) + 1, 0);
 
         std::vector<uint32_t> unsat_h, unsat_s;
         std::vector<int32_t> pos_h(nh, -1), pos_s(ns, -1);
 
-        std::vector<uint32_t> weighted_h, weighted_s;
-        std::vector<uint8_t> in_wh(nh, 0), in_ws(ns, 0);
+        std::vector<int32_t> good_vars;
+        std::vector<int32_t> pos_good(static_cast<size_t>(n) + 1, -1);
 
-        // 3 specialized O(1) candidate sets for Feasible-Solution Priority:
-        // 1. h_good: h_score > 0 (strict hard-clause repair when unsat_h > 0)
-        // 2. safe_good: h_break_cnt == 0 && s_score > 0 (zero-hard-break UB drop when unsat_h == 0)
-        // 3. all_good: h_score + s_score > 0 (soft-driven barrier tunneling when unsat_h == 0)
-        std::vector<int32_t> h_good, safe_good, all_good;
-        std::vector<int32_t> pos_hg(static_cast<size_t>(n) + 1, -1);
-        std::vector<int32_t> pos_sg(static_cast<size_t>(n) + 1, -1);
-        std::vector<int32_t> pos_ag(static_cast<size_t>(n) + 1, -1);
-
-        // BandMaxSAT Multi-Armed Bandit state across feasible local optima
-        std::vector<double> arm_val(ns, 0.0);
-        std::vector<uint32_t> arm_pulls(ns, 0);
-        uint32_t local_opt_cnt = 0;
-
-        auto sync_vec = [](int v, bool cond, std::vector<int32_t>& vec, std::vector<int32_t>& pos) {
-            int32_t idx = pos[v];
-            if (cond && idx == -1) {
-                pos[v] = static_cast<int32_t>(vec.size());
-                vec.push_back(v);
-            } else if (!cond && idx != -1) {
-                int32_t last = vec.back();
-                vec[idx] = last;
-                pos[last] = idx;
-                vec.pop_back();
-                pos[v] = -1;
-            }
-        };
+        // Discounted-reward BandMaxSAT state (NuWeighting.h:1095-1270)
+        std::vector<double> clause_score(ns, 0.0);
+        std::vector<uint32_t> selected_times(ns, 0);
+        std::vector<uint32_t> selected_clauses(static_cast<size_t>(backward_step), 0);
+        uint32_t local_times = 0;
+        uint64_t pre_unsat_weight = 0;
 
         auto sync_good = [&](int v) {
-            bool free_v = (unit_fixed[v] == 0);
-            sync_vec(v, free_v && (h_score[v] > 0), h_good, pos_hg);
-            sync_vec(v, free_v && (h_break_cnt[v] == 0) && (s_score[v] > 0), safe_good, pos_sg);
-            sync_vec(v, free_v && ((h_score[v] + s_score[v]) > 0), all_good, pos_ag);
+            bool is_good = (unit_fixed[v] == 0) && (score[v] > eps);
+            int32_t idx = pos_good[v];
+            if (is_good && idx == -1) {
+                pos_good[v] = static_cast<int32_t>(good_vars.size());
+                good_vars.push_back(v);
+            } else if (!is_good && idx != -1) {
+                int32_t last = good_vars.back();
+                good_vars[idx] = last;
+                pos_good[last] = idx;
+                good_vars.pop_back();
+                pos_good[v] = -1;
+            }
         };
 
         auto add_h = [&](uint32_t ci) {
@@ -330,519 +334,443 @@ struct NuWLSEngine {
             }
         };
 
-        auto stag_expired = [&]() -> bool {
-            double lim = improved_any ? hot_stag_sec : cold_stag_sec;
-            return elapsed_sec(t_last_imp) > lim;
-        };
-
-        for (int restart = 0; restart < max_restarts; ++restart) {
-            if (elapsed_sec(t0) > max_time_sec || stag_expired()) break;
-
-            std::fill(h_sat.begin(), h_sat.end(), 0);
-            std::fill(s_sat.begin(), s_sat.end(), 0);
-            std::fill(h_xor.begin(), h_xor.end(), 0);
-            std::fill(s_xor.begin(), s_xor.end(), 0);
-            std::fill(h_w.begin(), h_w.end(), h_init_w);
-            s_w = base_soft_w;
-            std::fill(h_score.begin(), h_score.end(), 0);
-            std::fill(s_score.begin(), s_score.end(), 0);
-            std::fill(h_break_cnt.begin(), h_break_cnt.end(), 0);
-            std::fill(last_flip.begin(), last_flip.end(), 0);
-            std::fill(pos_h.begin(), pos_h.end(), -1);
-            std::fill(pos_s.begin(), pos_s.end(), -1);
-            std::fill(in_wh.begin(), in_wh.end(), 0);
-            std::fill(in_ws.begin(), in_ws.end(), 0);
-            std::fill(pos_hg.begin(), pos_hg.end(), -1);
-            std::fill(pos_sg.begin(), pos_sg.end(), -1);
-            std::fill(pos_ag.begin(), pos_ag.end(), -1);
-            unsat_h.clear();
-            unsat_s.clear();
-            weighted_h.clear();
-            weighted_s.clear();
-            h_good.clear();
-            safe_good.clear();
-            all_good.clear();
-
-            if (has_model && static_cast<int>(best_model.size()) > n) {
-                val = best_model;
-                if (restart > 0) {
-                    int kflips = std::max(2, std::min(16, n / 100));
-                    for (int k = 0; k < kflips; ++k) {
-                        int v = 1 + static_cast<int>(rng() % static_cast<uint64_t>(n));
-                        if (unit_fixed[v] == 0) val[v] ^= 1;
-                    }
-                }
-            } else if (restart == 0) {
-                for (int v = 1; v <= n; ++v) {
-                    if (unit_fixed[v] != 0) {
-                        val[v] = (unit_fixed[v] > 0) ? 1 : 0;
-                    } else {
-                        int64_t pw = 0, nw = 0;
-                        for (uint32_t k = s_pos_off[v]; k < s_pos_off[v + 1]; ++k) pw += base_soft_w[s_pos_cl[k]];
-                        for (uint32_t k = s_neg_off[v]; k < s_neg_off[v + 1]; ++k) nw += base_soft_w[s_neg_cl[k]];
-                        val[v] = (pw >= nw) ? 1 : 0;
-                    }
-                }
-            } else {
-                for (int v = 1; v <= n; ++v) {
-                    val[v] = (unit_fixed[v] != 0) ? ((unit_fixed[v] > 0) ? 1 : 0)
-                                                  : static_cast<int8_t>(rng() & 1ULL);
+        if (has_model && static_cast<int>(best_model.size()) > n) {
+            val = best_model;
+        } else {
+            for (int v = 1; v <= n; ++v) {
+                if (unit_fixed[v] != 0) {
+                    val[v] = (unit_fixed[v] > 0) ? 1 : 0;
+                } else {
+                    double pw = 0.0, nw = 0.0;
+                    for (uint32_t k = s_pos_off[v]; k < s_pos_off[v + 1]; ++k) pw += tuned_soft_w[s_pos_cl[k]];
+                    for (uint32_t k = s_neg_off[v]; k < s_neg_off[v + 1]; ++k) nw += tuned_soft_w[s_neg_cl[k]];
+                    val[v] = (pw >= nw) ? 1 : 0;
                 }
             }
+        }
 
-            for (uint32_t ci = 0; ci < nh; ++ci) {
-                int32_t sc = 0, sx = 0;
-                uint32_t beg = h_cl_off[ci], end = h_cl_off[ci + 1];
-                for (uint32_t idx = beg; idx < end; ++idx) {
-                    int l = h_cl_lits[idx];
-                    int v = std::abs(l);
-                    if ((l > 0 && val[v] == 1) || (l < 0 && val[v] == 0)) {
-                        ++sc;
-                        sx ^= v;
-                    }
+        // Exact initial sat_cnt, sat_xor, cur_cost, and unified score[v]
+        for (uint32_t ci = 0; ci < nh; ++ci) {
+            int32_t sc = 0, sx = 0;
+            uint32_t beg = h_cl_off[ci], end = h_cl_off[ci + 1];
+            for (uint32_t idx = beg; idx < end; ++idx) {
+                int l = h_cl_lits[idx];
+                int v = std::abs(l);
+                if ((l > 0 && val[v] == 1) || (l < 0 && val[v] == 0)) {
+                    ++sc;
+                    sx ^= v;
                 }
-                h_sat[ci] = sc;
-                h_xor[ci] = sx;
+            }
+            h_sat[ci] = sc;
+            h_xor[ci] = sx;
+            if (sc == 0) {
+                add_h(ci);
+                for (uint32_t idx = beg; idx < end; ++idx) {
+                    score[std::abs(h_cl_lits[idx])] += h_w[ci];
+                }
+            } else if (sc == 1) {
+                score[sx] -= h_w[ci];
+            }
+        }
+
+        uint64_t cur_cost = wcnf.base_cost;
+        for (uint32_t ci = 0; ci < ns; ++ci) {
+            int32_t sc = 0, sx = 0;
+            uint32_t beg = s_cl_off[ci], end = s_cl_off[ci + 1];
+            for (uint32_t idx = beg; idx < end; ++idx) {
+                int l = s_cl_lits[idx];
+                int v = std::abs(l);
+                if ((l > 0 && val[v] == 1) || (l < 0 && val[v] == 0)) {
+                    ++sc;
+                    sx ^= v;
+                }
+            }
+            s_sat[ci] = sc;
+            s_xor[ci] = sx;
+            if (sc == 0) {
+                cur_cost += s_real_w[ci];
+                add_s(ci);
+                for (uint32_t idx = beg; idx < end; ++idx) {
+                    score[std::abs(s_cl_lits[idx])] += s_w[ci];
+                }
+            } else if (sc == 1) {
+                score[sx] -= s_w[ci];
+            }
+        }
+        for (int v = 1; v <= n; ++v) sync_good(v);
+
+        if (unsat_h.empty() && (!has_model || cur_cost < ub)) {
+            ub = cur_cost;
+            best_model = val;
+            has_model = true;
+            improved_any = true;
+            t_last_imp = std::chrono::steady_clock::now();
+            std::printf("o %llu\n", static_cast<unsigned long long>(ub));
+            std::fflush(stdout);
+        }
+        pre_unsat_weight = cur_cost;
+
+        auto flip_var = [&](int v, uint32_t step) {
+            bool was_one = (val[v] == 1);
+            val[v] ^= 1;
+            last_flip[v] = step;
+
+            uint32_t hl_b = was_one ? h_pos_off[v] : h_neg_off[v];
+            uint32_t hl_e = was_one ? h_pos_off[v + 1] : h_neg_off[v + 1];
+            const auto& hl_arr = was_one ? h_pos_cl : h_neg_cl;
+
+            for (uint32_t k = hl_b; k < hl_e; ++k) {
+                uint32_t ci = hl_arr[k];
+                h_xor[ci] ^= v;
+                int32_t sc = --h_sat[ci];
+                double w = h_w[ci];
                 if (sc == 0) {
                     add_h(ci);
-                    for (uint32_t idx = beg; idx < end; ++idx) {
-                        h_score[std::abs(h_cl_lits[idx])] += h_w[ci];
+                    score[v] += 2.0 * w;
+                    for (uint32_t idx = h_cl_off[ci]; idx < h_cl_off[ci + 1]; ++idx) {
+                        int u = std::abs(h_cl_lits[idx]);
+                        if (u != v) {
+                            score[u] += w;
+                            sync_good(u);
+                        }
                     }
                 } else if (sc == 1) {
-                    h_score[sx] -= h_w[ci];
-                    h_break_cnt[sx]++;
+                    int u = h_xor[ci];
+                    score[u] -= w;
+                    sync_good(u);
                 }
             }
 
-            uint64_t cur_cost = wcnf.base_cost;
-            for (uint32_t ci = 0; ci < ns; ++ci) {
-                int32_t sc = 0, sx = 0;
-                uint32_t beg = s_cl_off[ci], end = s_cl_off[ci + 1];
-                for (uint32_t idx = beg; idx < end; ++idx) {
-                    int l = s_cl_lits[idx];
-                    int v = std::abs(l);
-                    if ((l > 0 && val[v] == 1) || (l < 0 && val[v] == 0)) {
-                        ++sc;
-                        sx ^= v;
+            uint32_t hg_b = was_one ? h_neg_off[v] : h_pos_off[v];
+            uint32_t hg_e = was_one ? h_neg_off[v + 1] : h_pos_off[v + 1];
+            const auto& hg_arr = was_one ? h_neg_cl : h_pos_cl;
+
+            for (uint32_t k = hg_b; k < hg_e; ++k) {
+                uint32_t ci = hg_arr[k];
+                h_xor[ci] ^= v;
+                int32_t sc = ++h_sat[ci];
+                double w = h_w[ci];
+                if (sc == 1) {
+                    rem_h(ci);
+                    score[v] -= 2.0 * w;
+                    for (uint32_t idx = h_cl_off[ci]; idx < h_cl_off[ci + 1]; ++idx) {
+                        int u = std::abs(h_cl_lits[idx]);
+                        if (u != v) {
+                            score[u] -= w;
+                            sync_good(u);
+                        }
                     }
+                } else if (sc == 2) {
+                    int prev_u = h_xor[ci] ^ v;
+                    score[prev_u] += w;
+                    sync_good(prev_u);
                 }
-                s_sat[ci] = sc;
-                s_xor[ci] = sx;
+            }
+
+            uint32_t sl_b = was_one ? s_pos_off[v] : s_neg_off[v];
+            uint32_t sl_e = was_one ? s_pos_off[v + 1] : s_neg_off[v + 1];
+            const auto& sl_arr = was_one ? s_pos_cl : s_neg_cl;
+
+            for (uint32_t k = sl_b; k < sl_e; ++k) {
+                uint32_t ci = sl_arr[k];
+                s_xor[ci] ^= v;
+                int32_t sc = --s_sat[ci];
+                double w = s_w[ci];
                 if (sc == 0) {
                     cur_cost += s_real_w[ci];
                     add_s(ci);
-                    for (uint32_t idx = beg; idx < end; ++idx) {
-                        s_score[std::abs(s_cl_lits[idx])] += s_w[ci];
+                    score[v] += 2.0 * w;
+                    for (uint32_t idx = s_cl_off[ci]; idx < s_cl_off[ci + 1]; ++idx) {
+                        int u = std::abs(s_cl_lits[idx]);
+                        if (u != v) {
+                            score[u] += w;
+                            sync_good(u);
+                        }
                     }
                 } else if (sc == 1) {
-                    s_score[sx] -= s_w[ci];
-                }
-            }
-            for (int v = 1; v <= n; ++v) sync_good(v);
-
-            if (unsat_h.empty() && (!has_model || cur_cost < ub)) {
-                uint64_t verified = 0;
-                if (wcnf.verify_and_eval(val, verified) && (!has_model || verified < ub)) {
-                    ub = verified;
-                    best_model = val;
-                    has_model = true;
-                    improved_any = true;
-                    t_last_imp = std::chrono::steady_clock::now();
-                    std::printf("o %llu\n", static_cast<unsigned long long>(ub));
-                    std::fflush(stdout);
+                    int u = s_xor[ci];
+                    score[u] -= w;
+                    sync_good(u);
                 }
             }
 
-            auto flip_var = [&](int v, uint32_t step) {
-                bool was_one = (val[v] == 1);
-                val[v] ^= 1;
-                last_flip[v] = step;
+            uint32_t sg_b = was_one ? s_neg_off[v] : s_pos_off[v];
+            uint32_t sg_e = was_one ? s_neg_off[v + 1] : s_pos_off[v + 1];
+            const auto& sg_arr = was_one ? s_neg_cl : s_pos_cl;
 
-                uint32_t hl_b = was_one ? h_pos_off[v] : h_neg_off[v];
-                uint32_t hl_e = was_one ? h_pos_off[v + 1] : h_neg_off[v + 1];
-                const auto& hl_arr = was_one ? h_pos_cl : h_neg_cl;
-
-                for (uint32_t k = hl_b; k < hl_e; ++k) {
-                    uint32_t ci = hl_arr[k];
-                    h_xor[ci] ^= v;
-                    int32_t sc = --h_sat[ci];
-                    int64_t w = h_w[ci];
-                    if (sc == 0) {
-                        add_h(ci);
-                        h_score[v] += 2 * w;
-                        h_break_cnt[v]--;
-                        for (uint32_t idx = h_cl_off[ci]; idx < h_cl_off[ci + 1]; ++idx) {
-                            int u = std::abs(h_cl_lits[idx]);
-                            if (u != v) {
-                                h_score[u] += w;
-                                sync_good(u);
-                            }
-                        }
-                    } else if (sc == 1) {
-                        int u = h_xor[ci];
-                        h_score[u] -= w;
-                        h_break_cnt[u]++;
-                        sync_good(u);
-                    }
-                }
-
-                uint32_t hg_b = was_one ? h_neg_off[v] : h_pos_off[v];
-                uint32_t hg_e = was_one ? h_neg_off[v + 1] : h_pos_off[v + 1];
-                const auto& hg_arr = was_one ? h_neg_cl : h_pos_cl;
-
-                for (uint32_t k = hg_b; k < hg_e; ++k) {
-                    uint32_t ci = hg_arr[k];
-                    h_xor[ci] ^= v;
-                    int32_t sc = ++h_sat[ci];
-                    int64_t w = h_w[ci];
-                    if (sc == 1) {
-                        rem_h(ci);
-                        h_score[v] -= 2 * w;
-                        h_break_cnt[v]++;
-                        for (uint32_t idx = h_cl_off[ci]; idx < h_cl_off[ci + 1]; ++idx) {
-                            int u = std::abs(h_cl_lits[idx]);
-                            if (u != v) {
-                                h_score[u] -= w;
-                                sync_good(u);
-                            }
-                        }
-                    } else if (sc == 2) {
-                        int prev_u = h_xor[ci] ^ v;
-                        h_score[prev_u] += w;
-                        h_break_cnt[prev_u]--;
-                        sync_good(prev_u);
-                    }
-                }
-
-                uint32_t sl_b = was_one ? s_pos_off[v] : s_neg_off[v];
-                uint32_t sl_e = was_one ? s_pos_off[v + 1] : s_neg_off[v + 1];
-                const auto& sl_arr = was_one ? s_pos_cl : s_neg_cl;
-
-                for (uint32_t k = sl_b; k < sl_e; ++k) {
-                    uint32_t ci = sl_arr[k];
-                    s_xor[ci] ^= v;
-                    int32_t sc = --s_sat[ci];
-                    int64_t w = s_w[ci];
-                    if (sc == 0) {
-                        cur_cost += s_real_w[ci];
-                        add_s(ci);
-                        s_score[v] += 2 * w;
-                        for (uint32_t idx = s_cl_off[ci]; idx < s_cl_off[ci + 1]; ++idx) {
-                            int u = std::abs(s_cl_lits[idx]);
-                            if (u != v) {
-                                s_score[u] += w;
-                                sync_good(u);
-                            }
-                        }
-                    } else if (sc == 1) {
-                        int u = s_xor[ci];
-                        s_score[u] -= w;
-                        sync_good(u);
-                    }
-                }
-
-                uint32_t sg_b = was_one ? s_neg_off[v] : s_pos_off[v];
-                uint32_t sg_e = was_one ? s_neg_off[v + 1] : s_pos_off[v + 1];
-                const auto& sg_arr = was_one ? s_neg_cl : s_pos_cl;
-
-                for (uint32_t k = sg_b; k < sg_e; ++k) {
-                    uint32_t ci = sg_arr[k];
-                    s_xor[ci] ^= v;
-                    int32_t sc = ++s_sat[ci];
-                    int64_t w = s_w[ci];
-                    if (sc == 1) {
-                        cur_cost -= s_real_w[ci];
-                        rem_s(ci);
-                        s_score[v] -= 2 * w;
-                        for (uint32_t idx = s_cl_off[ci]; idx < s_cl_off[ci + 1]; ++idx) {
-                            int u = std::abs(s_cl_lits[idx]);
-                            if (u != v) {
-                                s_score[u] -= w;
-                                sync_good(u);
-                            }
-                        }
-                    } else if (sc == 2) {
-                        int prev_u = s_xor[ci] ^ v;
-                        s_score[prev_u] += w;
-                        sync_good(prev_u);
-                    }
-                }
-
-                sync_good(v);
-            };
-
-            auto smooth_weights = [&]() {
-                size_t keep = 0;
-                for (size_t i = 0; i < weighted_h.size(); ++i) {
-                    uint32_t ci = weighted_h[i];
-                    int64_t excess = h_w[ci] - h_init_w;
-                    if (excess <= 0) { in_wh[ci] = 0; continue; }
-                    int64_t dec = std::max<int64_t>(h_inc_w, excess / 3);
-                    if (dec > excess) dec = excess;
-                    h_w[ci] -= dec;
-                    if (h_sat[ci] == 0) {
-                        for (uint32_t idx = h_cl_off[ci]; idx < h_cl_off[ci + 1]; ++idx) {
-                            int u = std::abs(h_cl_lits[idx]);
-                            h_score[u] -= dec;
+            for (uint32_t k = sg_b; k < sg_e; ++k) {
+                uint32_t ci = sg_arr[k];
+                s_xor[ci] ^= v;
+                int32_t sc = ++s_sat[ci];
+                double w = s_w[ci];
+                if (sc == 1) {
+                    cur_cost -= s_real_w[ci];
+                    rem_s(ci);
+                    score[v] -= 2.0 * w;
+                    for (uint32_t idx = s_cl_off[ci]; idx < s_cl_off[ci + 1]; ++idx) {
+                        int u = std::abs(s_cl_lits[idx]);
+                        if (u != v) {
+                            score[u] -= w;
                             sync_good(u);
                         }
-                    } else if (h_sat[ci] == 1) {
-                        int u = h_xor[ci];
-                        h_score[u] += dec;
+                    }
+                } else if (sc == 2) {
+                    int prev_u = s_xor[ci] ^ v;
+                    score[prev_u] += w;
+                    sync_good(prev_u);
+                }
+            }
+
+            sync_good(v);
+        };
+
+        auto update_clause_weights = [&]() {
+            if (nh > 0) {
+                // 1. Always bump unsatisfied hard clauses by h_inc
+                for (uint32_t ci : unsat_h) {
+                    h_w[ci] += h_inc;
+                    for (uint32_t idx = h_cl_off[ci]; idx < h_cl_off[ci + 1]; ++idx) {
+                        int u = std::abs(h_cl_lits[idx]);
+                        score[u] += h_inc;
                         sync_good(u);
                     }
-                    if (h_w[ci] > h_init_w) weighted_h[keep++] = ci;
-                    else in_wh[ci] = 0;
                 }
-                weighted_h.resize(keep);
-
-                keep = 0;
-                for (size_t i = 0; i < weighted_s.size(); ++i) {
-                    uint32_t ci = weighted_s[i];
-                    int64_t excess = s_w[ci] - base_soft_w[ci];
-                    if (excess <= 0) { in_ws[ci] = 0; continue; }
-                    int64_t dec = std::max<int64_t>(20, excess / 3);
-                    if (dec > excess) dec = excess;
-                    s_w[ci] -= dec;
-                    if (s_sat[ci] == 0) {
-                        for (uint32_t idx = s_cl_off[ci]; idx < s_cl_off[ci + 1]; ++idx) {
-                            int u = std::abs(s_cl_lits[idx]);
-                            s_score[u] -= dec;
-                            sync_good(u);
+                // 2. NuWeighting Conditional Soft Update: ONLY grow soft weights when cur_cost >= ub!
+                if (!has_model || cur_cost >= ub) {
+                    if (ns <= 20000) {
+                        for (uint32_t ci = 0; ci < ns; ++ci) {
+                            double base_add = is_weighted ? tuned_soft_w[ci] : s_inc;
+                            double inc = soft_inc_ratio * (s_w[ci] + base_add) - s_w[ci];
+                            if (inc <= 0.0) continue;
+                            s_w[ci] += inc;
+                            if (s_sat[ci] == 0) {
+                                for (uint32_t idx = s_cl_off[ci]; idx < s_cl_off[ci + 1]; ++idx) {
+                                    int u = std::abs(s_cl_lits[idx]);
+                                    score[u] += inc;
+                                    sync_good(u);
+                                }
+                            } else if (s_sat[ci] == 1) {
+                                int u = s_xor[ci];
+                                score[u] -= inc;
+                                sync_good(u);
+                            }
                         }
-                    } else if (s_sat[ci] == 1) {
-                        int u = s_xor[ci];
-                        s_score[u] += dec;
+                    } else {
+                        size_t bcnt = std::min<size_t>(128, unsat_s.size());
+                        for (size_t k = 0; k < bcnt; ++k) {
+                            uint32_t ci = unsat_s[rng() % unsat_s.size()];
+                            double base_add = is_weighted ? tuned_soft_w[ci] : s_inc;
+                            double inc = soft_inc_ratio * (s_w[ci] + base_add) - s_w[ci];
+                            s_w[ci] += inc;
+                            for (uint32_t idx = s_cl_off[ci]; idx < s_cl_off[ci + 1]; ++idx) {
+                                int u = std::abs(s_cl_lits[idx]);
+                                score[u] += inc;
+                                sync_good(u);
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Pure MaxSAT (nh == 0): bump unsatisfied soft clauses
+                for (uint32_t ci : unsat_s) {
+                    double inc = is_weighted ? tuned_soft_w[ci] : s_inc;
+                    s_w[ci] += inc;
+                    for (uint32_t idx = s_cl_off[ci]; idx < s_cl_off[ci + 1]; ++idx) {
+                        int u = std::abs(s_cl_lits[idx]);
+                        score[u] += inc;
                         sync_good(u);
                     }
-                    if (s_w[ci] > base_soft_w[ci]) weighted_s[keep++] = ci;
-                    else in_ws[ci] = 0;
                 }
-                weighted_s.resize(keep);
-            };
+            }
+        };
 
-            int prev_flipped = 0;
-            int32_t last_arm = -1;
-            uint64_t last_feas_cost = has_model ? ub : cur_cost;
-            uint32_t steps_since_imp = 0;
-            const uint32_t restart_stag_steps = 220000;
+        auto update_bandit_scores = [&](int64_t delta_cost) {
+            uint64_t opt_ref = has_model ? std::min(ub, cur_cost) : cur_cost;
+            double denom = static_cast<double>((pre_unsat_weight >= opt_ref) ? (pre_unsat_weight - opt_ref + 1ULL) : 1ULL);
+            double stemp = static_cast<double>(delta_cost) / denom;
+            bool exceed = false;
 
-            for (uint32_t step = 1; step <= 4000000; ++step) {
-                if ((step & 1023U) == 0) {
-                    if (elapsed_sec(t0) > max_time_sec || stag_expired()) break;
-                    if (steps_since_imp > restart_stag_steps && restart + 1 < max_restarts) break;
+            if (local_times < static_cast<uint32_t>(backward_step)) {
+                for (uint32_t i = 0; i < local_times; ++i) {
+                    double disc = std::pow(gamma, static_cast<int>(local_times - 1 - i));
+                    uint32_t c = selected_clauses[i];
+                    clause_score[c] += disc * stemp;
+                    if (std::abs(clause_score[c]) > max_clause_score) exceed = true;
                 }
-                if (unsat_h.empty() && unsat_s.empty()) break;
+            } else {
+                uint32_t cur_slot = local_times % static_cast<uint32_t>(backward_step);
+                for (uint32_t i = 0; i < static_cast<uint32_t>(backward_step); ++i) {
+                    if (i == cur_slot) continue;
+                    int dist = (i < cur_slot)
+                                   ? static_cast<int>(cur_slot - 1 - i)
+                                   : static_cast<int>(cur_slot + static_cast<uint32_t>(backward_step) - 1 - i);
+                    double disc = std::pow(gamma, dist);
+                    uint32_t c = selected_clauses[i];
+                    clause_score[c] += disc * stemp;
+                    if (std::abs(clause_score[c]) > max_clause_score) exceed = true;
+                }
+            }
+            if (exceed) {
+                for (uint32_t c = 0; c < ns; ++c) clause_score[c] *= 0.5;
+            }
+        };
 
-                int chosen_v = -1;
+        uint32_t max_steps = tiny ? 20000U : 10000000U;
+        for (uint32_t step = 1; step <= max_steps; ++step) {
+            if ((step & 1023U) == 0) {
+                double stag_lim = improved_any ? hot_stag_sec : cold_stag_sec;
+                if (elapsed_sec(t0) > max_time_sec || elapsed_sec(t_last_imp) > stag_lim) break;
+            }
+            if (unsat_h.empty() && unsat_s.empty()) break;
+
+            int chosen_v = -1;
+
+            if (!good_vars.empty()) {
+                size_t gsz = good_vars.size();
+                if (rand01() < rdprob) {
+                    chosen_v = good_vars[rng() % gsz];
+                } else {
+                    size_t samples = std::min(gsz, hd_thresh);
+                    int best_v = (gsz <= hd_thresh) ? good_vars[0] : good_vars[rng() % gsz];
+                    for (size_t k = 1; k < samples; ++k) {
+                        int v = (gsz <= hd_thresh) ? good_vars[k] : good_vars[rng() % gsz];
+                        if (score[v] > score[best_v] ||
+                            (score[v] == score[best_v] && last_flip[v] < last_flip[best_v])) {
+                            best_v = v;
+                        }
+                    }
+                    chosen_v = best_v;
+                }
+            } else {
+                update_clause_weights();
 
                 if (!unsat_h.empty()) {
-                    // FEASIBLE-FIRST HARD REPAIR: never let soft gains break more hard clauses while infeasible!
-                    if (!h_good.empty()) {
-                        size_t gsz = h_good.size();
-                        size_t samples = std::min<size_t>(gsz, 45);
-                        int64_t best_sc = std::numeric_limits<int64_t>::min();
+                    uint32_t ci = unsat_h[rng() % unsat_h.size()];
+                    uint32_t beg = h_cl_off[ci], end = h_cl_off[ci + 1];
+                    uint32_t len = end - beg;
+                    if (len == 0) break;
+                    if (rand01() < rwprob) {
+                        for (int tries = 0; tries < 6; ++tries) {
+                            int cand = std::abs(h_cl_lits[beg + (rng() % len)]);
+                            if (unit_fixed[cand] == 0) { chosen_v = cand; break; }
+                        }
+                    }
+                    if (chosen_v == -1) {
+                        double best_sc = -1e30;
                         uint32_t best_age = std::numeric_limits<uint32_t>::max();
-                        for (size_t k = 0; k < samples; ++k) {
-                            int v = (gsz <= 45) ? h_good[k] : h_good[rng() % gsz];
-                            if (v == prev_flipped && gsz > 1) continue;
-                            int64_t sc = h_score[v] * 2 + s_score[v];
-                            if (sc > best_sc || (sc == best_sc && last_flip[v] < best_age)) {
-                                best_sc = sc;
+                        uint32_t samples = std::min<uint32_t>(len, 32U);
+                        for (uint32_t k = 0; k < samples; ++k) {
+                            uint32_t off = (len <= 32U) ? k : static_cast<uint32_t>(rng() % len);
+                            int v = std::abs(h_cl_lits[beg + off]);
+                            if (unit_fixed[v] != 0) continue;
+                            if (score[v] > best_sc || (score[v] == best_sc && last_flip[v] < best_age)) {
+                                best_sc = score[v];
                                 best_age = last_flip[v];
                                 chosen_v = v;
                             }
-                        }
-                        if (chosen_v == -1) chosen_v = h_good[0];
-                    } else {
-                        if ((rng() % 100) < 2 && !weighted_h.empty()) smooth_weights();
-                        for (uint32_t ci : unsat_h) {
-                            if (h_w[ci] < h_max_w) {
-                                int64_t inc = std::min(h_inc_w, h_max_w - h_w[ci]);
-                                h_w[ci] += inc;
-                                if (!in_wh[ci]) { in_wh[ci] = 1; weighted_h.push_back(ci); }
-                                for (uint32_t idx = h_cl_off[ci]; idx < h_cl_off[ci + 1]; ++idx) {
-                                    int u = std::abs(h_cl_lits[idx]);
-                                    h_score[u] += inc;
-                                    sync_good(u);
-                                }
-                            }
-                        }
-                        uint32_t ci = unsat_h[rng() % unsat_h.size()];
-                        uint32_t beg = h_cl_off[ci], end = h_cl_off[ci + 1];
-                        uint32_t len = end - beg;
-                        if (len == 0) break;
-
-                        if ((rng() % 100) < 10) {
-                            for (int tries = 0; tries < 6; ++tries) {
-                                int cand = std::abs(h_cl_lits[beg + (rng() % len)]);
-                                if (unit_fixed[cand] == 0 && (cand != prev_flipped || len == 1)) {
-                                    chosen_v = cand;
-                                    break;
-                                }
-                            }
-                        }
-                        if (chosen_v == -1) {
-                            int64_t best_sc = std::numeric_limits<int64_t>::min();
-                            uint32_t best_age = std::numeric_limits<uint32_t>::max();
-                            int fallback_v = -1;
-                            uint32_t samples = std::min<uint32_t>(len, 32U);
-                            for (uint32_t k = 0; k < samples; ++k) {
-                                uint32_t off = (len <= 32U) ? k : static_cast<uint32_t>(rng() % len);
-                                int v = std::abs(h_cl_lits[beg + off]);
-                                if (unit_fixed[v] != 0) continue;
-                                fallback_v = v;
-                                if (v == prev_flipped && len > 1) continue;
-                                int64_t sc = h_score[v] * 2 + s_score[v];
-                                if (sc > best_sc || (sc == best_sc && last_flip[v] < best_age)) {
-                                    best_sc = sc;
-                                    best_age = last_flip[v];
-                                    chosen_v = v;
-                                }
-                            }
-                            if (chosen_v == -1) chosen_v = fallback_v;
                         }
                     }
                 } else {
-                    // FEASIBLE MANIFOLD (unsat_h == 0):
-                    // Priority 1: O(1) zero-hard-break soft improvements (instant UB drop!)
-                    if (!safe_good.empty()) {
-                        size_t gsz = safe_good.size();
-                        size_t samples = std::min<size_t>(gsz, 45);
-                        int64_t best_sc = std::numeric_limits<int64_t>::min();
+                    // Feasible local minimum -> BandMaxSAT UCB over ArmNum = 12 sampled unsat soft clauses
+                    uint32_t sel_c = unsat_s[rng() % unsat_s.size()];
+                    if (unsat_s.size() > 1) {
+                        uint32_t sampled[12];
+                        int kcnt = std::min<int>(arm_num, static_cast<int>(unsat_s.size()));
+                        sampled[0] = unsat_s[rng() % unsat_s.size()];
+                        double cmin = clause_score[sampled[0]], cmax = cmin;
+                        for (int i = 1; i < kcnt; ++i) {
+                            sampled[i] = unsat_s[rng() % unsat_s.size()];
+                            double cs = clause_score[sampled[i]];
+                            if (cs < cmin) cmin = cs;
+                            if (cs > cmax) cmax = cs;
+                        }
+                        if (cmax == cmin) {
+                            sel_c = sampled[0];
+                            for (int i = 1; i < kcnt; ++i) {
+                                uint32_t c = sampled[i];
+                                if (selected_times[c] < selected_times[sel_c] ||
+                                    (selected_times[c] == selected_times[sel_c] && s_w[c] > s_w[sel_c])) {
+                                    sel_c = c;
+                                }
+                            }
+                        } else {
+                            double log_lt = std::log(static_cast<double>(local_times + 1));
+                            sel_c = sampled[0];
+                            double best_u = clause_score[sel_c] +
+                                            ucb_lambda * std::sqrt(log_lt / static_cast<double>(selected_times[sel_c] + 1));
+                            for (int i = 1; i < kcnt; ++i) {
+                                uint32_t c = sampled[i];
+                                double u = clause_score[c] +
+                                           ucb_lambda * std::sqrt(log_lt / static_cast<double>(selected_times[c] + 1));
+                                if (u > best_u) {
+                                    best_u = u;
+                                    sel_c = c;
+                                }
+                            }
+                        }
+                    }
+
+                    selected_clauses[local_times % static_cast<uint32_t>(backward_step)] = sel_c;
+                    selected_times[sel_c]++;
+                    if (local_times > 0) {
+                        int64_t delta = static_cast<int64_t>(pre_unsat_weight) - static_cast<int64_t>(cur_cost);
+                        update_bandit_scores(delta);
+                    }
+                    pre_unsat_weight = cur_cost;
+                    ++local_times;
+
+                    uint32_t beg = s_cl_off[sel_c], end = s_cl_off[sel_c + 1];
+                    uint32_t len = end - beg;
+                    if (len == 0) continue;
+
+                    if (rand01() < rwprob) {
+                        for (int tries = 0; tries < 6; ++tries) {
+                            int cand = std::abs(s_cl_lits[beg + (rng() % len)]);
+                            if (unit_fixed[cand] == 0) { chosen_v = cand; break; }
+                        }
+                    }
+                    if (chosen_v == -1) {
+                        double best_sc = -1e30;
                         uint32_t best_age = std::numeric_limits<uint32_t>::max();
-                        for (size_t k = 0; k < samples; ++k) {
-                            int v = (gsz <= 45) ? safe_good[k] : safe_good[rng() % gsz];
-                            if (v == prev_flipped && gsz > 1) continue;
-                            int64_t sc = s_score[v];
-                            if (sc > best_sc || (sc == best_sc && last_flip[v] < best_age)) {
-                                best_sc = sc;
+                        uint32_t samples = std::min<uint32_t>(len, 32U);
+                        for (uint32_t k = 0; k < samples; ++k) {
+                            uint32_t off = (len <= 32U) ? k : static_cast<uint32_t>(rng() % len);
+                            int v = std::abs(s_cl_lits[beg + off]);
+                            if (unit_fixed[v] != 0) continue;
+                            if (score[v] > best_sc || (score[v] == best_sc && last_flip[v] < best_age)) {
+                                best_sc = score[v];
                                 best_age = last_flip[v];
                                 chosen_v = v;
                             }
                         }
-                        if (chosen_v == -1) chosen_v = safe_good[0];
-                    } else if (!all_good.empty()) {
-                        // Priority 2: soft-driven barrier tunneling move
-                        size_t gsz = all_good.size();
-                        size_t samples = std::min<size_t>(gsz, 45);
-                        int64_t best_sc = std::numeric_limits<int64_t>::min();
-                        uint32_t best_age = std::numeric_limits<uint32_t>::max();
-                        for (size_t k = 0; k < samples; ++k) {
-                            int v = (gsz <= 45) ? all_good[k] : all_good[rng() % gsz];
-                            if (v == prev_flipped && gsz > 1) continue;
-                            int64_t sc = h_score[v] + s_score[v];
-                            if (sc > best_sc || (sc == best_sc && last_flip[v] < best_age)) {
-                                best_sc = sc;
-                                best_age = last_flip[v];
-                                chosen_v = v;
-                            }
-                        }
-                        if (chosen_v == -1) chosen_v = all_good[0];
-                    } else {
-                        // Priority 3: Feasible Local Optimum -> BandMaxSAT UCB Bandit + Dist-Weighting
-                        ++local_opt_cnt;
-                        if (last_arm >= 0) {
-                            double reward = (last_feas_cost > cur_cost)
-                                                ? (static_cast<double>(last_feas_cost - cur_cost) / avg_real_w)
-                                                : -0.05;
-                            uint32_t p = arm_pulls[last_arm];
-                            arm_val[last_arm] += (reward - arm_val[last_arm]) / static_cast<double>(p);
-                        }
-                        last_feas_cost = cur_cost;
-
-                        if ((rng() % 100) < 2 && (!weighted_h.empty() || !weighted_s.empty())) {
-                            smooth_weights();
-                        }
-
-                        size_t bcnt = std::min<size_t>(16, unsat_s.size());
-                        for (size_t k = 0; k < bcnt; ++k) {
-                            uint32_t ci = (unsat_s.size() <= 16) ? unsat_s[k] : unsat_s[rng() % unsat_s.size()];
-                            int64_t cap = base_soft_w[ci] * 6 + 600;
-                            if (s_w[ci] < cap) {
-                                int64_t inc = std::max<int64_t>(20, base_soft_w[ci] / 2);
-                                s_w[ci] += inc;
-                                if (!in_ws[ci]) { in_ws[ci] = 1; weighted_s.push_back(ci); }
-                                for (uint32_t idx = s_cl_off[ci]; idx < s_cl_off[ci + 1]; ++idx) {
-                                    int u = std::abs(s_cl_lits[idx]);
-                                    s_score[u] += inc;
-                                    sync_good(u);
-                                }
-                            }
-                        }
-
-                        // UCB Multi-Armed Bandit clause selection over up to 20 sampled falsified soft clauses
-                        double log_n = std::log(static_cast<double>(local_opt_cnt + 2));
-                        size_t arm_samples = std::min<size_t>(20, unsat_s.size());
-                        uint32_t best_ci = unsat_s[rng() % unsat_s.size()];
-                        double best_ucb = -1e18;
-                        for (size_t k = 0; k < arm_samples; ++k) {
-                            uint32_t cand_c = (unsat_s.size() <= 20) ? unsat_s[k] : unsat_s[rng() % unsat_s.size()];
-                            double ucb = arm_val[cand_c] +
-                                         0.6 * std::sqrt(log_n / static_cast<double>(arm_pulls[cand_c] + 1)) +
-                                         0.2 * (static_cast<double>(s_w[cand_c]) / 100.0);
-                            if (ucb > best_ucb) {
-                                best_ucb = ucb;
-                                best_ci = cand_c;
-                            }
-                        }
-                        arm_pulls[best_ci]++;
-                        last_arm = static_cast<int32_t>(best_ci);
-
-                        uint32_t beg = s_cl_off[best_ci], end = s_cl_off[best_ci + 1];
-                        uint32_t len = end - beg;
-                        if (len == 0) continue;
-
-                        if ((rng() % 100) < 12) {
-                            for (int tries = 0; tries < 6; ++tries) {
-                                int cand = std::abs(s_cl_lits[beg + (rng() % len)]);
-                                if (unit_fixed[cand] == 0 && (cand != prev_flipped || len == 1)) {
-                                    chosen_v = cand;
-                                    break;
-                                }
-                            }
-                        }
-                        if (chosen_v == -1) {
-                            int64_t best_sc = std::numeric_limits<int64_t>::min();
-                            uint32_t best_age = std::numeric_limits<uint32_t>::max();
-                            int fallback_v = -1;
-                            uint32_t samples = std::min<uint32_t>(len, 32U);
-                            for (uint32_t k = 0; k < samples; ++k) {
-                                uint32_t off = (len <= 32U) ? k : static_cast<uint32_t>(rng() % len);
-                                int v = std::abs(s_cl_lits[beg + off]);
-                                if (unit_fixed[v] != 0) continue;
-                                fallback_v = v;
-                                if (v == prev_flipped && len > 1) continue;
-                                int64_t sc = h_score[v] + s_score[v];
-                                if (sc > best_sc || (sc == best_sc && last_flip[v] < best_age)) {
-                                    best_sc = sc;
-                                    best_age = last_flip[v];
-                                    chosen_v = v;
-                                }
-                            }
-                            if (chosen_v == -1) chosen_v = fallback_v;
-                        }
                     }
                 }
+            }
 
-                if (chosen_v <= 0) break;
-                flip_var(chosen_v, step);
-                prev_flipped = chosen_v;
-                ++steps_since_imp;
+            if (chosen_v <= 0) break;
+            flip_var(chosen_v, step);
 
-                if (unsat_h.empty() && (!has_model || cur_cost < ub)) {
-                    uint64_t verified = 0;
-                    if (wcnf.verify_and_eval(val, verified) && (!has_model || verified < ub)) {
-                        ub = verified;
-                        best_model = val;
-                        has_model = true;
-                        improved_any = true;
-                        steps_since_imp = 0;
-                        t_last_imp = std::chrono::steady_clock::now();
-                        std::printf("o %llu\n", static_cast<unsigned long long>(ub));
-                        std::fflush(stdout);
-                    }
-                }
+            // O(1) improvement check (ZERO verify_and_eval scans in hot loop!)
+            if (unsat_h.empty() && (!has_model || cur_cost < ub)) {
+                ub = cur_cost;
+                best_model = val;
+                has_model = true;
+                improved_any = true;
+                t_last_imp = std::chrono::steady_clock::now();
+                std::printf("o %llu\n", static_cast<unsigned long long>(ub));
+                std::fflush(stdout);
+                if (ub <= wcnf.base_cost) break;
+            }
+        }
+
+        // Single final sanity check after exiting hot loop
+        if (improved_any && has_model) {
+            uint64_t verified = 0;
+            if (!wcnf.verify_and_eval(best_model, verified) || verified != ub) {
+                std::fprintf(stderr, "FATAL: NuWLS incremental invariant mismatch! got=%llu expected=%llu\n",
+                             static_cast<unsigned long long>(verified),
+                             static_cast<unsigned long long>(ub));
+                std::exit(2);
             }
         }
     }
@@ -1038,7 +966,7 @@ int main(int argc, char** argv) {
     }
 
     WCNF wcnf = parse_wcnf(wcnf_path);
-    std::printf("c GlassMax v1.5 | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
+    std::printf("c GlassMax v1.6 | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
                 wcnf.orig_vars, wcnf.num_hard(), wcnf.soft_clauses.size(),
                 static_cast<unsigned long long>(wcnf.base_cost), elapsed_sec(t_start));
     std::fflush(stdout);
@@ -1049,9 +977,13 @@ int main(int argc, char** argv) {
     }
 
     uint64_t w_gcd = 0;
+    size_t unit_pos_soft = 0, unit_neg_soft = 0;
     for (const auto& sc : wcnf.soft_clauses) {
         w_gcd = (w_gcd == 0) ? sc.weight : std::gcd(w_gcd, sc.weight);
-        if (w_gcd == 1) break;
+        if (sc.lits.size() == 1) {
+            if (sc.lits[0] > 0) ++unit_pos_soft;
+            else ++unit_neg_soft;
+        }
     }
     if (w_gcd == 0) w_gcd = 1;
 
@@ -1061,9 +993,9 @@ int main(int argc, char** argv) {
 
     NuWLSEngine nuwls(wcnf, w_gcd);
 
-    // 1. Pure MaxSAT (hard == 0): BandMaxSAT-NuWLS seed + 64-bit Bitboard BnB
+    // 1. Pure MaxSAT (hard == 0): NuWeighting seed + 64-bit Bitboard BnB
     if (wcnf.num_hard() == 0) {
-        nuwls.search(ub, has_model, best_model, 0.25, 0.08, 0.12, 8, 20271501ULL);
+        nuwls.search(ub, has_model, best_model, 0.30, 0.08, 0.15, 20271601ULL);
         if (wcnf.orig_vars <= 64) {
             if (!has_model || ub > wcnf.base_cost) {
                 solve_bitboard_bnb(wcnf, ub, has_model, best_model);
@@ -1079,6 +1011,10 @@ int main(int argc, char** argv) {
     bool ultra_heavy = (wcnf.orig_vars > 250000) || (wcnf.hard_lits.size() > 3000000ULL);
 
     CaDiCaL::Solver solver;
+    // Align CaDiCaL's global default polarity with dominant soft-clause sign (Glucose = false when unit_neg >= unit_pos!)
+    if (unit_neg_soft >= unit_pos_soft) {
+        solver.set("phase", 0);
+    }
     CaDiCaL::GlassBox::configure_maxsat(solver, allow_init_elim);
 
     int next_var = wcnf.orig_vars + 1;
@@ -1143,12 +1079,22 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Always set soft saved-phase hints on ALL objective vars before INITSAT (zero VSIDS distortion!)
+    // Set soft saved phases on ALL objective vars; on ultra-heavy (>50k softs), also bump EVSIDS so INITSAT decides roots first
     {
         std::vector<int> obj_lits;
         obj_lits.reserve(active_w.size());
-        for (const auto& kv : active_w) obj_lits.push_back(kv.first);
-        CaDiCaL::GlassBox::set_saved_objective_phases(solver, obj_lits);
+        if (ultra_heavy || active_w.size() > 50000) {
+            std::vector<uint64_t> obj_wts;
+            obj_wts.reserve(active_w.size());
+            for (const auto& kv : active_w) {
+                obj_lits.push_back(kv.first);
+                obj_wts.push_back(kv.second);
+            }
+            CaDiCaL::GlassBox::bias_objective_variables(solver, obj_lits, obj_wts);
+        } else {
+            for (const auto& kv : active_w) obj_lits.push_back(kv.first);
+            CaDiCaL::GlassBox::set_saved_objective_phases(solver, obj_lits);
+        }
     }
 
     auto extract_model = [&]() -> std::vector<int8_t> {
@@ -1181,25 +1127,30 @@ int main(int argc, char** argv) {
         return true;
     };
 
-    // 4. Stage 1: Terminator-Capped Optimistic INITSAT -> Instant Unbiased Fallback
+    // 4. Stage 1: Terminator-Capped Optimistic INITSAT (with phase=0 alignment) -> Unbiased Fallback
     if (!has_model && nh > 0) {
         int init_res = 0;
 
-        // Phase 1A: Optimistic forced polarities with strict wall-clock Terminator (NEVER stalls > 0.25s on heavy!)
         if (active_w.size() <= 50000 && !ultra_heavy) {
             for (const auto& kv : active_w) solver.phase(-kv.first);
-            WallClockTerminator term(heavy_formula ? 0.25 : 0.45);
+            WallClockTerminator term(heavy_formula ? 0.35 : 0.55);
             solver.connect_terminator(&term);
-            solver.limit("conflicts", heavy_formula ? 1200 : 2500);
+            solver.limit("conflicts", heavy_formula ? 2000 : 3500);
             init_res = solver.solve();
             solver.limit("conflicts", -1);
             solver.disconnect_terminator();
             for (const auto& kv : active_w) solver.unphase(kv.first);
         }
 
-        // Phase 1B: Fast unbiased fallback (keeps soft phases.saved intact -> guarantees zero '-' regressions!)
         if (init_res == 0) {
-            solver.limit("conflicts", heavy_formula ? 1200 : 2500);
+            // Re-seed soft saved objective phases before fallback so Phase 1A conflicts don't flip them!
+            if (active_w.size() <= 50000) {
+                std::vector<int> obj_lits;
+                obj_lits.reserve(active_w.size());
+                for (const auto& kv : active_w) obj_lits.push_back(kv.first);
+                CaDiCaL::GlassBox::set_saved_objective_phases(solver, obj_lits);
+            }
+            solver.limit("conflicts", heavy_formula ? 2000 : 3500);
             init_res = solver.solve();
             solver.limit("conflicts", -1);
         }
@@ -1223,18 +1174,18 @@ int main(int argc, char** argv) {
     // Lock out heavy inprocessing permanently before incremental search
     CaDiCaL::GlassBox::set_phase(solver, CaDiCaL::GlassPhase::CORE_EXTRACT);
 
-    // Stage 2: Feasible-First BandMaxSAT + NuWLS (fast exit if cold, deep run while dropping!)
+    // Stage 2: Zero-Overhead NuWeighting + Discounted-Reward BandMaxSAT
+    // Exits in 0.22s if cold; runs deep (up to 3.2s) while actively slashing UB!
     if (has_model && ub > real_lb() && nuwls.eligible()) {
         nuwls.search(ub, has_model, best_model,
-                     heavy_formula ? 1.40 : 1.95,
-                     heavy_formula ? 0.16 : 0.20,
-                     heavy_formula ? 0.35 : 0.48,
-                     heavy_formula ? 5 : 10,
-                     20271502ULL);
+                     heavy_formula ? 2.40 : 3.20,
+                     heavy_formula ? 0.18 : 0.22,
+                     heavy_formula ? 0.70 : 0.90,
+                     20271602ULL);
     }
 
-    // Bias objective EVSIDS scores AFTER INITSAT so OLL/Beaver focus on heavy soft variables
-    {
+    // Bias objective EVSIDS scores for MRS-Beaver & OLL (skip if already biased on ultra-heavy)
+    if (!ultra_heavy && active_w.size() <= 50000) {
         std::vector<int> obj_lits;
         std::vector<uint64_t> obj_wts;
         obj_lits.reserve(active_w.size());
@@ -1267,7 +1218,7 @@ int main(int argc, char** argv) {
 
         auto t_bv = std::chrono::steady_clock::now();
         auto t_bv_imp = t_bv;
-        double bv_max = ultra_heavy ? 0.30 : (heavy_formula ? 0.85 : 1.50);
+        double bv_max = ultra_heavy ? 0.30 : (heavy_formula ? 0.85 : 1.45);
         double bv_stag = ultra_heavy ? 0.12 : (heavy_formula ? 0.24 : 0.38);
         int max_iters = ultra_heavy ? 2 : (heavy_formula ? 5 : 10);
         int base_conf = heavy_formula ? 120 : 260;
@@ -1281,7 +1232,6 @@ int main(int argc, char** argv) {
             order.reserve(work.size());
 
             if (iter % 2 == 0) {
-                // Even iters: prefix-locking order (protects satisfied prefix for FREE!)
                 for (const auto& [w, b] : work) {
                     if (active_w.count(b)) order.push_back(b);
                 }
@@ -1294,7 +1244,6 @@ int main(int argc, char** argv) {
                     }
                 }
             } else {
-                // Odd iters: violated-first shuffled order (snipes trade-off basins like 3fc9af17 & b80d8eab!)
                 std::vector<std::pair<uint64_t, int>> viol, satl;
                 for (const auto& [w, b] : work) {
                     if (!active_w.count(b)) continue;
@@ -1396,7 +1345,7 @@ int main(int argc, char** argv) {
         for (const auto& [w, b] : work) solver.unphase(b);
 
         if (beaver_drops > 0 && ub > real_lb() && nuwls.eligible()) {
-            nuwls.search(ub, has_model, best_model, 0.35, 0.10, 0.18, 4, 20271503ULL);
+            nuwls.search(ub, has_model, best_model, 0.45, 0.10, 0.22, 20271603ULL);
         }
     }
 
@@ -1814,7 +1763,7 @@ int main(int argc, char** argv) {
                     std::printf("o %llu\n", static_cast<unsigned long long>(ub));
                     std::fflush(stdout);
                     if (nuwls.eligible() && ub > real_lb()) {
-                        nuwls.search(ub, has_model, best_model, 0.25, 0.05, 0.12, 2, 20271505ULL + sat_calls);
+                        nuwls.search(ub, has_model, best_model, 0.30, 0.05, 0.14, 20271605ULL + sat_calls);
                     }
                     harden_above_gap();
                 }
