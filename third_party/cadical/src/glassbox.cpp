@@ -6,7 +6,7 @@
 
 namespace CaDiCaL {
 
-static inline int lookup_active_ilit(External* ext, Internal* in, int elit) {
+static inline int lookup_live_ilit(External* ext, Internal* in, int elit) {
     if (!elit || !ext || !in) return 0;
     const int eidx = std::abs(elit);
     if (eidx <= 0 || eidx > ext->max_var) return 0;
@@ -15,7 +15,8 @@ static inline int lookup_active_ilit(External* ext, Internal* in, int elit) {
     if (elit < 0) ilit = -ilit;
     const int idx = std::abs(ilit);
     if (idx <= 0 || idx > in->max_var) return 0;
-    if (in->flags(ilit).status != Flags::ACTIVE) return 0;
+    const auto st = in->flags(ilit).status;
+    if (st != Flags::ACTIVE && st != Flags::DECLARED) return 0;
     return ilit;
 }
 
@@ -42,12 +43,20 @@ int GlassBox::trail_size(const Solver& s) {
     return s.internal->get_trail_size();
 }
 
+uint64_t GlassBox::conflicts(const Solver& s) {
+    return static_cast<uint64_t>(std::max<int64_t>(0, s.internal->stats.conflicts));
+}
+
+uint64_t GlassBox::propagations(const Solver& s) {
+    return static_cast<uint64_t>(std::max<int64_t>(0, s.internal->stats.propagations));
+}
+
 void GlassBox::set_saved_objective_phases(Solver& s, const std::vector<int>& obj_lits) {
     External* ext = s.external;
     Internal* in = s.internal;
     const int saved_sz = static_cast<int>(in->phases.saved.size());
     for (int elit : obj_lits) {
-        int ilit = lookup_active_ilit(ext, in, elit);
+        int ilit = lookup_live_ilit(ext, in, elit);
         if (!ilit) continue;
         int idx = std::abs(ilit);
         if (idx > 0 && idx < saved_sz) {
@@ -69,7 +78,7 @@ void GlassBox::bias_objective_variables(Solver& s, const std::vector<int>& obj_l
 
     const int saved_sz = static_cast<int>(in->phases.saved.size());
     for (size_t i = 0; i < obj_lits.size(); ++i) {
-        int ilit = lookup_active_ilit(ext, in, obj_lits[i]);
+        int ilit = lookup_live_ilit(ext, in, obj_lits[i]);
         if (!ilit) continue;
         int idx = std::abs(ilit);
 
@@ -86,14 +95,18 @@ void GlassBox::bias_objective_variables(Solver& s, const std::vector<int>& obj_l
 }
 
 void GlassBox::bump_core_literals(Solver& s, const std::vector<int>& core) {
+    bump_core_literals_weighted(s, core, core.empty() ? 0.0 : (1.0 / static_cast<double>(core.size())));
+}
+
+void GlassBox::bump_core_literals_weighted(Solver& s, const std::vector<int>& core, double lb_share_ratio) {
     External* ext = s.external;
     Internal* in = s.internal;
     if (core.empty()) return;
     const int saved_sz = static_cast<int>(in->phases.saved.size());
-    const size_t limit = std::min<size_t>(core.size(), 64);
-    const int bumps = (core.size() <= 8) ? 3 : ((core.size() <= 24) ? 2 : 1);
+    const int bumps = std::clamp(static_cast<int>(std::round(1.0 + 4.0 * std::sqrt(std::max(0.0, lb_share_ratio)))), 1, 5);
+    const size_t limit = std::min<size_t>(core.size(), 96);
     for (size_t i = 0; i < limit; ++i) {
-        int ilit = lookup_active_ilit(ext, in, core[i]);
+        int ilit = lookup_live_ilit(ext, in, core[i]);
         if (!ilit) continue;
         int idx = std::abs(ilit);
         for (int b = 0; b < bumps; ++b) {
@@ -111,7 +124,7 @@ void GlassBox::set_saved_model_phases(Solver& s, const std::vector<int8_t>& mode
     const int lim = std::min<int>(orig_vars, static_cast<int>(model.size()) - 1);
     const int saved_sz = static_cast<int>(in->phases.saved.size());
     for (int v = 1; v <= lim; ++v) {
-        int ilit = lookup_active_ilit(ext, in, v);
+        int ilit = lookup_live_ilit(ext, in, v);
         if (!ilit) continue;
         int idx = std::abs(ilit);
         if (idx <= 0 || idx >= saved_sz) continue;
