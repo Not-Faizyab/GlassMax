@@ -1,0 +1,552 @@
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <random>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "cadical.hpp"
+#include "glassbox.hpp"
+#include "wcnf.hpp"
+
+namespace glassmax_v3 {
+
+inline double elapsed_s(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// ============================================================================
+// 1. LazyTotalizer: Exact, SIGTERM-safe, Order-Chained Incremental Totalizer
+//    Definitional implications only -> 100% satisfiability-preserving on any
+//    warm CaDiCaL solver! Supports both Level-0 permanent units (Anytime) and
+//    zero-pollution assumption tightening (Exact / Windowed LNS).
+// ============================================================================
+class LazyTotalizer {
+public:
+    std::vector<int> root_out;   // root_out[k] = TRUE if sum >= k + 1
+    size_t built_cap = 0;
+    size_t clauses_added = 0;
+    bool built = false;
+
+    static uint64_t estimate_clauses(size_t n, size_t cap) {
+        if (n <= 1 || cap == 0) return 0;
+        size_t eff_cap = std::min(n, cap);
+        // Simulate exact balanced binary split sizes to avoid under/over-estimation
+        std::function<uint64_t(size_t)> est = [&](size_t sz) -> uint64_t {
+            if (sz <= 1) return 0;
+            size_t l = sz / 2;
+            size_t r = sz - l;
+            size_t cl = std::min(l, eff_cap);
+            size_t cr = std::min(r, eff_cap);
+            size_t co = std::min(sz, eff_cap);
+            // Left unary + right unary + pairwise sums <= co + order chain
+            uint64_t here = cl + cr + co;
+            // Count pairs (i, j) with 0<=i<cl, 0<=j<cr, i+j+1 < co
+            uint64_t pairs = 0;
+            for (size_t i = 0; i < cl; ++i) {
+                if (i + 1 >= co) break;
+                size_t max_j = std::min(cr, co - 1 - i);
+                pairs += max_j;
+            }
+            return here + pairs + est(l) + est(r);
+        };
+        return est(n);
+    }
+
+    template <typename StopFn>
+    bool build(CaDiCaL::Solver& s, int& next_var, const std::vector<int>& lits,
+               size_t max_cap, StopFn&& stop_fn) {
+        root_out.clear();
+        built_cap = 0;
+        clauses_added = 0;
+        built = false;
+
+        if (lits.empty() || max_cap == 0) return false;
+        size_t eff_cap = std::min(lits.size(), max_cap);
+
+        std::function<bool(size_t, size_t, std::vector<int>&)> rec =
+            [&](size_t lo, size_t hi, std::vector<int>& out) -> bool {
+            if (stop_fn()) return false;
+            size_t sz = hi - lo;
+            if (sz == 1) {
+                out.push_back(lits[lo]);
+                return true;
+            }
+            size_t mid = lo + sz / 2;
+            std::vector<int> L, R;
+            L.reserve(std::min(mid - lo, eff_cap));
+            R.reserve(std::min(hi - mid, eff_cap));
+            if (!rec(lo, mid, L) || !rec(mid, hi, R)) return false;
+
+            size_t co = std::min(sz, eff_cap);
+            out.resize(co);
+            for (size_t k = 0; k < co; ++k) out[k] = next_var++;
+
+            // Order chain: out[k+1] -> out[k] (100% satisfiability-preserving, boosts Level-0 BCP!)
+            for (size_t k = 0; k + 1 < co; ++k) {
+                s.add(-out[k + 1]);
+                s.add(out[k]);
+                s.add(0);
+                ++clauses_added;
+            }
+            // Left pass-through: L[i] -> out[i]
+            for (size_t i = 0; i < L.size() && i < co; ++i) {
+                s.add(-L[i]);
+                s.add(out[i]);
+                s.add(0);
+                ++clauses_added;
+            }
+            // Right pass-through: R[j] -> out[j]
+            for (size_t j = 0; j < R.size() && j < co; ++j) {
+                s.add(-R[j]);
+                s.add(out[j]);
+                s.add(0);
+                ++clauses_added;
+            }
+            // Pairwise carry: (L[i] /\ R[j]) -> out[i + j + 1]
+            for (size_t i = 0; i < L.size(); ++i) {
+                if (i + 1 >= co) break;
+                if ((clauses_added & 4095U) == 0 && stop_fn()) return false;
+                size_t max_j = std::min(R.size(), co - 1 - i);
+                for (size_t j = 0; j < max_j; ++j) {
+                    s.add(-L[i]);
+                    s.add(-R[j]);
+                    s.add(out[i + j + 1]);
+                    s.add(0);
+                    ++clauses_added;
+                }
+            }
+            return true;
+        };
+
+        if (!rec(0, lits.size(), root_out)) {
+            root_out.clear();
+            return false;
+        }
+        built_cap = eff_cap;
+        built = true;
+        return true;
+    }
+
+    size_t root_size() const { return root_out.size(); }
+
+    // Literal enforcing (sum <= K) — requires K < root_out.size()
+    int at_most_lit(uint64_t K) const {
+        return -root_out[static_cast<size_t>(K)];
+    }
+
+    // Commit (sum <= K) permanently at Level 0 (Anytime mode once OLL is done)
+    bool commit_unit_at_most(CaDiCaL::Solver& s, uint64_t K) const {
+        if (!built || K >= root_out.size()) return false;
+        s.add(-root_out[static_cast<size_t>(K)]);
+        s.add(0);
+        return true;
+    }
+};
+
+// ============================================================================
+// 2. WarmPolosat + Failed-Core Soft-Locking (Nadel 2022 + MrsBeaver-Core)
+//    Runs directly on warm dual_solver with ZERO extra clauses and ZERO RAM!
+//    - Pass A: Ultra-tight polarity mutation (1..6 conflicts) + optimistic batch
+//    - Pass B: Conflict-guided soft-locking using solver.failed() to crack
+//              tight hard-clause local optima on both UW and W formulas!
+// ============================================================================
+template <typename CoordT, typename ExtractFn, typename SatLitFn, typename StopFn,
+          typename TermFactory, typename OnImproveFn>
+uint64_t run_warm_polosat(
+    CaDiCaL::Solver& solver,
+    const WCNF& wcnf,
+    CoordT& coord,
+    const std::vector<std::pair<uint64_t, int>>& init_obj,
+    const std::unordered_map<int, uint64_t>& init_w_map,
+    bool all_init_unit,
+    bool level0_bound_active,
+    size_t& cursor,
+    uint64_t& sat_calls,
+    int conf_budget_total,
+    double safety_wall,
+    uint64_t seed_salt,
+    ExtractFn&& extract_model,
+    SatLitFn&& lit_sat,
+    StopFn&& stop_fn,
+    TermFactory&& make_term,
+    OnImproveFn&& on_improve) {
+
+    if (!coord.has_model || init_obj.empty() || coord.optimal_by_bounds()) return 0;
+    auto t0 = std::chrono::steady_clock::now();
+    std::mt19937_64 rng(0x9E3779B97F4A7C15ULL ^ seed_salt);
+    uint64_t drops = 0;
+
+    std::vector<int8_t> cur_m = coord.best_model;
+    uint64_t cur_cost = coord.ub;
+    uint64_t conf_start = CaDiCaL::GlassBox::conflicts(solver);
+
+    // Collect falsified and satisfied softs from a broad rolling window
+    const size_t N = init_obj.size();
+    const size_t scan_lim = std::min<size_t>(N, 65536);
+    std::vector<int> falsified;
+    std::vector<int> satisfied;
+    falsified.reserve(std::min<size_t>(N, 4096));
+    satisfied.reserve(std::min<size_t>(N, 16384));
+
+    auto refresh_pools = [&]() {
+        falsified.clear();
+        satisfied.clear();
+        for (size_t k = 0; k < scan_lim; ++k) {
+            size_t pos = (cursor + k) % N;
+            int b = init_obj[pos].second;
+            if (!lit_sat(b, cur_m)) {
+                falsified.push_back(b);
+            } else if (satisfied.size() < 16384) {
+                satisfied.push_back(b);
+            }
+        }
+        cursor = (cursor + std::min<size_t>(scan_lim, 8192)) % N;
+        if (all_init_unit) {
+            std::shuffle(falsified.begin(), falsified.end(), rng);
+            std::shuffle(satisfied.begin(), satisfied.end(), rng);
+        } else {
+            std::shuffle(falsified.begin(), falsified.end(), rng);
+            std::stable_sort(falsified.begin(), falsified.end(), [&](int a, int b) {
+                auto ia = init_w_map.find(a);
+                auto ib = init_w_map.find(b);
+                uint64_t wa = (ia != init_w_map.end()) ? ia->second : 1ULL;
+                uint64_t wb = (ib != init_w_map.end()) ? ib->second : 1ULL;
+                return wa > wb;
+            });
+            std::shuffle(satisfied.begin(), satisfied.end(), rng);
+        }
+    };
+
+    auto budget_left = [&]() -> int {
+        int used = static_cast<int>(CaDiCaL::GlassBox::conflicts(solver) - conf_start);
+        return conf_budget_total - used;
+    };
+
+    refresh_pools();
+    if (falsified.empty()) return 0;
+
+    CaDiCaL::GlassBox::set_saved_model_phases(solver, cur_m, wcnf.orig_vars);
+
+    // ------------------------------------------------------------------------
+    // Pass A: Ultra-Tight Polarity Mutation (Nadel Polosat, 1..6 conflicts!)
+    // ------------------------------------------------------------------------
+    int mut_conf = level0_bound_active ? 16 : 2;
+    size_t max_mut = std::min<size_t>(falsified.size(), level0_bound_active ? 80 : 180);
+    size_t consec_unk = 0;
+
+    for (size_t i = 0; i < max_mut; ++i) {
+        if (stop_fn() || coord.optimal_by_bounds() || elapsed_s(t0) >= safety_wall * 0.55) break;
+        if (budget_left() <= 0) break;
+
+        int b = falsified[i];
+        if (lit_sat(b, cur_m)) continue;
+
+        double rem = safety_wall - elapsed_s(t0);
+        if (rem <= 0.02) break;
+
+        auto term = make_term(rem);
+        solver.connect_terminator(term.get());
+        solver.assume(-b);
+        solver.limit("conflicts", std::min(mut_conf, std::max(1, budget_left())));
+        int r = solver.solve();
+        solver.limit("conflicts", -1);
+        solver.disconnect_terminator();
+        ++sat_calls;
+
+        if (r == 10) {
+            consec_unk = 0;
+            auto m = extract_model(solver);
+            uint64_t m_cost = 0;
+            if (wcnf.verify_and_eval(m, m_cost)) {
+                if (m_cost < coord.ub && coord.try_model(m)) {
+                    ++drops;
+                    on_improve();
+                    if (coord.optimal_by_bounds() || stop_fn()) break;
+                    cur_m = coord.best_model;
+                    cur_cost = coord.ub;
+                    CaDiCaL::GlassBox::set_saved_model_phases(solver, cur_m, wcnf.orig_vars);
+
+                    // Optimistic greedy batch cascade while neighborhood is hot!
+                    std::vector<int> batch;
+                    for (size_t j = i + 1; j < falsified.size() && batch.size() < 6; ++j) {
+                        if (!lit_sat(falsified[j], cur_m)) batch.push_back(falsified[j]);
+                    }
+                    if (batch.size() >= 2 && !stop_fn() && elapsed_s(t0) < safety_wall * 0.65 && budget_left() > 4) {
+                        double rem_b = safety_wall - elapsed_s(t0);
+                        if (rem_b > 0.02) {
+                            auto tb = make_term(rem_b);
+                            solver.connect_terminator(tb.get());
+                            for (int bb : batch) solver.assume(-bb);
+                            solver.limit("conflicts", std::min(mut_conf * 3, std::max(2, budget_left())));
+                            int rb = solver.solve();
+                            solver.limit("conflicts", -1);
+                            solver.disconnect_terminator();
+                            ++sat_calls;
+                            if (rb == 10) {
+                                auto mb = extract_model(solver);
+                                if (coord.try_model(std::move(mb))) {
+                                    ++drops;
+                                    on_improve();
+                                    cur_m = coord.best_model;
+                                    cur_cost = coord.ub;
+                                    CaDiCaL::GlassBox::set_saved_model_phases(solver, cur_m, wcnf.orig_vars);
+                                }
+                            }
+                        }
+                    }
+                } else if (m_cost == cur_cost && (rng() & 3U) == 0) {
+                    // Controlled zero-cost sideways step to escape flat basins!
+                    cur_m = std::move(m);
+                    CaDiCaL::GlassBox::set_saved_model_phases(solver, cur_m, wcnf.orig_vars);
+                }
+            }
+        } else if (r == 0) {
+            if (++consec_unk >= 12 && mut_conf < 16) {
+                mut_conf = std::min(16, mut_conf * 2);
+                consec_unk = 0;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Pass B: Conflict-Guided Soft-Locking (MrsBeaver-Core via solver.failed())
+    //         Anchors satisfied softs so flipping -b can't wreck 50 others!
+    // ------------------------------------------------------------------------
+    if (stop_fn() || coord.optimal_by_bounds() || elapsed_s(t0) >= safety_wall || budget_left() <= 20) {
+        return drops;
+    }
+
+    cur_m = coord.best_model;
+    cur_cost = coord.ub;
+    refresh_pools();
+    if (falsified.empty() || satisfied.empty()) return drops;
+
+    CaDiCaL::GlassBox::set_saved_model_phases(solver, cur_m, wcnf.orig_vars);
+    const size_t lock_cap = std::min<size_t>(satisfied.size(), 4096);
+    const size_t max_fc = std::min<size_t>(falsified.size(), 48);
+    int lock_conf = std::clamp(budget_left() / 24, 16, 120);
+
+    for (size_t i = 0; i < max_fc; ++i) {
+        if (stop_fn() || coord.optimal_by_bounds() || elapsed_s(t0) >= safety_wall) break;
+        if (budget_left() <= 16) break;
+
+        int b = falsified[i];
+        if (lit_sat(b, cur_m)) continue;
+
+        uint64_t wb = 1ULL;
+        if (!all_init_unit) {
+            auto itw = init_w_map.find(b);
+            if (itw != init_w_map.end()) wb = itw->second;
+        }
+
+        // Build active lock set of currently satisfied softs (75% sample up to lock_cap)
+        std::vector<int> locks;
+        locks.reserve(lock_cap);
+        size_t start_off = (i * 257U) % satisfied.size();
+        for (size_t k = 0; k < satisfied.size() && locks.size() < lock_cap; ++k) {
+            int s_lit = satisfied[(start_off + k) % satisfied.size()];
+            if (s_lit == b) continue;
+            if (lit_sat(s_lit, cur_m)) {
+                if ((rng() & 3U) != 0) locks.push_back(s_lit);  // 75% lock density
+            }
+        }
+        if (locks.empty()) continue;
+
+        // Up to 2 failed-core relaxation steps to discover profitable swaps!
+        for (int relax = 0; relax < 2; ++relax) {
+            if (stop_fn() || elapsed_s(t0) >= safety_wall || budget_left() <= 8) break;
+            double rem = safety_wall - elapsed_s(t0);
+            if (rem <= 0.02) break;
+
+            auto term = make_term(rem);
+            solver.connect_terminator(term.get());
+            solver.assume(-b);
+            for (int sl : locks) solver.assume(-sl);
+            solver.limit("conflicts", std::min(lock_conf, std::max(8, budget_left())));
+            int r = solver.solve();
+            solver.limit("conflicts", -1);
+            solver.disconnect_terminator();
+            ++sat_calls;
+
+            if (r == 10) {
+                auto m = extract_model(solver);
+                if (coord.try_model(std::move(m))) {
+                    ++drops;
+                    on_improve();
+                    cur_m = coord.best_model;
+                    cur_cost = coord.ub;
+                    CaDiCaL::GlassBox::set_saved_model_phases(solver, cur_m, wcnf.orig_vars);
+                }
+                break;
+            } else if (r == 20) {
+                // Inspect exact conflicting locks via solver.failed()!
+                if (!solver.failed(-b)) break;  // Locks themselves conflicted (shouldn't happen since cur_m is SAT)
+                std::vector<int> next_locks;
+                next_locks.reserve(locks.size());
+                uint64_t dropped_w = 0;
+                size_t dropped_n = 0;
+                for (int sl : locks) {
+                    if (solver.failed(-sl)) {
+                        ++dropped_n;
+                        if (all_init_unit) {
+                            dropped_w += 1ULL;
+                        } else {
+                            auto itw = init_w_map.find(sl);
+                            dropped_w += (itw != init_w_map.end()) ? itw->second : 1ULL;
+                        }
+                    } else {
+                        next_locks.push_back(sl);
+                    }
+                }
+                if (dropped_n == 0) break;  // -b alone is UNSAT under hard clauses
+                // On weighted formulas, only relax if dropping those locks can still be profitable (or tiny 1-2 swap)!
+                if (!all_init_unit && dropped_w >= wb && dropped_n > 2) break;
+                // On unweighted formulas, relaxing a small conflict set (<= 3) lets CDCL find 2-opt/3-opt moves!
+                if (all_init_unit && dropped_n > 3) break;
+                locks = std::move(next_locks);
+            } else {
+                break;  // Hit conflict limit
+            }
+        }
+    }
+
+    return drops;
+}
+
+// ============================================================================
+// 3. Windowed LNS-Totalizer (For Huge UW Formulas Where Full Totalizer > Cap)
+//    Picks a small window W = F_sub U S_sub (<= 256 lits), assumes all other
+//    satisfied softs locked, and runs an exact LazyTotalizer over W on the
+//    warm dual_solver with ZERO permanent bound pollution!
+// ============================================================================
+template <typename CoordT, typename ExtractFn, typename SatLitFn, typename StopFn,
+          typename TermFactory, typename OnImproveFn>
+uint64_t run_windowed_lns_totalizer(
+    CaDiCaL::Solver& solver,
+    int& next_var,
+    const WCNF& wcnf,
+    CoordT& coord,
+    const std::vector<std::pair<uint64_t, int>>& init_obj,
+    const std::vector<std::vector<int>>& var_adj_obj,
+    uint64_t& sat_calls,
+    int conf_budget_total,
+    double safety_wall,
+    uint64_t seed_salt,
+    ExtractFn&& extract_model,
+    SatLitFn&& lit_sat,
+    StopFn&& stop_fn,
+    TermFactory&& make_term,
+    OnImproveFn&& on_improve) {
+
+    // Only safe to lock all remaining satisfied softs when N is manageable for assumptions
+    if (!coord.has_model || init_obj.size() < 4 || init_obj.size() > 80000 || coord.optimal_by_bounds()) return 0;
+    auto t0 = std::chrono::steady_clock::now();
+    std::mt19937_64 rng(0xD1B54A32D192ED03ULL ^ seed_salt);
+    uint64_t drops = 0;
+
+    std::vector<int> all_fals;
+    std::vector<int> all_sat;
+    all_fals.reserve(2048);
+    all_sat.reserve(init_obj.size());
+    for (const auto& [w, b] : init_obj) {
+        if (!lit_sat(b, coord.best_model)) all_fals.push_back(b);
+        else all_sat.push_back(b);
+    }
+    if (all_fals.empty()) return 0;
+
+    std::shuffle(all_fals.begin(), all_fals.end(), rng);
+    const size_t f_take = std::min<size_t>(all_fals.size(), 96);
+    std::vector<int> window;
+    std::unordered_set<int> in_win;
+    window.reserve(256);
+
+    for (size_t i = 0; i < f_take; ++i) {
+        if (in_win.insert(all_fals[i]).second) window.push_back(all_fals[i]);
+    }
+    const size_t f_count = window.size();
+
+    // Add graph-connected satisfied neighbors first (high-synergy swap candidates!)
+    const size_t s_target = std::min<size_t>(all_sat.size(), std::max<size_t>(32, f_count));
+    for (size_t i = 0; i < f_count && window.size() < f_count + s_target; ++i) {
+        int v = std::abs(window[i]);
+        if (v > 0 && static_cast<size_t>(v) < var_adj_obj.size()) {
+            for (int nb : var_adj_obj[v]) {
+                if (window.size() >= f_count + s_target) break;
+                if (lit_sat(nb, coord.best_model) && in_win.insert(nb).second) {
+                    window.push_back(nb);
+                }
+            }
+        }
+    }
+    // Fill remaining window slots with random satisfied softs
+    if (window.size() < f_count + s_target) {
+        std::shuffle(all_sat.begin(), all_sat.end(), rng);
+        for (int sb : all_sat) {
+            if (window.size() >= f_count + s_target) break;
+            if (in_win.insert(sb).second) window.push_back(sb);
+        }
+    }
+    if (window.size() < 2 || f_count == 0) return 0;
+
+    // Build tiny exact LazyTotalizer over window (max_cap = f_count <= 96 -> < 15k clauses!)
+    LazyTotalizer win_tot;
+    if (!win_tot.build(solver, next_var, window, f_count, stop_fn)) return 0;
+
+    // Collect all satisfied softs OUTSIDE window to lock via assumptions
+    std::vector<int> outside_locks;
+    outside_locks.reserve(all_sat.size());
+    for (int sb : all_sat) {
+        if (!in_win.count(sb)) outside_locks.push_back(sb);
+    }
+
+    CaDiCaL::GlassBox::set_saved_model_phases(solver, coord.best_model, wcnf.orig_vars);
+    uint64_t conf_start = CaDiCaL::GlassBox::conflicts(solver);
+    uint64_t cur_win_k = f_count;  // Current falsified count inside window
+
+    while (!stop_fn() && !coord.optimal_by_bounds() && elapsed_s(t0) < safety_wall && cur_win_k > 0) {
+        int used = static_cast<int>(CaDiCaL::GlassBox::conflicts(solver) - conf_start);
+        if (used >= conf_budget_total) break;
+
+        uint64_t target_k = cur_win_k - 1;
+        if (target_k >= win_tot.root_size()) break;
+
+        double rem = safety_wall - elapsed_s(t0);
+        if (rem <= 0.03) break;
+
+        auto term = make_term(rem);
+        solver.connect_terminator(term.get());
+        solver.assume(win_tot.at_most_lit(target_k));
+        for (int lk : outside_locks) solver.assume(-lk);
+        solver.limit("conflicts", std::max(300, conf_budget_total - used));
+        int r = solver.solve();
+        solver.limit("conflicts", -1);
+        solver.disconnect_terminator();
+        ++sat_calls;
+
+        if (r == 10) {
+            auto m = extract_model(solver);
+            if (coord.try_model(std::move(m))) {
+                ++drops;
+                on_improve();
+                CaDiCaL::GlassBox::set_saved_model_phases(solver, coord.best_model, wcnf.orig_vars);
+            }
+            uint64_t new_f = 0;
+            for (int wb : window) {
+                if (!lit_sat(wb, coord.best_model)) ++new_f;
+            }
+            cur_win_k = (new_f < cur_win_k) ? new_f : target_k;
+        } else {
+            break;  // Window optimum reached (UNSAT) or budget exhausted
+        }
+    }
+    return drops;
+}
+
+}  // namespace glassmax_v3
