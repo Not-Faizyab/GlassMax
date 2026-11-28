@@ -1,0 +1,165 @@
+=== OVERNIGHT MSE'26 UNSEEN GAUNTLET: 128 instances (cap=300s+5s SIGTERM, 4 workers) ===
+UW=64 | W=64 | dev30 overlap=0
+
+  Done | Instance       | Tr |     GM@60 |    GM@300 |     AP@60 |    AP@300 | GM_st   | v_ok | Flag
+----------------------------------------------------------------------------------------------------
+  1/128 | e08aa87220cd8a | un |        14 |        14 |         3 |         3 | SAT     | True | OK
+  2/128 | 17650b602fa831 | un |        87 |        87 |        71 |        71 | SAT     | True | OK
+  3/128 | c8189d4c3dbe78 | un |        97 |        96 |        97 |        95 | SAT     | True | OK
+  4/128 | 37c1edef121857 | we |   2098095 |   2098095 |   2097811 |   2097687 | SAT     | True | OK
+  5/128 | c417b6b7465dc5 | we |    164644 |    161858 |    163482 |    162781 | SAT     | True | OK
+  6/128 | cea78a8572544a | we |       426 |       426 |       245 |       241 | SAT     | True | OK
+  7/128 | 215178f50d488c | we |   2098079 |   2097659 |   2098291 |   2097631 | SAT     | True | OK
+  8/128 | b36a65ddc270f3 | we |       239 |       234 |       183 |       183 | SAT     | True | OK
+  9/128 | 921f9c0682b626 | we |       524 |       524 |       360 |       264 | SAT     | True | OK
+ 10/128 | 7f3a7133602947 | we |       981 |       981 |       608 |       501 | SAT     | True | OK
+ 11/128 | 9a2c7d1f804357 | we |     66527 |     66037 |         - |     66153 | SAT     | True | OK
+ 12/128 | 6f879024c5e168 | un |        17 |        17 |         7 |         7 | SAT     | True | OK
+ 13/128 | 7daa3439212fb7 | we |       360 |       343 |       236 |       185 | SAT     | True | OK
+ 14/128 | f7f9da5cf24bc5 | we |       120 |       120 |       114 |       114 | SAT     | True | OK
+ 15/128 | 8e1a34408598a5 | un |     77882 |     76284 |     74082 |     74082 | SIGKILL | False | GM_BAD_V(cost_mismatch(real=79103,rep=76284))
+ 16/128 | 4b9e7e29e839a6 | we |      4466 |      4466 |         - |      3574 | SAT     | True | OK
+ 17/128 | 12337b1fab4907 | we |       869 |       869 |       678 |       617 | SAT     | True | OK
+ 18/128 | 60cdddce0a6402 | un |       393 |       389 |       384 |       379 | SAT     | True | OK
+ 19/128 | ee0b9a4e882753 | un |        66 |        64 |        52 |        52 | SAT     | True | OK
+ 20/128 | 259e7a54b91f75 | we | 9927709737301433 | 2185604707727429 | 734595162074390 | 734595162074390 | SAT     | True | OK
+ 21/128 | 0dfd8c57a5147c | we |      1076 |       988 |       772 |       772 | SAT     | True | OK
+ 22/128 | 5d75c9c691357f | we |      1085 |      1085 |       621 |       621 | SAT     | True | OK
+ 23/128 | b76a5b69038c00 | un |       689 |       689 |       653 |       653 | SAT     | True | OK
+ 24/128 | 91d8278936cbdc | we |     44092 |     44092 |     43215 |     43215 | SAT     | True | OK
+ 25/128 | 534775ad5f8fa3 | un |       156 |       156 |       156 |       156 | SAT     | True | OK
+ 26/128 | b22a7099a4197d | we |       324 |       324 |       212 |       147 | SAT     | True | OK
+ 27/128 | 3f76bbc488df91 | un |       391 |       381 |       215 |       215 | SIGKILL | True | OK
+ 28/128 | 32a25787e8b4ec | un |        16 |        16 |        13 |        13 | SAT     | True | OK
+ 29/128 | bb9e9ef15bc304 | un |       431 |       379 |       247 |       247 | SAT     | True | OK
+ 30/128 | f367a7637ab055 | un |        67 |        67 |        58 |        58 | SAT     | True | OK
+ 31/128 | aa44a88ca55847 | un |        55 |        46 |        35 |        35 | SAT     | True | OK
+ 32/128 | 4c44f623cb2171 | we |       398 |       398 |       417 |       417 | SAT     | True | OK
+ 33/128 | b8f21602a87ca4 | we |         - |         - |         - |         - | OOM     | False | OK
+ 34/128 | 9a7056ec2c850d | un |        79 |        79 |        89 |        89 | SAT     | True | OK
+ 35/128 | c5b5c9d89ccd08 | we |     66465 |     66021 |         - |     66103 | SAT     | True | OK
+ 36/128 | 8e7208ff4ec100 | un |      1025 |      1025 |       186 |       174 | SAT     | True | OK
+ 37/128 | 4ec3c6ebf08941 | un |        20 |        20 |        16 |        16 | SAT     | True | OK
+ 38/128 | 9ee8fbfe7a0b4d | we |   2098087 |   2097663 |         - |         - | SAT     | True | OK
+ 39/128 | ad6561f35246c7 | we |       106 |       106 |        64 |        52 | SAT     | True | OK
+ 40/128 | 63a88bdd227250 | un |       190 |       183 |       120 |       100 | SAT     | True | OK
+ 41/128 | 3b06f5a1b3d4d1 | un |        79 |        78 |        80 |        77 | SAT     | True | OK
+ 42/128 | f025d3bd9ecdfa | un |       493 |       363 |       399 |       362 | SAT     | True | OK
+ 43/128 | e261b085f69e74 | un |    162300 |    158556 |    153397 |    153397 | SIGKILL | False | GM_BAD_V(no_v_or_o)
+ 44/128 | 400aa60b8e5c7e | un |        72 |        72 |        58 |        57 | SAT     | True | OK
+ 45/128 | caf08377b941ad | un |       555 |       555 |       152 |       146 | SAT     | True | OK
+ 46/128 | 392741dc96692f | we |      1528 |      1528 |       936 |       936 | SAT     | True | OK
+ 47/128 | c8d6562144975f | we |      4112 |      4112 |      4103 |      4102 | SIGKILL | False | GM_BAD_V(no_v_or_o)
+ 48/128 | c5bccb71ab9c7e | un |       300 |       286 |       172 |       172 | SIGKILL | False | GM_BAD_V(cost_mismatch(real=294,rep=286))
+ 49/128 | b1d0245506ad39 | we |     84543 |     84543 |     82820 |     82820 | SAT     | True | OK
+ 50/128 | 75701632104e3e | we |    480846 |    480843 |    459815 |    459066 | SIGKILL | True | OK
+ 51/128 | a70e7667417e62 | un |       248 |       228 |       147 |       129 | OOM     | False | GM_BAD_V(no_v_or_o)
+ 52/128 | 60dee53cba5fb6 | un |       160 |       160 |       108 |       108 | SIGKILL | False | GM_BAD_V(cost_mismatch(real=162,rep=160))
+ 53/128 | b283e1fc3ddbea | un |      8044 |      8027 |      7904 |      7904 | SIGKILL | False | GM_BAD_V(cost_mismatch(real=8042,rep=8027))
+ 54/128 | c188f0e7b65fd8 | we |       159 |       159 |       139 |       125 | SAT     | True | OK
+ 55/128 | 8af0900b16101e | un |        43 |        38 |        41 |        33 | SAT     | True | OK
+ 56/128 | c441a685a5e25f | un |      4468 |      4468 |      4429 |      4349 | SAT     | True | OK
+ 57/128 | 0b0bd3b6de10fb | un |      1156 |      1156 |      1222 |      1222 | SAT     | True | OK
+ 58/128 | ca96517ad0509b | we |       471 |       471 |       382 |       275 | SAT     | True | OK
+ 59/128 | 9915020dda6804 | un |      2337 |      2337 |      2077 |      2077 | SIGKILL | False | GM_BAD_V(no_v_or_o)
+ 60/128 | 605c867700ec98 | un |       402 |       395 |       391 |       391 | SAT     | True | OK
+ 61/128 | 0407c9a31122ad | un |        91 |        91 |        60 |        60 | SAT     | True | OK
+ 62/128 | 4a7a9159c65f3e | we |         - |         - | 9082921275217602 | 9082921275217602 | OOM     | False | OK
+ 63/128 | df7fb8aabeb69f | we |         - |   2120319 |         - |         - | SAT     | True | OK
+ 64/128 | 05f31e911d8d69 | we |         - |         - |         - |         - | TIMEOUT | False | OK
+ 65/128 | a933fe92b3bfd0 | un |        60 |        59 |        58 |        58 | SAT     | True | OK
+ 66/128 | dcdee872a1be29 | un |      6518 |      6518 |      6394 |      6394 | SAT     | True | OK
+ 67/128 | 38a78b87e53c46 | un |    128364 |    128364 |     92995 |     92995 | SIGKILL | False | GM_BAD_V(no_v_or_o)
+ 68/128 | 3dad950feab713 | we |       257 |       257 |       204 |       181 | SAT     | True | OK
+ 69/128 | 1b91445885ea8f | un |       193 |       193 |       112 |       112 | SAT     | True | OK
+ 70/128 | 6ad341a03765d9 | we |   2074374 |   2074374 |   2019083 |   2016574 | SAT     | True | OK
+ 71/128 | a1efe293ab24e1 | un |       893 |       893 |       763 |       763 | SIGKILL | False | GM_BAD_V(no_v_or_o)
+ 72/128 | 51a56b1c810745 | un |        19 |        19 |        19 |        19 | SAT     | True | OK
+ 73/128 | 99e1bbd626eca9 | we |       324 |       324 |       281 |       281 | SAT     | True | OK
+ 74/128 | ce0c8e73080b23 | un |       104 |       104 |        60 |        60 | SAT     | True | OK
+ 75/128 | 1198839e4872b6 | we |      3604 |      3581 |      3582 |      3582 | SIGKILL | False | GM_BAD_V(no_v_or_o)
+ 76/128 | d2bb5e6366eaad | we |      1740 |      1732 |      1048 |      1048 | SIGKILL | True | OK
+ 77/128 | ca883ec70ba5cf | we |      6988 |      6832 |      6255 |      6255 | SAT     | True | OK
+ 78/128 | b8c4ef0511b909 | we |      1594 |      1594 |      1156 |      1156 | SIGKILL | False | GM_BAD_V(no_v_or_o)
+ 79/128 | f9ee2d20614281 | un |        70 |        70 |        51 |        50 | SAT     | True | OK
+ 80/128 | af8c165964391d | we | 7509465578024654 | 7509465578024654 | 1506230298761940 | 1505615619712312 | SAT     | True | OK
+ 81/128 | a2a50efc1491d9 | un |        78 |        75 |        75 |        73 | SAT     | True | OK
+ 82/128 | bc8befbb3791e6 | we |      8016 |      8013 |      8008 |      8008 | SIGKILL | False | GM_BAD_V(no_v_or_o)
+ 83/128 | 6ca66e973575d5 | un |         - |         - |         - |         - | TIMEOUT | False | OK
+ 84/128 | c422714e58041f | un |        12 |        12 |        11 |        11 | SAT     | True | OK
+ 85/128 | 18d5b79268f7b1 | we |        60 |        60 |        34 |        24 | SAT     | True | OK
+ 86/128 | 51b87e0420942a | un |     82807 |     82807 |     82164 |     82132 | SAT     | True | OK
+ 87/128 | 1138c3481b5bea | un |        31 |        31 |        30 |        28 | SAT     | True | OK
+ 88/128 | bb65a80bd0db6b | un |       191 |       191 |       121 |       116 | SIGKILL | True | OK
+ 89/128 | 94c80d0518a2a1 | we |       208 |       208 |       182 |       182 | SAT     | True | OK
+ 90/128 | 957a119351606c | un |      1703 |      1703 |      1690 |      1690 | SAT     | True | OK
+ 91/128 | cf62fd0d45a07b | we |         - |   2113279 |         - |         - | SAT     | True | OK
+ 92/128 | 838ae4d3694782 | un |       670 |       670 |       309 |       309 | SAT     | True | OK
+ 93/128 | 9df4e09614ddbf | we |        50 |        50 |        38 |        16 | SAT     | True | OK
+ 94/128 | 2228134d6a12f8 | un |       654 |       616 |       712 |       655 | SIGKILL | False | GM_BAD_V(cost_mismatch(real=625,rep=616))
+ 95/128 | a0f00d71a8fea3 | un |        77 |        76 |        76 |        75 | SAT     | True | OK
+ 96/128 | b26a8483c61555 | we |    208084 |    207644 |    207919 |    207919 | SAT     | True | OK
+ 97/128 | 8870bb009bcb1d | we |       148 |       148 |       110 |        90 | SAT     | True | OK
+ 98/128 | b31bfe22125143 | we |       628 |       628 |       491 |       443 | SAT     | True | OK
+ 99/128 | ad107e3a78ddd9 | we |      3408 |      3408 |      2958 |      2958 | SAT     | True | OK
+100/128 | baf9cf02a19078 | un |         - |         8 |         - |         5 | SAT     | True | OK
+101/128 | 3c08f86d04f344 | un |      1092 |      1092 |         - |       442 | SAT     | True | OK
+102/128 | 378bef86e5e5c9 | we |        57 |        57 |        26 |         4 | SAT     | True | OK
+103/128 | 50e4437d351ca1 | we |      2726 |      2109 |      4761 |      3148 | SAT     | True | OK
+104/128 | 40de621bbc143c | we |      6820 |      6820 |      6810 |      6810 | SIGKILL | False | GM_BAD_V(no_v_or_o)
+105/128 | 5d52d65c2811cf | un |         - |     18167 |         - |       483 | SAT     | True | OK
+106/128 | d63044df54ba70 | we |     36824 |     36814 |     35442 |     35442 | SIGKILL | True | OK
+107/128 | ca9330fa930950 | we |       792 |       792 |       627 |       627 | SIGKILL | False | GM_BAD_V(cost_mismatch(real=797,rep=792))
+108/128 | 107bfd107f40c2 | we |     66529 |     66529 |     66577 |     66447 | SAT     | True | OK
+109/128 | 58688347812a69 | we |       110 |       110 |       110 |       102 | SAT     | True | OK
+110/128 | a5b897083c49a1 | we |      2131 |      2107 |         - |         - | SAT     | True | OK
+111/128 | 3259c64e1c75e1 | un |        77 |        77 |        77 |        77 | SAT     | True | OK
+112/128 | b772801028f420 | we | 7597100798482160 | 7597100798482160 | 1151547199119176 | 1150553539881478 | SAT     | True | OK
+113/128 | 3691e4535a302d | un |       126 |       122 |        92 |        92 | SIGKILL | True | OK
+114/128 | e4868bb288ac7f | un |        40 |        29 |        27 |         8 | SAT     | True | OK
+115/128 | 1917b1f8c00d6d | un |        18 |        18 |        12 |        12 | SAT     | True | OK
+116/128 | 1d1e713e9a2468 | we |      1007 |      1007 |       737 |       737 | SIGKILL | False | GM_BAD_V(no_v_or_o)
+117/128 | 2e43740544285b | we |   2097979 |   2097651 |   2098331 |   2097587 | SAT     | True | OK
+118/128 | 731c408aa6947d | we |        25 |        25 |        23 |        23 | SAT     | True | OK
+119/128 | fa7e6a3895c514 | un |       341 |       341 |       336 |       336 | UNKNOWN | False | GM_BAD_V(no_v_or_o)
+120/128 | 33e468973fa17f | we |    187145 |    187145 |    183305 |    180240 | UNKNOWN | False | GM_BAD_V(cost_mismatch(real=187170,rep=187145))
+121/128 | 5fec1b5fdacfb6 | we |   2098039 |   2098039 |   2098047 |   2097731 | SAT     | True | OK
+122/128 | 43c1687705d107 | un |        72 |        67 |        50 |        50 | SIGKILL | False | GM_BAD_V(cost_mismatch(real=69,rep=67))
+123/128 | 4adad251321250 | un |        54 |        50 |        49 |        47 | SAT     | True | OK
+124/128 | 2a847b03285818 | we |       100 |       100 |        61 |        32 | SAT     | True | OK
+125/128 | 3de63be254f998 | un |       166 |       166 |       166 |       166 | SIGKILL | False | GM_BAD_V(no_v_or_o)
+126/128 | 3332f249f67f78 | we |       341 |       341 |       336 |       336 | SAT     | True | OK
+127/128 | b01390018860fa | un |        53 |        35 |        27 |        26 | SIGKILL | False | GM_BAD_V(cost_mismatch(real=42,rep=35))
+128/128 | a4aabe63e54c16 | un |       193 |       193 |       107 |        89 | SAT     | True | OK
+
+====================================================================================================
+OVERNIGHT GAUNTLET COMPLETE in 5.30h (128 unseen instances)
+====================================================================================================
+ALL (128)    | @60s: GM= 96.67 vs AP=114.27 (W/T/L 16/6/99) | @300s (v-ok): GM= 77.28 vs AP=119.45 (W/T/L 12/3/109) | OPT: GM=0 AP=0 | OOM: GM=3 AP=2 | GM_plat=69
+ANYTIME-UW   | @60s: GM= 48.53 vs AP= 59.74 (W/T/L 5/5/51) | @300s (v-ok): GM= 36.94 vs AP= 62.83 (W/T/L 2/3/58) | OPT: GM=0 AP=0 | OOM: GM=1 AP=0 | GM_plat=30
+ANYTIME-W    | @60s: GM= 48.14 vs AP= 54.53 (W/T/L 11/1/48) | @300s (v-ok): GM= 40.34 vs AP= 56.61 (W/T/L 10/0/51) | OPT: GM=0 AP=0 | OOM: GM=2 AP=2 | GM_plat=39
+
+PROTOCOL & SOUNDNESS AUDIT: GM v-verified=102/128 | clean SIGTERM=103/128 | flags=22
+  FLAG: 8e1a34408598a551 -> GM_BAD_V(cost_mismatch(real=79103,rep=76284))
+  FLAG: e261b085f69e740b -> GM_BAD_V(no_v_or_o)
+  FLAG: c8d6562144975ffc -> GM_BAD_V(no_v_or_o)
+  FLAG: c5bccb71ab9c7ebf -> GM_BAD_V(cost_mismatch(real=294,rep=286))
+  FLAG: a70e7667417e6269 -> GM_BAD_V(no_v_or_o)
+  FLAG: 60dee53cba5fb6aa -> GM_BAD_V(cost_mismatch(real=162,rep=160))
+  FLAG: b283e1fc3ddbea15 -> GM_BAD_V(cost_mismatch(real=8042,rep=8027))
+  FLAG: 9915020dda680405 -> GM_BAD_V(no_v_or_o)
+  FLAG: 38a78b87e53c4661 -> GM_BAD_V(no_v_or_o)
+  FLAG: a1efe293ab24e113 -> GM_BAD_V(no_v_or_o)
+  FLAG: 1198839e4872b6a6 -> GM_BAD_V(no_v_or_o)
+  FLAG: b8c4ef0511b90988 -> GM_BAD_V(no_v_or_o)
+  FLAG: bc8befbb3791e6b2 -> GM_BAD_V(no_v_or_o)
+  FLAG: 2228134d6a12f837 -> GM_BAD_V(cost_mismatch(real=625,rep=616))
+  FLAG: 40de621bbc143ceb -> GM_BAD_V(no_v_or_o)
+  FLAG: ca9330fa93095005 -> GM_BAD_V(cost_mismatch(real=797,rep=792))
+  FLAG: 1d1e713e9a246863 -> GM_BAD_V(no_v_or_o)
+  FLAG: fa7e6a3895c51454 -> GM_BAD_V(no_v_or_o)
+  FLAG: 33e468973fa17f61 -> GM_BAD_V(cost_mismatch(real=187170,rep=187145))
+  FLAG: 43c1687705d10747 -> GM_BAD_V(cost_mismatch(real=69,rep=67))
+  FLAG: 3de63be254f99881 -> GM_BAD_V(no_v_or_o)
+  FLAG: b01390018860fad3 -> GM_BAD_V(cost_mismatch(real=42,rep=35))
+Saved full CSV -> bench/overnight_v2.3_mse_300s.csv

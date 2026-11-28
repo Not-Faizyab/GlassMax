@@ -99,6 +99,16 @@ private:
     uint32_t ticks_ = 0;
 };
 
+struct ScopedTerminator {
+    CaDiCaL::Solver& s;
+    ScopedTerminator(CaDiCaL::Solver& solver, CaDiCaL::Terminator* term) : s(solver) {
+        s.connect_terminator(term);
+    }
+    ~ScopedTerminator() {
+        s.disconnect_terminator();
+    }
+};
+
 static void print_model(const std::vector<int8_t>& model, int orig_vars) {
     std::string out;
     out.reserve(static_cast<size_t>(orig_vars) + 4);
@@ -182,8 +192,6 @@ struct Coordinator {
         std::exit(0);
     }
 
-    std::chrono::steady_clock::time_point last_v_flush = std::chrono::steady_clock::now();
-
     // Invariant I1: sole authority that verifies on untouched WCNF and lowers ub
     bool try_model(std::vector<int8_t> m, uint64_t* out_cost = nullptr) {
         uint64_t cost = 0;
@@ -194,12 +202,7 @@ struct Coordinator {
             best_model = std::move(m);
             has_model = true;
             std::printf("o %llu\n", static_cast<unsigned long long>(ub));
-            if (elapsed_sec(last_v_flush) >= 10.0 && wcnf.orig_vars <= 250000) {
-                print_model(best_model, wcnf.orig_vars);
-                last_v_flush = std::chrono::steady_clock::now();
-            } else {
-                std::fflush(stdout);
-            }
+            std::fflush(stdout);
             return true;
         }
         return false;
@@ -824,6 +827,7 @@ struct NuWLSEngine {
         h_cl_off.push_back(0);
 
         for (size_t i = 0; i < nh_raw; ++i) {
+            if ((i & 4095U) == 0 && should_stop()) return;
             bool taut = false;
             tmp.clear();
             uint32_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
@@ -869,6 +873,7 @@ struct NuWLSEngine {
         s_cl_off.push_back(0);
 
         for (size_t i = 0; i < ns_raw; ++i) {
+            if ((i & 4095U) == 0 && should_stop()) return;
             bool taut = false;
             tmp.clear();
             for (int l : wcnf.soft_clauses[i].lits) {
@@ -1182,7 +1187,8 @@ struct NuWLSEngine {
                     ++flipped;
                 }
             }
-            if (flipped > 0) { rebuild_eval_keeping_weights(); return; }
+            rebuild_eval_keeping_weights();
+            if (flipped > 0) return;
         }
 
         if (mode == 2 && !coord.dual_cores.empty()) {
@@ -1680,7 +1686,7 @@ int main(int argc, char** argv) {
     }
 
     WCNF wcnf = parse_wcnf(wcnf_path);
-    std::printf("c GlassMax v2.3 | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
+    std::printf("c GlassMax v2.4 | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
                 wcnf.orig_vars, wcnf.num_hard(), wcnf.soft_clauses.size(),
                 static_cast<unsigned long long>(wcnf.base_cost), elapsed_sec(t_start));
     std::fflush(stdout);
@@ -1954,6 +1960,8 @@ int main(int argc, char** argv) {
             coord.try_model(extract_model_from(dual_solver));
         }
     } else if (!coord.has_model && nh == 0) {
+        SignalTerminator sig_t;
+        ScopedTerminator guard(dual_solver, &sig_t);
         if (dual_solver.solve() == 10) coord.try_model(extract_model_from(dual_solver));
     }
 
@@ -2035,12 +2043,15 @@ int main(int argc, char** argv) {
         CaDiCaL::GlassBox::configure_maxsat(*primal_solver, false);
 
         for (size_t i = 0; i < nh; ++i) {
+            if ((i & 4095U) == 0 && should_stop()) { primal_solver.reset(); return false; }
             for (uint32_t idx = wcnf.hard_offsets[i]; idx < wcnf.hard_offsets[i + 1]; ++idx) {
                 primal_solver->add(wcnf.hard_lits[idx]);
             }
             primal_solver->add(0);
         }
-        for (const auto& sr : soft_reifs) {
+        for (size_t si = 0; si < soft_reifs.size(); ++si) {
+            if ((si & 4095U) == 0 && should_stop()) { primal_solver.reset(); return false; }
+            const auto& sr = soft_reifs[si];
             if (!sr.is_unit) {
                 for (int l : wcnf.soft_clauses[sr.soft_idx].lits) primal_solver->add(l);
                 primal_solver->add(sr.obj_lit);
@@ -2325,6 +2336,10 @@ int main(int argc, char** argv) {
 
                     for (int l : locked_A) target_solver.assume(l);
                     for (size_t k = 0; k < csz; ++k) target_solver.assume(-chunk[k]);
+                    double rem_bv = safety_wall - elapsed_sec(t_bv);
+                    if (should_stop() || rem_bv <= 0.02) { target_solver.reset_assumptions(); break; }
+                    WallClockTerminator bv_term(rem_bv);
+                    ScopedTerminator bv_guard(target_solver, &bv_term);
                     int call_lim = (csz > 1) ? std::max(40, base_call_conf / 2) : base_call_conf;
                     target_solver.limit("conflicts", call_lim);
                     int r = target_solver.solve();
@@ -2463,6 +2478,10 @@ int main(int argc, char** argv) {
                 if (!is_free[v]) primal_solver->assume(coord.best_model[v] ? v : -v);
             }
 
+            double rem_lns = safety_wall - elapsed_sec(t_lns);
+            if (should_stop() || rem_lns <= 0.02) { primal_solver->reset_assumptions(); break; }
+            WallClockTerminator lns_term(rem_lns);
+            ScopedTerminator lns_guard(*primal_solver, &lns_term);
             int call_conf = std::max(300, conf_budget_total / 5);
             primal_solver->limit("conflicts", call_conf);
             int r = primal_solver->solve();
@@ -2561,6 +2580,247 @@ int main(int argc, char** argv) {
         return proved_opt;
     };
 
+    // POLOSAT Engine (Nadel 2022): CDCL Polarity-Mutated Local Search on clean dual_solver (ZERO extra RAM, 100% sound!)
+    uint64_t polosat_drops = 0;
+    size_t polosat_cursor = 0;
+    auto run_polosat_wave = [&](int conf_budget_total, double safety_wall, uint64_t seed_salt) -> uint64_t {
+        if (!coord.has_model || init_obj.empty() || coord.optimal_by_bounds()) return 0;
+        auto t_ps = std::chrono::steady_clock::now();
+        std::mt19937_64 ps_rng(3141592653ULL ^ seed_salt);
+        uint64_t drops = 0;
+
+        std::vector<int8_t> cur_m = coord.best_model;
+        uint64_t cur_cost = coord.ub;
+        uint64_t conf_start = CaDiCaL::GlassBox::conflicts(dual_solver);
+        int base_call_conf = std::clamp(conf_budget_total / 40, 40, 350);
+
+        for (int wave = 0; wave < 4; ++wave) {
+            if (should_stop() || elapsed_sec(t_ps) >= safety_wall || coord.optimal_by_bounds()) break;
+            if (static_cast<int>(CaDiCaL::GlassBox::conflicts(dual_solver) - conf_start) >= conf_budget_total) break;
+
+            std::vector<int> falsified;
+            falsified.reserve(std::min<size_t>(init_obj.size(), 4096));
+            const size_t N = init_obj.size();
+            const size_t scan_lim = std::min<size_t>(N, 65536);
+            for (size_t k = 0; k < scan_lim; ++k) {
+                size_t pos = (polosat_cursor + k) % N;
+                int b = init_obj[pos].second;
+                if (!lit_satisfied_in_model(b, cur_m)) falsified.push_back(b);
+            }
+            polosat_cursor = (polosat_cursor + scan_lim) % N;
+            if (falsified.empty()) break;
+
+            if (all_init_unit) {
+                std::shuffle(falsified.begin(), falsified.end(), ps_rng);
+            } else {
+                // Sort heaviest first with slight jitter within same bit-width for diversity
+                std::shuffle(falsified.begin(), falsified.end(), ps_rng);
+                std::stable_sort(falsified.begin(), falsified.end(), [&](int a, int b) {
+                    return init_w_map[a] > init_w_map[b];
+                });
+            }
+
+            CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, cur_m, wcnf.orig_vars);
+            bool improved_wave = false;
+            std::vector<int8_t> best_nb;
+            uint64_t best_nb_cost = std::numeric_limits<uint64_t>::max();
+
+            size_t max_tries = std::min<size_t>(falsified.size(), 96);
+            size_t consec_no_imp = 0;
+            for (size_t i = 0; i < max_tries; ++i) {
+                if (should_stop() || elapsed_sec(t_ps) >= safety_wall || coord.optimal_by_bounds()) break;
+                if (static_cast<int>(CaDiCaL::GlassBox::conflicts(dual_solver) - conf_start) >= conf_budget_total) break;
+
+                int b = falsified[i];
+                if (lit_satisfied_in_model(b, cur_m)) continue;
+
+                double rem_s = safety_wall - elapsed_sec(t_ps);
+                if (rem_s <= 0.02) break;
+                WallClockTerminator ps_term(rem_s);
+                ScopedTerminator ps_guard(dual_solver, &ps_term);
+
+                dual_solver.assume(-b);
+                dual_solver.limit("conflicts", base_call_conf);
+                int r = dual_solver.solve();
+                dual_solver.limit("conflicts", -1);
+                ++sat_calls;
+
+                if (r == 10) {
+                    auto m = extract_model_from(dual_solver);
+                    uint64_t m_cost = 0;
+                    if (wcnf.verify_and_eval(m, m_cost)) {
+                        if (m_cost < coord.ub && coord.try_model(m)) {
+                            ++polosat_drops;
+                            ++drops;
+                            improved_wave = true;
+                            consec_no_imp = 0;
+                            sync_primal_bound();
+                            if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
+                                nuwls.search(coord, 50000ULL, 0.12, true);
+                                sync_primal_bound();
+                            }
+                            cur_m = coord.best_model;
+                            cur_cost = coord.ub;
+                            CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, cur_m, wcnf.orig_vars);
+
+                            // Optimistic multi-soft leap while neighborhood is yielding!
+                            std::vector<int> batch;
+                            for (size_t j = i + 1; j < falsified.size() && batch.size() < 4; ++j) {
+                                if (!lit_satisfied_in_model(falsified[j], cur_m)) batch.push_back(falsified[j]);
+                            }
+                            if (batch.size() >= 2 && !should_stop() && elapsed_sec(t_ps) < safety_wall) {
+                                double rem_b = safety_wall - elapsed_sec(t_ps);
+                                if (rem_b > 0.02) {
+                                    WallClockTerminator bt(rem_b);
+                                    ScopedTerminator bg(dual_solver, &bt);
+                                    for (int bb : batch) dual_solver.assume(-bb);
+                                    dual_solver.limit("conflicts", base_call_conf);
+                                    int rb = dual_solver.solve();
+                                    dual_solver.limit("conflicts", -1);
+                                    ++sat_calls;
+                                    if (rb == 10) {
+                                        auto mb = extract_model_from(dual_solver);
+                                        if (coord.try_model(std::move(mb))) {
+                                            ++polosat_drops;
+                                            ++drops;
+                                            sync_primal_bound();
+                                            cur_m = coord.best_model;
+                                            cur_cost = coord.ub;
+                                            CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, cur_m, wcnf.orig_vars);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            ++consec_no_imp;
+                            if (m_cost < cur_cost) {
+                                cur_m = std::move(m);
+                                cur_cost = m_cost;
+                                CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, cur_m, wcnf.orig_vars);
+                            } else if (m_cost < best_nb_cost) {
+                                best_nb_cost = m_cost;
+                                best_nb = std::move(m);
+                            }
+                        }
+                    }
+                } else {
+                    ++consec_no_imp;
+                }
+
+                // Sideways plateau escape if single flips stall
+                if (consec_no_imp >= 24 && !best_nb.empty()) {
+                    uint64_t allow = cur_cost + std::max<uint64_t>(4ULL, cur_cost / 40ULL);
+                    if (best_nb_cost <= allow) {
+                        cur_m = std::move(best_nb);
+                        cur_cost = best_nb_cost;
+                        best_nb.clear();
+                        best_nb_cost = std::numeric_limits<uint64_t>::max();
+                        CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, cur_m, wcnf.orig_vars);
+                        consec_no_imp = 0;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if (!improved_wave && best_nb.empty()) break;
+            if (!improved_wave && !best_nb.empty()) {
+                cur_m = std::move(best_nb);
+                cur_cost = best_nb_cost;
+            }
+        }
+        return drops;
+    };
+
+    // Gated Quantized-Weight Tier LSU (closes weighted primal cliff on 10^15 and >3500-soft weighted formulas!)
+    uint64_t q_lsu_scale = std::max<uint64_t>(1ULL, init_max_w / 255ULL);
+    uint64_t q_lsu_drops = 0;
+    auto run_quantized_lsu = [&](int conf_budget_total, double safety_wall) -> uint64_t {
+        if (all_init_unit || !coord.has_model || coord.optimal_by_bounds() || init_obj.empty()) return 0;
+        if (!ensure_primal_built()) return 0;
+        sync_primal_bound();
+
+        auto t_ql = std::chrono::steady_clock::now();
+        uint64_t drops = 0;
+
+        std::vector<std::pair<uint64_t, int>> q_wlits;
+        q_wlits.reserve(2048);
+        uint64_t cur_q_cost = 0;
+
+        // Find highest non-zero quantized tier (zooming down automatically when a tier hits 0)
+        for (int tries = 0; tries < 8; ++tries) {
+            q_wlits.clear();
+            cur_q_cost = 0;
+            for (const auto& [w, b] : init_obj) {
+                if (primal_fixed_obj.count(b)) continue;
+                uint64_t qw = w / q_lsu_scale;
+                if (qw == 0) break;  // init_obj is sorted descending by w!
+                uint64_t qw_cap = std::min<uint64_t>(qw, 1023ULL);
+                q_wlits.push_back({qw_cap, b});
+                if (!lit_satisfied_in_model(b, coord.best_model)) cur_q_cost += qw_cap;
+                if (q_wlits.size() >= 2048) break;
+            }
+            if (cur_q_cost > 0 && q_wlits.size() >= 2) break;
+            if (q_lsu_scale <= 1ULL) return 0;
+            q_lsu_scale = std::max<uint64_t>(1ULL, q_lsu_scale / 4ULL);
+        }
+        if (cur_q_cost == 0 || q_wlits.size() < 2) return 0;
+
+        WeightedAdder q_adder;
+        q_adder.build(*primal_solver, primal_next_var, q_wlits);
+        int act = primal_next_var++;
+
+        CaDiCaL::GlassBox::set_saved_model_phases(*primal_solver, coord.best_model, wcnf.orig_vars);
+        uint64_t conf_start = CaDiCaL::GlassBox::conflicts(*primal_solver);
+
+        while (!should_stop() && !coord.optimal_by_bounds() && elapsed_sec(t_ql) < safety_wall && cur_q_cost > 0) {
+            int used = static_cast<int>(CaDiCaL::GlassBox::conflicts(*primal_solver) - conf_start);
+            if (used >= conf_budget_total) break;
+
+            q_adder.add_leq(*primal_solver, act, cur_q_cost - 1);
+
+            double rem_s = safety_wall - elapsed_sec(t_ql);
+            if (rem_s <= 0.03) break;
+            WallClockTerminator qt(rem_s);
+            ScopedTerminator qg(*primal_solver, &qt);
+
+            primal_solver->assume(act);
+            primal_solver->limit("conflicts", std::max(400, conf_budget_total - used));
+            int r = primal_solver->solve();
+            primal_solver->limit("conflicts", -1);
+            ++sat_calls;
+
+            if (r == 10) {
+                auto m = extract_model_from(*primal_solver);
+                if (coord.try_model(std::move(m))) {
+                    ++q_lsu_drops;
+                    ++drops;
+                    sync_primal_bound();
+                    if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
+                        nuwls.search(coord, 60000ULL, 0.15, true);
+                        sync_primal_bound();
+                    }
+                    CaDiCaL::GlassBox::set_saved_model_phases(*primal_solver, coord.best_model, wcnf.orig_vars);
+                }
+                uint64_t new_q = 0;
+                for (const auto& [qw, b] : q_wlits) {
+                    if (!lit_satisfied_in_model(b, coord.best_model)) new_q += qw;
+                }
+                cur_q_cost = (new_q < cur_q_cost) ? new_q : (cur_q_cost - 1);
+            } else if (r == 20) {
+                // Current quantized tier exhausted -> zoom resolution 4x finer next wave!
+                q_lsu_scale = std::max<uint64_t>(1ULL, q_lsu_scale / 4ULL);
+                break;
+            } else {
+                break;
+            }
+        }
+
+        // Permanently deactivate gated quantized adder clauses (zero residual pollution!)
+        primal_solver->add(-act);
+        primal_solver->add(0);
+        return drops;
+    };
+
     // Stage 3: Fast Sprint MRS-Beaver on WARM CLEAN dual_solver BEFORE OLL adds a single Totalizer!
     // (Zero solver copy overhead in 0-4s -> protects dev30 5s sprint AND keeps primal/dual isolated afterwards!)
     if (!force_lsu && !force_native_prop && coord.has_model && !coord.optimal_by_bounds()) {
@@ -2627,7 +2887,7 @@ int main(int argc, char** argv) {
         std::vector<int> imp;
 
         for (int b : probe_lits) {
-            if (elapsed_sec(t_probe) > 0.16) break;
+            if (should_stop() || elapsed_sec(t_probe) > 0.16) break;
             auto it = active_w.find(b);
             if (it == active_w.end()) continue;
 
@@ -2773,7 +3033,9 @@ int main(int argc, char** argv) {
     // 6. Shuffled Trimming + Single-Pass Deletion Minimization (Fable Section 4!)
     std::mt19937 trim_rng(20270801U);
     auto minimize_core = [&](std::vector<int>& core, uint64_t core_confs) {
-        if (!use_min || core.size() <= 1) return;
+        if (!use_min || core.size() <= 1 || should_stop()) return;
+        SignalTerminator min_term;
+        ScopedTerminator min_guard(dual_solver, &min_term);
         
         int trim_budget = std::clamp(static_cast<int>(core_confs / 4 + 35), 40, 180);
         for (int tr = 0; tr < 4 && core.size() > 1 && !should_stop(); ++tr) {
@@ -3004,8 +3266,12 @@ int main(int argc, char** argv) {
 
             if (active_w.empty()) {
                 if (!coord.has_model) {
-                    if (dual_solver.solve() == 10) coord.try_model(extract_model_from(dual_solver));
-                    else { std::printf("s UNSATISFIABLE\n"); std::exit(0); }
+                    SignalTerminator st;
+                    ScopedTerminator sg(dual_solver, &st);
+                    int r0 = dual_solver.solve();
+                    if (r0 == 10) coord.try_model(extract_model_from(dual_solver));
+                    else if (r0 == 20) { std::printf("s UNSATISFIABLE\n"); std::exit(0); }
+                    else return;
                 }
                 if (coord.optimal_by_bounds()) return;
                 dual_halted_safely = true;
@@ -3066,6 +3332,8 @@ int main(int argc, char** argv) {
                     dual_solver.limit("conflicts", -1);
                     dual_solver.disconnect_terminator();
                 } else {
+                    SignalTerminator nm_t;
+                    ScopedTerminator nm_g(dual_solver, &nm_t);
                     res = dual_solver.solve();
                 }
 
@@ -3223,6 +3491,8 @@ int main(int argc, char** argv) {
                                 dual_solver.reset_assumptions();
 
                                 if (eres != 20 && exhaust_budget > 0 && !should_stop() && (bound - 2) < 16) {
+                                    SignalTerminator ex_t;
+                                    ScopedTerminator ex_g(dual_solver, &ex_t);
                                     dual_solver.assume(-out_k);
                                     dual_solver.limit("conflicts", exhaust_budget);
                                     eres = dual_solver.solve();
@@ -3261,15 +3531,14 @@ int main(int argc, char** argv) {
         }
     };
 
-    // 7. True Work-Budgeted, Yield-Driven Portfolio Coordinator (Fable Rules 1 & 2)
-    enum Arm { ARM_SLS = 0, ARM_BEAVER_LNS = 1, ARM_LSU = 2, ARM_DUAL = 3, NUM_ARMS = 4 };
-    // Seed initial arm beliefs strictly from scale-invariant formula properties (Rule 2!)
-    double sls_seed = (relax_overhead > 2.0) ? 0.45 : 0.30;
-    double dual_seed = (relax_overhead > 2.0) ? 0.20 : 0.32;
-    double arm_yield[NUM_ARMS] = {sls_seed, 0.28, 0.28, dual_seed};
-    int arm_empty_streak[NUM_ARMS] = {0, 0, 0, 0};
-    int arm_pulls[NUM_ARMS] = {0, 0, 0, 0};
-    double arm_work_scale[NUM_ARMS] = {1.0, 1.0, 1.0, 1.0};
+    // 7. True Work-Budgeted, Yield-Driven 5-Arm Portfolio Coordinator (Anytime vs Exact track-aware!)
+    enum Arm { ARM_SLS = 0, ARM_POLOSAT = 1, ARM_BEAVER_LNS = 2, ARM_LSU = 3, ARM_DUAL = 4, NUM_ARMS = 5 };
+    double sls_seed = (relax_overhead > 2.0) ? 0.45 : 0.34;
+    double dual_seed = exact_track ? 0.36 : 0.08;
+    double arm_yield[NUM_ARMS] = {sls_seed, 0.36, 0.28, 0.30, dual_seed};
+    int arm_empty_streak[NUM_ARMS] = {0, 0, 0, 0, 0};
+    int arm_pulls[NUM_ARMS] = {0, 0, 0, 0, 0};
+    double arm_work_scale[NUM_ARMS] = {1.0, 1.0, 1.0, 1.0, 1.0};
 
     // Fuzzer stress modes
     if ((force_lsu || force_native_prop) && coord.has_model && !coord.optimal_by_bounds()) {
@@ -3280,18 +3549,25 @@ int main(int argc, char** argv) {
     }
     if (force_dual_split && coord.has_model && !coord.optimal_by_bounds()) {
         ensure_primal_built();
+        run_polosat_wave(4000, 0.5, 55ULL);
         run_beaver_wave(*primal_solver, true, 4000, 0.5, 111ULL);
         run_primal_lns(4000, 0.5, 222ULL);
+        if (!all_init_unit) run_quantized_lsu(4000, 0.5);
         nuwls.search(coord, 50000ULL, 0.2, false);
         if (run_primal_lsu(50000, 2.0)) {
             coord.claim_optimum("dual_split_lsu", true, format_stats("dual_split_lsu").c_str());
         }
     }
 
-    // Initial conflict-budgeted dual burst right after Stage 3 (handles exact-easy instances inside 5s!)
-    if (!coord.optimal_by_bounds()) {
-        int init_dual_conf = std::clamp(static_cast<int>(first_model_work * 2.0 + 3000.0), 3000, 14000);
-        run_dual_oll_slice(init_dual_conf, 1.40);
+    // Fast initial Polosat wave right after Stage 3 (breaks early hard-clause plateaus before OLL!)
+    if (!force_lsu && !force_native_prop && !should_stop() && coord.has_model && !coord.optimal_by_bounds()) {
+        run_polosat_wave(4500, 0.90, 17ULL);
+    }
+
+    // Initial conflict-budgeted dual burst (proves easy exact instances early without blocking anytime!)
+    if (!should_stop() && !coord.optimal_by_bounds()) {
+        int init_dual_conf = std::clamp(static_cast<int>(first_model_work * 1.5 + 2500.0), 2500, 10000);
+        run_dual_oll_slice(init_dual_conf, exact_track ? 1.80 : 0.90);
     }
 
     if (should_stop()) coord.emit_anytime_and_exit();
@@ -3301,11 +3577,18 @@ int main(int argc, char** argv) {
         if (should_stop()) coord.emit_anytime_and_exit();
         ++epoch;
 
+        bool primal_stalled = (arm_empty_streak[ARM_SLS] >= 3 &&
+                               arm_empty_streak[ARM_POLOSAT] >= 3 &&
+                               arm_empty_streak[ARM_BEAVER_LNS] >= 2 &&
+                               arm_empty_streak[ARM_LSU] >= 2);
+        bool allow_dual_now = !dual_halted_safely && (exact_track || primal_stalled || !coord.has_model);
+
         bool avail[NUM_ARMS] = {
             nuwls.eligible() && coord.has_model,
+            coord.has_model && !init_obj.empty(),
             use_beaver && coord.has_model && primal_allowed && !init_obj.empty(),
-            coord.has_model && primal_allowed && !init_obj.empty(),  // ALWAYS available via Tot / Adder / NativeProp!
-            !dual_halted_safely
+            coord.has_model && primal_allowed && !init_obj.empty(),
+            allow_dual_now
         };
 
         int chosen = ARM_DUAL;
@@ -3315,9 +3598,7 @@ int main(int argc, char** argv) {
             if (arm_pulls[a] == 0) { chosen = a; break; }
             double explore = 0.14 * std::sqrt(std::log(static_cast<double>(epoch + 2)) /
                                               static_cast<double>(arm_pulls[a]));
-            double dual_bonus = (a == ARM_DUAL && arm_empty_streak[ARM_SLS] >= 2 &&
-                                 arm_empty_streak[ARM_BEAVER_LNS] >= 2 &&
-                                 arm_empty_streak[ARM_LSU] >= 2) ? 0.28 : 0.0;
+            double dual_bonus = (a == ARM_DUAL && primal_stalled) ? 0.30 : 0.0;
             double sc = arm_yield[a] + explore + dual_bonus;
             if (sc > best_score) { best_score = sc; chosen = a; }
         }
@@ -3327,22 +3608,28 @@ int main(int argc, char** argv) {
         uint64_t lb_before = coord.real_lb_clamped();
         arm_pulls[chosen]++;
 
-        // Geometric work-budget doubling on empty slices, reset to 1.0 on progress (Rule 1!)
         double mult = std::min(32.0, arm_work_scale[chosen]);
         double work_spent = 1.0;
 
         if (chosen == ARM_SLS) {
             uint64_t flips_b = static_cast<uint64_t>(1200000.0 * mult);
-            double safety_w = std::min(20.0, 3.0 * std::sqrt(mult));
+            double safety_w = std::min(16.0, 3.0 * std::sqrt(mult));
             uint64_t actual_flips = nuwls.search(coord, flips_b, safety_w, false);
             work_spent = std::max(1.0, static_cast<double>(actual_flips) / 25.0);
             sync_primal_bound();
+            harden_above_gap();
+        } else if (chosen == ARM_POLOSAT) {
+            double w0 = solver_work_units(dual_solver);
+            int conf_b = static_cast<int>(6000.0 * mult);
+            double safety_w = std::min(14.0, 2.5 * std::sqrt(mult));
+            run_polosat_wave(conf_b, safety_w, static_cast<uint64_t>(epoch) * 4099ULL);
+            work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
             harden_above_gap();
         } else if (chosen == ARM_BEAVER_LNS) {
             if (ensure_primal_built()) {
                 double w0 = solver_work_units(*primal_solver);
                 int conf_b = static_cast<int>(5000.0 * mult);
-                double safety_w = std::min(18.0, 2.8 * std::sqrt(mult));
+                double safety_w = std::min(14.0, 2.5 * std::sqrt(mult));
                 if (arm_pulls[chosen] % 2 == 1) {
                     run_beaver_wave(*primal_solver, true, conf_b, safety_w, static_cast<uint64_t>(epoch) * 1337ULL);
                 } else {
@@ -3355,10 +3642,15 @@ int main(int argc, char** argv) {
             if (ensure_primal_built()) {
                 double w0 = solver_work_units(*primal_solver);
                 int conf_b = static_cast<int>(12000.0 * mult);
-                double safety_w = std::min(22.0, 3.5 * std::sqrt(mult));
-                if (run_primal_lsu(conf_b, safety_w)) {
-                    const char* mname = primal_uses_native ? "lsu_native_opt" : (primal_uses_tot ? "lsu_tot_opt" : "lsu_adder_opt");
-                    coord.claim_optimum(mname, true, format_stats(mname).c_str());
+                double safety_w = std::min(18.0, 3.2 * std::sqrt(mult));
+                // On large/high-weight formulas without exact Adder, alternate Gated Quantized-Tier LSU with exact NativeProp LSU!
+                if (!all_init_unit && !primal_uses_adder && (arm_pulls[chosen] % 3 != 0)) {
+                    run_quantized_lsu(conf_b, safety_w);
+                } else {
+                    if (run_primal_lsu(conf_b, safety_w)) {
+                        const char* mname = primal_uses_native ? "lsu_native_opt" : (primal_uses_tot ? "lsu_tot_opt" : "lsu_adder_opt");
+                        coord.claim_optimum(mname, true, format_stats(mname).c_str());
+                    }
                 }
                 work_spent = std::max(1.0, solver_work_units(*primal_solver) - w0);
                 harden_above_gap();
@@ -3366,7 +3658,7 @@ int main(int argc, char** argv) {
         } else {
             double w0 = solver_work_units(dual_solver);
             int conf_b = static_cast<int>(10000.0 * mult);
-            double safety_w = std::min(28.0, 3.5 * std::sqrt(mult));
+            double safety_w = std::min(22.0, 3.5 * std::sqrt(mult));
             run_dual_oll_slice(conf_b, safety_w);
             work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
         }
@@ -3375,8 +3667,7 @@ int main(int argc, char** argv) {
         uint64_t d_lb = (coord.real_lb_clamped() > lb_before) ? (coord.real_lb_clamped() - lb_before) : 0ULL;
         bool productive = (d_ub > 0 || d_lb > 0);
 
-        // True yield per unit solver work (normalized to 10k work units for stable UCB scaling)
-        double lb_weight = exact_track ? 1.0 : 0.05;
+        double lb_weight = exact_track ? 1.0 : 0.02;
         double frac_closed = (static_cast<double>(d_ub) + lb_weight * static_cast<double>(d_lb)) / static_cast<double>(gap_before);
         double instant_yield = std::min(2.5, (frac_closed * 10000.0) / std::max(500.0, work_spent));
         arm_yield[chosen] = 0.65 * arm_yield[chosen] + 0.35 * instant_yield;
