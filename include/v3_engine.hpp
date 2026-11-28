@@ -182,7 +182,8 @@ uint64_t run_warm_polosat(
     SatLitFn&& lit_sat,
     StopFn&& stop_fn,
     TermFactory&& make_term,
-    OnImproveFn&& on_improve) {
+    OnImproveFn&& on_improve,
+    bool* out_proven_opt = nullptr) {
 
     if (!coord.has_model || init_obj.empty() || coord.optimal_by_bounds()) return 0;
     auto t0 = std::chrono::steady_clock::now();
@@ -313,6 +314,16 @@ uint64_t run_warm_polosat(
                     CaDiCaL::GlassBox::set_saved_model_phases(solver, cur_m, wcnf.orig_vars);
                 }
             }
+        } else if (r == 20 && level0_bound_active) {
+            // Under Level-0 exact bound (cost <= ub - 1) with sole assumption (-b):
+            if (!solver.failed(-b)) {
+                if (out_proven_opt) *out_proven_opt = true;
+                return drops;  // Base bounded formula is UNSAT -> PROVEN OPTIMUM!
+            }
+            // Every improving model MUST have b = true -> Level-0 backbone unit cascades through Totalizer!
+            solver.add(b);
+            solver.add(0);
+            consec_unk = 0;
         } else if (r == 0) {
             int max_mut_conf = level0_bound_active ? 64 : 16;
             if (++consec_unk >= 10 && mut_conf < max_mut_conf) {
@@ -326,7 +337,7 @@ uint64_t run_warm_polosat(
     // Pass B: Conflict-Guided Soft-Locking (MrsBeaver-Core via solver.failed())
     //         Anchors satisfied softs so flipping -b can't wreck 50 others!
     // ------------------------------------------------------------------------
-    if (stop_fn() || coord.optimal_by_bounds() || elapsed_s(t0) >= safety_wall || budget_left() <= 20) {
+    if (level0_bound_active || stop_fn() || coord.optimal_by_bounds() || elapsed_s(t0) >= safety_wall || budget_left() <= 20) {
         return drops;
     }
 
@@ -453,7 +464,7 @@ uint64_t run_windowed_lns_totalizer(
     OnImproveFn&& on_improve) {
 
     // Only safe to lock all remaining satisfied softs when N is manageable for assumptions
-    if (!coord.has_model || init_obj.size() < 4 || init_obj.size() > 80000 || coord.optimal_by_bounds()) return 0;
+    if (!coord.has_model || init_obj.size() < 4 || init_obj.size() > 500000 || coord.optimal_by_bounds()) return 0;
     auto t0 = std::chrono::steady_clock::now();
     std::mt19937_64 rng(0xD1B54A32D192ED03ULL ^ seed_salt);
     uint64_t drops = 0;
@@ -530,7 +541,10 @@ uint64_t run_windowed_lns_totalizer(
         auto term = make_term(rem);
         solver.connect_terminator(term.get());
         solver.assume(win_tot.at_most_lit(target_k));
-        for (int lk : outside_locks) solver.assume(-lk);
+        for (size_t li = 0; li < outside_locks.size(); ++li) {
+            if ((li & 8191U) == 0 && stop_fn()) { solver.reset_assumptions(); solver.disconnect_terminator(); return drops; }
+            solver.assume(-outside_locks[li]);
+        }
         solver.limit("conflicts", std::max(300, conf_budget_total - used));
         int r = solver.solve();
         solver.limit("conflicts", -1);

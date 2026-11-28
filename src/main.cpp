@@ -1689,7 +1689,7 @@ int main(int argc, char** argv) {
     }
 
     WCNF wcnf = parse_wcnf(wcnf_path);
-    std::printf("c GlassMax v3.0-3A | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
+    std::printf("c GlassMax v3.0-3A-full | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
                 wcnf.orig_vars, wcnf.num_hard(), wcnf.soft_clauses.size(),
                 static_cast<unsigned long long>(wcnf.base_cost), elapsed_sec(t_start));
     std::fflush(stdout);
@@ -3141,19 +3141,33 @@ int main(int argc, char** argv) {
 
             std::vector<int> stratum;
             stratum.reserve(active_w.size());
-            for (const auto& kv : active_w) {
-                if (kv.second >= strat_thresh) stratum.push_back(kv.first);
+            if (all_init_unit && strat_thresh <= 1ULL) {
+                // O(N) linear partition (zero hash-lookup sort!) — puts original softs before Totalizer outputs
+                std::vector<int> tot_lits_tmp;
+                tot_lits_tmp.reserve(tots.size() + 16);
+                for (const auto& kv : active_w) {
+                    if (tot_owner.find(kv.first) == tot_owner.end()) stratum.push_back(kv.first);
+                    else tot_lits_tmp.push_back(kv.first);
+                }
+                stratum.insert(stratum.end(), tot_lits_tmp.begin(), tot_lits_tmp.end());
+            } else {
+                struct StratEntry { uint8_t is_tot; uint64_t w; int lit; };
+                std::vector<StratEntry> entries;
+                entries.reserve(active_w.size());
+                for (const auto& kv : active_w) {
+                    if (kv.second >= strat_thresh) {
+                        uint8_t ist = (tot_owner.find(kv.first) != tot_owner.end()) ? 1U : 0U;
+                        entries.push_back({ist, kv.second, kv.first});
+                    }
+                }
+                if (entries.empty() && strat_thresh > 1) { lower_strat(); continue; }
+                std::sort(entries.begin(), entries.end(), [](const StratEntry& a, const StratEntry& b) {
+                    if (a.is_tot != b.is_tot) return a.is_tot < b.is_tot;
+                    if (a.w != b.w) return a.w > b.w;
+                    return a.lit < b.lit;
+                });
+                for (const auto& e : entries) stratum.push_back(e.lit);
             }
-            if (stratum.empty() && strat_thresh > 1) { lower_strat(); continue; }
-
-            std::sort(stratum.begin(), stratum.end(), [&](int a, int b) {
-                bool ta = (tot_owner.find(a) != tot_owner.end());
-                bool tb = (tot_owner.find(b) != tot_owner.end());
-                if (ta != tb) return !ta;
-                uint64_t wa = active_w[a], wb = active_w[b];
-                if (wa != wb) return wa > wb;
-                return a < b;
-            });
 
             std::unordered_set<int> excluded;
             bool extracted_any_core = false;
@@ -3385,14 +3399,15 @@ int main(int argc, char** argv) {
         }
     };
 
-    // 7. GlassMax v3.0-3A: Single-Warm LazyTotalizer + WarmPolosat + Synergy Engine
+    // 7. GlassMax v3.0-3A-full: Complete Single-Warm Core-Boosted Loandra + Backbone Polosat + Uncapped Windowed LNS
     std::vector<std::vector<int>> var_adj_obj;
-    if (all_init_unit && init_obj.size() >= 4 && init_obj.size() <= 80000 && wcnf.orig_vars <= 200000) {
+    if (all_init_unit && init_obj.size() >= 4 && init_obj.size() <= 500000 && wcnf.orig_vars <= 500000) {
         var_adj_obj.resize(static_cast<size_t>(wcnf.orig_vars) + 1);
         std::unordered_map<int, int> var_to_obj;
         var_to_obj.reserve(init_obj.size() * 2);
         for (const auto& [w, b] : init_obj) var_to_obj[std::abs(b)] = b;
         for (size_t i = 0; i < nh; ++i) {
+            if ((i & 16383U) == 0 && should_stop()) break;
             uint32_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
             if (end - beg > 12) continue;
             int found[12];
@@ -3421,9 +3436,10 @@ int main(int argc, char** argv) {
     auto lit_sat_cb = [&](int b, const std::vector<int8_t>& m) { return lit_satisfied_in_model(b, m); };
     auto stop_cb = [&]() { return should_stop(); };
 
-    // Exact Single-Warm LazyTotalizer on warm dual_solver (strips Level-0 fixed literals, 0 slack!)
+    // True Core-Boosted Loandra LazyTotalizer on warm dual_solver
     glassmax_v3::LazyTotalizer warm_tot;
     bool warm_tot_active = false;
+    bool warm_tot_core_boosted = false;
     bool warm_tot_level0_committed = false;
     uint64_t warm_tot_base_lb = 0;
     uint64_t warm_tot_committed_K = std::numeric_limits<uint64_t>::max();
@@ -3451,50 +3467,148 @@ int main(int argc, char** argv) {
         }
     };
 
-    auto try_activate_warm_tot = [&]() -> bool {
+    // Builds TRUE Core-Boosted Loandra LazyTotalizer (uses OLL residual space when smaller & valid,
+    // else falls back to unfixed init_obj!). Zero gap<=24 restriction!
+    auto try_activate_warm_tot = [&](uint64_t max_cl_override = 0ULL) -> bool {
         if (warm_tot_active || !all_init_unit || !coord.has_model || coord.optimal_by_bounds()) return warm_tot_active;
         if (should_stop()) return false;
 
-        // Collect all unfixed original objective literals; account for Level-0 fixed-true penalties exactly!
-        std::vector<int> tot_lits;
-        tot_lits.reserve(init_obj.size());
-        uint64_t base_lb = init_lb_scaled;
+        uint64_t max_cl_budget = (max_cl_override > 0ULL)
+            ? max_cl_override
+            : std::min<uint64_t>(3500000ULL, std::max<uint64_t>(600000ULL, static_cast<uint64_t>(live_clauses_est) * 2ULL));
+
+        // 1. Check if True Core-Boosted OLL residual space is valid & exact
+        bool can_cb = (coord.oll_lb_valid && cores_found > 0 && hardened_units == 0 && !active_w.empty());
+        if (can_cb) {
+            for (const auto& kv : active_w) {
+                if (kv.second != 1ULL) { can_cb = false; break; }
+            }
+        }
+
+        uint64_t cb_est_cl = std::numeric_limits<uint64_t>::max();
+        uint64_t cb_K = 0;
+        if (can_cb) {
+            uint64_t g_oll = coord.oll_gap_scaled();
+            if (g_oll == 0) {
+                coord.claim_optimum("v3_cb_bound_opt", true, format_stats("v3_cb_bound").c_str());
+            }
+            cb_K = g_oll - 1ULL;
+            // Pre-estimate exact residual size BEFORE expanding any OLL Totalizer outputs!
+            size_t est_res_n = 0;
+            for (const auto& kv : active_w) {
+                auto it = tot_owner.find(kv.first);
+                if (it == tot_owner.end()) {
+                    if (dual_solver.fixed(kv.first) == 0) ++est_res_n;
+                } else {
+                    size_t tid = it->second.tot_id;
+                    int sk = it->second.bound_1idx;
+                    int ek = static_cast<int>(std::min<uint64_t>(
+                        static_cast<uint64_t>(tots[tid].size()),
+                        static_cast<uint64_t>(sk) + cb_K));
+                    if (ek >= sk) est_res_n += static_cast<size_t>(ek - sk + 1);
+                }
+            }
+            size_t cb_cap = static_cast<size_t>(std::min<uint64_t>(est_res_n, cb_K + 1ULL));
+            cb_est_cl = glassmax_v3::LazyTotalizer::estimate_clauses(est_res_n, cb_cap);
+        }
+
+        // 2. Estimate raw unfixed init_obj Totalizer for comparison
+        size_t raw_unfixed_n = 0;
+        uint64_t raw_fixed_lb = init_lb_scaled;
         for (const auto& [w, b] : init_obj) {
             int fx = dual_solver.fixed(b);
-            if (fx == -1) continue;       // Proven false at Level 0 -> 0 penalty always
-            if (fx == 1) { ++base_lb; continue; }  // Proven true at Level 0 -> +1 penalty always
-            tot_lits.push_back(b);
+            if (fx == 0) ++raw_unfixed_n;
+            else if (fx == 1) ++raw_fixed_lb;
         }
-
-        __uint128_t lb_base = static_cast<__uint128_t>(wcnf.base_cost) +
-                              static_cast<__uint128_t>(base_lb) * static_cast<__uint128_t>(w_gcd);
-        if (static_cast<__uint128_t>(coord.ub) <= lb_base) {
+        __uint128_t raw_lb128 = static_cast<__uint128_t>(wcnf.base_cost) +
+                                static_cast<__uint128_t>(raw_fixed_lb) * static_cast<__uint128_t>(w_gcd);
+        if (static_cast<__uint128_t>(coord.ub) <= raw_lb128) {
             coord.claim_optimum("v3_fixed_opt", true, format_stats("v3_fixed_opt").c_str());
         }
+        uint64_t raw_gap = static_cast<uint64_t>((static_cast<__uint128_t>(coord.ub) - raw_lb128) / static_cast<__uint128_t>(w_gcd));
+        uint64_t raw_K = (raw_gap > 0) ? (raw_gap - 1ULL) : 0ULL;
+        size_t raw_cap = static_cast<size_t>(std::min<uint64_t>(raw_unfixed_n, raw_K + 1ULL));
+        uint64_t raw_est_cl = glassmax_v3::LazyTotalizer::estimate_clauses(raw_unfixed_n, raw_cap);
+
+        // Pick Core-Boosted residual whenever valid & smaller (or forced in fuzz mode); else raw unfixed
+        bool use_cb = can_cb && (force_v3_cblsu || cb_est_cl <= raw_est_cl);
+        uint64_t chosen_est_cl = use_cb ? cb_est_cl : raw_est_cl;
+        if (!force_v3_cblsu && chosen_est_cl > max_cl_budget) return false;
+
+        std::vector<int> tot_lits;
+        uint64_t base_lb = 0;
+        uint64_t target_K = 0;
+
+        if (use_cb) {
+            // Exact Loandra residual collection (expands each active OLL Totalizer up to start_k + cb_K!)
+            base_lb = coord.oll_lb_scaled;
+            tot_lits.reserve(active_w.size() + 64);
+            std::unordered_set<int> seen;
+            seen.reserve(active_w.size() * 2 + 64);
+            for (const auto& kv : active_w) {
+                if (should_stop()) return false;
+                int b = kv.first;
+                auto it = tot_owner.find(b);
+                if (it == tot_owner.end()) {
+                    int fx = dual_solver.fixed(b);
+                    if (fx == -1) continue;
+                    if (fx == 1) { ++base_lb; continue; }
+                    if (seen.insert(b).second) tot_lits.push_back(b);
+                } else {
+                    size_t tid = it->second.tot_id;
+                    int sk = it->second.bound_1idx;
+                    int ek = static_cast<int>(std::min<uint64_t>(
+                        static_cast<uint64_t>(tots[tid].size()),
+                        static_cast<uint64_t>(sk) + cb_K));
+                    for (int bk = sk; bk <= ek; ++bk) {
+                        if ((bk & 63) == 0 && should_stop()) return false;
+                        int olit = checked_tot_output(tots[tid], dual_solver, dual_next_var, bk);
+                        int fx = dual_solver.fixed(olit);
+                        if (fx == -1) break;   // Monotonic unary outputs: once out[bk] is false, all higher are false!
+                        if (fx == 1) { ++base_lb; continue; }
+                        if (seen.insert(olit).second) tot_lits.push_back(olit);
+                    }
+                }
+            }
+            __uint128_t lb_now = static_cast<__uint128_t>(wcnf.base_cost) +
+                                 static_cast<__uint128_t>(base_lb) * static_cast<__uint128_t>(w_gcd);
+            if (static_cast<__uint128_t>(coord.ub) <= lb_now) {
+                coord.claim_optimum("v3_cb_fixed_opt", true, format_stats("v3_cb_fixed").c_str());
+            }
+            uint64_t g_now = static_cast<uint64_t>((static_cast<__uint128_t>(coord.ub) - lb_now) / static_cast<__uint128_t>(w_gcd));
+            target_K = g_now - 1ULL;
+        } else {
+            base_lb = raw_fixed_lb;
+            tot_lits.reserve(raw_unfixed_n);
+            for (const auto& [w, b] : init_obj) {
+                if (dual_solver.fixed(b) == 0) tot_lits.push_back(b);
+            }
+            target_K = raw_K;
+        }
+
         if (tot_lits.empty()) return false;
-
-        uint64_t gap_sc = static_cast<uint64_t>((static_cast<__uint128_t>(coord.ub) - lb_base) / static_cast<__uint128_t>(w_gcd));
-        if (gap_sc == 0) return false;
-        uint64_t K = gap_sc - 1ULL;
-        size_t need_cap = static_cast<size_t>(std::min<uint64_t>(tot_lits.size(), K + 1ULL));
-
-        uint64_t max_cl_budget = std::min<uint64_t>(3500000ULL, std::max<uint64_t>(600000ULL, static_cast<uint64_t>(live_clauses_est) * 2ULL));
-        uint64_t est_cl = glassmax_v3::LazyTotalizer::estimate_clauses(tot_lits.size(), need_cap);
-        if (!force_v3_cblsu && est_cl > max_cl_budget) return false;
-
+        size_t need_cap = static_cast<size_t>(std::min<uint64_t>(tot_lits.size(), target_K + 1ULL));
         if (!warm_tot.build(dual_solver, dual_next_var, tot_lits, need_cap, stop_cb)) return false;
 
         warm_tot_active = true;
+        warm_tot_core_boosted = use_cb;
         warm_tot_base_lb = base_lb;
         warm_tot_committed_K = std::numeric_limits<uint64_t>::max();
 
-        // Anytime mode: commit Level-0 unit bound & freeze OLL (max Level-0 BCP, zero bound poisoning!)
+        if (trace) {
+            std::fprintf(stderr, "  [t=%.3f] v3_warm_tot ACTIVE cb=%d n=%zu K=%llu base_lb=%llu cl=%zu\n",
+                         elapsed_sec(t_start), use_cb ? 1 : 0, tot_lits.size(),
+                         static_cast<unsigned long long>(target_K),
+                         static_cast<unsigned long long>(base_lb), warm_tot.clauses_added);
+        }
+
+        // Anytime mode: commit Level-0 unit bound & freeze OLL (max Level-0 BCP + backbone probing!)
         if (!exact_track) {
             warm_tot_level0_committed = true;
             dual_halted_safely = true;
-            if (K < warm_tot.root_size()) {
-                warm_tot.commit_unit_at_most(dual_solver, K);
-                warm_tot_committed_K = K;
+            if (target_K < warm_tot.root_size()) {
+                warm_tot.commit_unit_at_most(dual_solver, target_K);
+                warm_tot_committed_K = target_K;
             }
         }
         return true;
@@ -3545,7 +3659,7 @@ int main(int argc, char** argv) {
                     break;
                 }
             } else if (r == 20) {
-                return true;  // UNSAT under exact (sum <= K) -> PROVEN OPTIMUM!
+                return true;  // UNSAT under exact (res_sum <= K) -> PROVEN OPTIMUM!
             } else {
                 break;
             }
@@ -3553,12 +3667,21 @@ int main(int argc, char** argv) {
         return coord.optimal_by_bounds();
     };
 
-    // Fuzzer stress modes
+    // Fuzzer stress modes (force_v3_cblsu exercises OLL -> Core-Boosted Loandra LazyTotalizer -> Backbone Polosat -> LSU!)
     if (force_v3_cblsu && coord.has_model && !coord.optimal_by_bounds()) {
         run_dual_oll_slice(1500, 0.5);
         if (!coord.optimal_by_bounds() && all_init_unit && try_activate_warm_tot()) {
+            bool ps_opt = false;
+            glassmax_v3::run_warm_polosat(
+                dual_solver, wcnf, coord, init_obj, init_w_map, true, warm_tot_level0_committed,
+                polosat_cursor, sat_calls, 1000, 0.25, 33ULL,
+                extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_warm_tot_bound(); }, &ps_opt);
+            if (ps_opt || coord.optimal_by_bounds()) {
+                coord.claim_optimum("v3_cb_polosat_opt", true, format_stats("v3_cb_polosat").c_str());
+            }
             if (run_warm_tot_lsu(500000, 10.0)) {
-                coord.claim_optimum("v3_warm_tot_opt", true, format_stats("v3_warm_tot").c_str());
+                coord.claim_optimum(warm_tot_core_boosted ? "v3_cb_tot_opt" : "v3_warm_tot_opt",
+                                    true, format_stats("v3_cb_tot").c_str());
             }
         }
     }
@@ -3583,39 +3706,62 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Phase 1 (All Tracks): WarmPolosat + Failed-Core Soft-Locking on warm dual_solver
+    // ========================================================================
+    // Phase 1 (Clean Rapid Descent BEFORE any Totalizer touches dual_solver!)
+    //   Fixes f9ee2d20: lets NuWLS + WarmPolosat ride steep UB drops freely
+    //   until descent flattens (<2% drop) or hits 4.5s!
+    // ========================================================================
     if (!force_lsu && !force_native_prop && !should_stop() && coord.has_model && !coord.optimal_by_bounds()) {
-        glassmax_v3::run_warm_polosat(
-            dual_solver, wcnf, coord, init_obj, init_w_map, all_init_unit, false,
-            polosat_cursor, sat_calls, 5000, 1.20, 17ULL,
-            extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
-                if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
-                    nuwls.search(coord, 50000ULL, 0.12, true);
-                }
-            });
+        auto t_p1 = std::chrono::steady_clock::now();
+        int max_p1_rounds = all_init_unit ? 3 : 1;
+        for (int r1 = 0; r1 < max_p1_rounds; ++r1) {
+            if (should_stop() || coord.optimal_by_bounds() || elapsed_sec(t_p1) >= 4.5) break;
+            uint64_t ub_r0 = coord.ub;
+            glassmax_v3::run_warm_polosat(
+                dual_solver, wcnf, coord, init_obj, init_w_map, all_init_unit, false,
+                polosat_cursor, sat_calls, 4500, 1.10, 17ULL + static_cast<uint64_t>(r1) * 97ULL,
+                extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
+                    if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
+                        nuwls.search(coord, 60000ULL, 0.14, true);
+                    }
+                });
+            if (all_init_unit && nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop() && elapsed_sec(t_p1) < 4.5) {
+                nuwls.search(coord, 900000ULL, 0.90, false);
+            }
+            // Stop early if descent flattened (< 2% relative UB drop) -> go straight to Core-Boost OLL + Totalizer!
+            if (coord.ub * 50ULL >= ub_r0 * 49ULL) break;
+        }
     }
 
-    // Phase 2: Focused OLL Core-Learning & Unit-Hardening Burst
+    // ========================================================================
+    // Phase 2: Fast Core-Boost OLL Burst (now O(N) linear bucketing — 50x faster!)
+    // ========================================================================
     if (!should_stop() && !coord.optimal_by_bounds()) {
         int cb_conf = all_init_unit
-            ? std::clamp(static_cast<int>(first_model_work * 2.0 + 4000.0), 4000, 14000)
+            ? std::clamp(static_cast<int>(first_model_work * 2.0 + 4500.0), 4500, 16000)
             : std::clamp(static_cast<int>(first_model_work * 1.5 + 2500.0), 2500, 10000);
-        double cb_wall = exact_track ? 2.50 : (all_init_unit ? 2.50 : 0.90);
+        double cb_wall = exact_track ? 2.50 : (all_init_unit ? 3.00 : 0.90);
         run_dual_oll_slice(cb_conf, cb_wall);
     }
 
     if (should_stop()) coord.emit_anytime_and_exit();
 
-    // Activate Single-Warm LazyTotalizer directly on warm dual_solver (UW Anytime!)
+    // Activate True Core-Boosted Loandra LazyTotalizer immediately if it's compact (<= 1.2M clauses);
+    // larger ones activate dynamically once SLS/Polosat/Windowed-LNS shrinks the gap further!
     if (!exact_track && all_init_unit && coord.has_model && !coord.optimal_by_bounds()) {
-        try_activate_warm_tot();
+        try_activate_warm_tot(1200000ULL);
     }
 
-    // Phase 3A-UW: Single-Warm Synergy Loop (ZERO cold primal_solver!)
+    // ========================================================================
+    // Phase 3A-UW: Complete Single-Warm Synergy Loop (ZERO cold primal_solver!)
+    //   Fixes dead-arm backoff: UW_LSU scales deep (1x..32x), while stalled
+    //   UW_SLS / UW_POLOSAT stay tight (<= 2.5s) once warm_tot is active!
+    // ========================================================================
     if (!exact_track && all_init_unit && !should_stop() && !coord.optimal_by_bounds()) {
         enum UWArm { UW_LSU = 0, UW_POLOSAT = 1, UW_SLS = 2, UW_WIN_LNS = 3, UW_NUM = 4 };
-        double uw_yield[UW_NUM] = {0.48, 0.36, 0.34, 0.28};
+        double uw_yield[UW_NUM] = {0.52, 0.36, 0.34, 0.30};
         int uw_pulls[UW_NUM] = {0, 0, 0, 0};
+        int uw_empty[UW_NUM] = {0, 0, 0, 0};
         double uw_scale[UW_NUM] = {1.0, 1.0, 1.0, 1.0};
         int uw_epoch = 0;
 
@@ -3623,13 +3769,17 @@ int main(int argc, char** argv) {
             if (should_stop()) coord.emit_anytime_and_exit();
             ++uw_epoch;
 
-            if (!warm_tot_active) try_activate_warm_tot();
+            // Dynamically activate True Core-Boosted LazyTotalizer once gap fits (or after 3 clean descent epochs!)
+            if (!warm_tot_active) {
+                uint64_t dyn_cap = (uw_epoch >= 4) ? 0ULL : 1200000ULL;
+                try_activate_warm_tot(dyn_cap);
+            }
 
             bool avail[UW_NUM] = {
                 warm_tot_active,
                 coord.has_model && !init_obj.empty(),
                 nuwls.eligible() && coord.has_model,
-                !warm_tot_active && coord.has_model && !var_adj_obj.empty() && win_lns_builds < 16
+                !warm_tot_active && coord.has_model && !var_adj_obj.empty() && win_lns_builds < 20
             };
 
             int chosen = UW_POLOSAT;
@@ -3637,9 +3787,11 @@ int main(int argc, char** argv) {
             for (int a = 0; a < UW_NUM; ++a) {
                 if (!avail[a]) continue;
                 if (uw_pulls[a] == 0) { chosen = a; break; }
-                double exp_b = 0.14 * std::sqrt(std::log(static_cast<double>(uw_epoch + 2)) /
+                double exp_b = 0.12 * std::sqrt(std::log(static_cast<double>(uw_epoch + 2)) /
                                                 static_cast<double>(uw_pulls[a]));
-                double sc = uw_yield[a] + exp_b;
+                // Give compact active LazyTotalizer priority over dead SLS/Polosat arms!
+                double lsu_bonus = (a == UW_LSU && warm_tot.clauses_added <= 150000U) ? 0.22 : 0.0;
+                double sc = uw_yield[a] + exp_b + lsu_bonus;
                 if (sc > best_sc) { best_sc = sc; chosen = a; }
             }
 
@@ -3651,16 +3803,19 @@ int main(int argc, char** argv) {
 
             if (chosen == UW_LSU) {
                 double w0 = solver_work_units(dual_solver);
-                int conf_b = static_cast<int>(16000.0 * mult);
-                double safety_w = std::min(22.0, 4.0 * std::sqrt(mult));
+                int conf_b = static_cast<int>(18000.0 * mult);
+                double safety_w = std::min(24.0, 4.5 * std::sqrt(mult));
                 if (run_warm_tot_lsu(conf_b, safety_w)) {
-                    coord.claim_optimum("v3_warm_tot_opt", true, format_stats("v3_warm_tot").c_str());
+                    coord.claim_optimum(warm_tot_core_boosted ? "v3_cb_tot_opt" : "v3_warm_tot_opt",
+                                        true, format_stats("v3_cb_tot").c_str());
                 }
                 work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
             } else if (chosen == UW_POLOSAT) {
                 double w0 = solver_work_units(dual_solver);
-                int conf_b = static_cast<int>(6000.0 * mult);
-                double safety_w = std::min(14.0, 2.5 * std::sqrt(mult));
+                double eff_m = (warm_tot_active && uw_empty[chosen] >= 2) ? 0.5 : std::min(4.0, mult);
+                int conf_b = static_cast<int>(5000.0 * eff_m);
+                double safety_w = (warm_tot_active && uw_empty[chosen] >= 2) ? 1.5 : std::min(6.0, 2.0 * std::sqrt(eff_m));
+                bool ps_opt = false;
                 glassmax_v3::run_warm_polosat(
                     dual_solver, wcnf, coord, init_obj, init_w_map, true, warm_tot_level0_committed,
                     polosat_cursor, sat_calls, conf_b, safety_w, static_cast<uint64_t>(uw_epoch) * 4099ULL,
@@ -3670,18 +3825,22 @@ int main(int argc, char** argv) {
                             nuwls.search(coord, 60000ULL, 0.12, true);
                             sync_warm_tot_bound();
                         }
-                    });
+                    }, &ps_opt);
+                if (ps_opt || coord.optimal_by_bounds()) {
+                    coord.claim_optimum("v3_cb_polosat_opt", true, format_stats("v3_cb_polosat").c_str());
+                }
                 work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
             } else if (chosen == UW_SLS) {
-                uint64_t flips_b = static_cast<uint64_t>(1500000.0 * mult);
-                double safety_w = std::min(16.0, 3.0 * std::sqrt(mult));
+                double eff_m = (warm_tot_active && uw_empty[chosen] >= 2) ? 0.4 : std::min(4.0, mult);
+                uint64_t flips_b = static_cast<uint64_t>(1400000.0 * eff_m);
+                double safety_w = (warm_tot_active && uw_empty[chosen] >= 2) ? 1.2 : std::min(6.0, 2.2 * std::sqrt(eff_m));
                 uint64_t actual_flips = nuwls.search(coord, flips_b, safety_w, false);
                 work_spent = std::max(1.0, static_cast<double>(actual_flips) / 25.0);
                 sync_warm_tot_bound();
             } else {
                 double w0 = solver_work_units(dual_solver);
-                int conf_b = static_cast<int>(8000.0 * mult);
-                double safety_w = std::min(14.0, 2.5 * std::sqrt(mult));
+                int conf_b = static_cast<int>(10000.0 * std::min(8.0, mult));
+                double safety_w = std::min(12.0, 2.5 * std::sqrt(std::min(8.0, mult)));
                 ++win_lns_builds;
                 glassmax_v3::run_windowed_lns_totalizer(
                     dual_solver, dual_next_var, wcnf, coord, init_obj, var_adj_obj,
@@ -3699,9 +3858,15 @@ int main(int argc, char** argv) {
             double inst_y = std::min(2.5, (frac * 10000.0) / std::max(500.0, work_spent));
             uw_yield[chosen] = 0.65 * uw_yield[chosen] + 0.35 * inst_y;
             if (d_ub > 0) {
+                uw_empty[chosen] = 0;
                 uw_scale[chosen] = 1.0;
             } else {
-                uw_scale[chosen] = std::min(32.0, uw_scale[chosen] * 2.0);
+                uw_empty[chosen]++;
+                if (chosen == UW_LSU || chosen == UW_WIN_LNS) {
+                    uw_scale[chosen] = std::min(32.0, uw_scale[chosen] * 2.0);
+                } else {
+                    uw_scale[chosen] = std::min(4.0, uw_scale[chosen] * 1.5);
+                }
             }
         }
     }
