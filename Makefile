@@ -2,7 +2,7 @@ CXX := g++
 CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Iinclude -Ithird_party/cadical/src
 DBGFLAGS := -std=c++20 -g -O1 -fsanitize=address,undefined -Wall -Wextra -Iinclude -Ithird_party/cadical/src
 CADICAL := third_party/cadical/build/libcadical.a
-DEPS := include/wcnf.hpp include/totalizer.hpp third_party/cadical/src/glassbox.hpp
+DEPS := include/wcnf.hpp include/totalizer.hpp include/v3_engine.hpp third_party/cadical/src/glassbox.hpp
 
 .PHONY: all debug clean
 

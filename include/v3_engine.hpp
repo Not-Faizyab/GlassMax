@@ -47,12 +47,18 @@ public:
             size_t co = std::min(sz, eff_cap);
             // Left unary + right unary + pairwise sums <= co + order chain
             uint64_t here = cl + cr + co;
-            // Count pairs (i, j) with 0<=i<cl, 0<=j<cr, i+j+1 < co
+            // O(1) exact count of pairs (i, j) with 0<=i<cl, 0<=j<cr, i+j+1 < co
             uint64_t pairs = 0;
-            for (size_t i = 0; i < cl; ++i) {
-                if (i + 1 >= co) break;
-                size_t max_j = std::min(cr, co - 1 - i);
-                pairs += max_j;
+            if (co > 1 && cl > 0 && cr > 0) {
+                size_t hi = std::min(cl, co - 1);
+                size_t full = (co - 1 > cr) ? std::min(hi, co - 1 - cr) : 0;
+                pairs += static_cast<uint64_t>(full) * static_cast<uint64_t>(cr);
+                size_t rem = hi - full;
+                if (rem > 0) {
+                    uint64_t a = static_cast<uint64_t>((co - 1) - full);
+                    uint64_t b = static_cast<uint64_t>((co - 1) - (hi - 1));
+                    pairs += static_cast<uint64_t>(rem) * (a + b) / 2ULL;
+                }
             }
             return here + pairs + est(l) + est(r);
         };
@@ -161,7 +167,7 @@ template <typename CoordT, typename ExtractFn, typename SatLitFn, typename StopF
           typename TermFactory, typename OnImproveFn>
 uint64_t run_warm_polosat(
     CaDiCaL::Solver& solver,
-    const WCNF& wcnf,
+    const glassmax::WCNF& wcnf,
     CoordT& coord,
     const std::vector<std::pair<uint64_t, int>>& init_obj,
     const std::unordered_map<int, uint64_t>& init_w_map,
@@ -308,8 +314,9 @@ uint64_t run_warm_polosat(
                 }
             }
         } else if (r == 0) {
-            if (++consec_unk >= 12 && mut_conf < 16) {
-                mut_conf = std::min(16, mut_conf * 2);
+            int max_mut_conf = level0_bound_active ? 64 : 16;
+            if (++consec_unk >= 10 && mut_conf < max_mut_conf) {
+                mut_conf = std::min(max_mut_conf, mut_conf * 2);
                 consec_unk = 0;
             }
         }
@@ -431,7 +438,7 @@ template <typename CoordT, typename ExtractFn, typename SatLitFn, typename StopF
 uint64_t run_windowed_lns_totalizer(
     CaDiCaL::Solver& solver,
     int& next_var,
-    const WCNF& wcnf,
+    const glassmax::WCNF& wcnf,
     CoordT& coord,
     const std::vector<std::pair<uint64_t, int>>& init_obj,
     const std::vector<std::vector<int>>& var_adj_obj,
