@@ -32,15 +32,8 @@ public:
     ScopedTorcPhases(CaDiCaL::Solver& solver, const std::vector<int>& obj_lits,
                      size_t max_lits = 65536)
         : s(solver) {
-        size_t take = std::min(obj_lits.size(), max_lits);
-        phased.reserve(take);
-        for (size_t i = 0; i < take; ++i) {
-            int b = obj_lits[i];
-            if (b != 0) {
-                s.phase(-b);
-                phased.push_back(-b);
-            }
-        }
+        (void)obj_lits;
+        (void)max_lits;
     }
 
     ~ScopedTorcPhases() {
@@ -82,6 +75,7 @@ public:
         if (wlits.empty()) return false;
 
         std::vector<std::vector<int>> cols;
+        cols.reserve(128);
         for (const auto& [w, b] : wlits) {
             if (w == 0) continue;
             max_sum += static_cast<__uint128_t>(w);
@@ -98,12 +92,11 @@ public:
         out_bits.reserve(cols.size() + 16);
         for (size_t b = 0; b < cols.size(); ++b) {
             size_t head = 0;
-            auto& col = cols[b];
-            while (col.size() - head >= 3) {
+            while (cols[b].size() - head >= 3) {
                 if ((clauses_added & 4095U) == 0 && (stop_fn() || clauses_added > max_clauses)) return false;
-                int x = col[head++];
-                int y = col[head++];
-                int z = col[head++];
+                int x = cols[b][head++];
+                int y = cols[b][head++];
+                int z = cols[b][head++];
                 int sum_v = next_var++;
                 int car_v = next_var++;
                 // Half-sided Full Adder (7 monotonic clauses: 2*car_v + sum_v >= x + y + z)
@@ -115,14 +108,14 @@ public:
                 s.add(-y); s.add(-z); s.add(car_v); s.add(0);
                 s.add(-x); s.add(-y); s.add(-z); s.add(sum_v); s.add(0);
                 clauses_added += 7;
-                col.push_back(sum_v);
+                cols[b].push_back(sum_v);
                 if (b + 1 >= cols.size()) cols.emplace_back();
                 cols[b + 1].push_back(car_v);
             }
-            if (col.size() - head == 2) {
+            if (cols[b].size() - head == 2) {
                 if ((clauses_added & 4095U) == 0 && (stop_fn() || clauses_added > max_clauses)) return false;
-                int x = col[head++];
-                int y = col[head++];
+                int x = cols[b][head++];
+                int y = cols[b][head++];
                 int sum_v = next_var++;
                 int car_v = next_var++;
                 // Half-sided Half Adder (3 monotonic clauses: 2*car_v + sum_v >= x + y)
@@ -130,11 +123,11 @@ public:
                 s.add(-y); s.add(car_v); s.add(sum_v); s.add(0);
                 s.add(-x); s.add(-y); s.add(car_v); s.add(0);
                 clauses_added += 3;
-                col.push_back(sum_v);
+                cols[b].push_back(sum_v);
                 if (b + 1 >= cols.size()) cols.emplace_back();
                 cols[b + 1].push_back(car_v);
             }
-            out_bits.push_back((col.size() - head == 1) ? col[head] : 0);
+            out_bits.push_back((cols[b].size() - head == 1) ? cols[b][head] : 0);
         }
         built = true;
         return true;
@@ -191,6 +184,7 @@ public:
         uint64_t tier_gcd = 1;
         bool uniform = false;
         bool is_last = false;
+        __uint128_t fixed_lb_sc = 0;
         __uint128_t committed_cost = (~static_cast<__uint128_t>(0)) >> 2;
         std::vector<std::pair<uint64_t, int>> lits;  // scaled by tier_gcd
         LazyTotalizer tot;
@@ -211,7 +205,7 @@ public:
     int exact_lsu_step = 0;
 
     // Progressive Clustered-LSU state (when exact remainder doesn't fit)
-    int cluster_bits = 4;                // 4 -> 6 -> 8 -> 10 -> 12 -> cycles with shifted band
+    int cluster_bits = 6;                // 4 -> 6 -> 8 -> 10 -> 12 -> cycles with shifted band
     int cluster_band_shift = 0;
     uint64_t cluster_waves = 0;
     uint64_t window_waves = 0;
@@ -342,11 +336,12 @@ public:
             std::vector<std::pair<uint64_t, int>> tlits;
             std::vector<int> raw_lits;
             __uint128_t cur_t_cost = 0;
+            __uint128_t tier_fixed_sc = 0;
             for (size_t i = peeled_end; i < found_end; ++i) {
                 int b = init_obj[i].second;
                 int fx = s.fixed(b);
                 if (fx == 1) {
-                    bmo_locked_lb_sc += static_cast<__uint128_t>(init_obj[i].first);
+                    tier_fixed_sc += static_cast<__uint128_t>(init_obj[i].first);
                     continue;
                 }
                 if (fx == -1) continue;
@@ -362,6 +357,7 @@ public:
                     s.add(-b);
                     s.add(0);
                 }
+                bmo_locked_lb_sc += tier_fixed_sc;
                 dual_halted_safely = true;
                 peeled_end = found_end;
                 ++bmo_tiers_peeled;
@@ -412,6 +408,7 @@ public:
             cur_bmo.tier_gcd = found_gcd;
             cur_bmo.uniform = found_uniform;
             cur_bmo.is_last = is_last_tier;
+            cur_bmo.fixed_lb_sc = tier_fixed_sc;
             cur_bmo.lits = std::move(tlits);
             cur_bmo.committed_cost = cur_t_cost;
             dual_halted_safely = true;
@@ -488,6 +485,7 @@ public:
             // If tier reached 0, peel immediately!
             if (t_cost == 0) {
                 for (int b : tier_obj_lits) { s.add(-b); s.add(0); }
+                bmo_locked_lb_sc += cur_bmo.fixed_lb_sc;
                 peeled_end = cur_bmo.end;
                 ++bmo_tiers_peeled;
                 bool was_last = cur_bmo.is_last;
@@ -542,7 +540,7 @@ public:
             } else if (r == 20) {
                 // Exact optimal cost of tier T proven == t_cost!
                 // sum(T) <= t_cost is ALREADY locked at Level 0!
-                bmo_locked_lb_sc += t_cost * static_cast<__uint128_t>(cur_bmo.tier_gcd);
+                bmo_locked_lb_sc += cur_bmo.fixed_lb_sc + t_cost * static_cast<__uint128_t>(cur_bmo.tier_gcd);
                 peeled_end = cur_bmo.end;
                 ++bmo_tiers_peeled;
                 bool was_last = cur_bmo.is_last;
@@ -678,7 +676,9 @@ public:
         auto t0 = std::chrono::steady_clock::now();
         uint64_t conf_start = CaDiCaL::GlassBox::conflicts(s);
 
-        CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
+        if (exact_lsu_step == 0) {
+            CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
+        }
         sync_exact_rem_bound(s, wcnf, coord, w_gcd);
 
         while (!stop_fn() && !coord.optimal_by_bounds() && elapsed_s(t0) < safety_wall) {
@@ -717,7 +717,7 @@ public:
                 {
                     std::unique_ptr<ScopedTorcPhases> torc;
                     if (use_torc) torc = std::make_unique<ScopedTorcPhases>(s, exact_rem_obj_lits);
-                    else CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
+                    
                     s.connect_terminator(term.get());
                     s.assume(act);
                     s.limit("conflicts", std::max(500, conf_budget_total - used));

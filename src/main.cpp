@@ -1692,7 +1692,7 @@ int main(int argc, char** argv) {
     }
 
     WCNF wcnf = parse_wcnf(wcnf_path);
-    std::printf("c GlassMax v3.0-3B | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
+    std::printf("c GlassMax v3.0-3B-fix | vars=%d hard=%zu soft=%zu base_cost=%llu parse=%.3fs\n",
                 wcnf.orig_vars, wcnf.num_hard(), wcnf.soft_clauses.size(),
                 static_cast<unsigned long long>(wcnf.base_cost), elapsed_sec(t_start));
     std::fflush(stdout);
@@ -3628,7 +3628,9 @@ int main(int argc, char** argv) {
         auto t_wl = std::chrono::steady_clock::now();
         uint64_t conf_start = CaDiCaL::GlassBox::conflicts(dual_solver);
 
-        CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, coord.best_model, wcnf.orig_vars);
+        if (uw_lsu_step == 0) {
+            CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, coord.best_model, wcnf.orig_vars);
+        }
         sync_warm_tot_bound();
 
         while (!should_stop() && !coord.optimal_by_bounds() && elapsed_sec(t_wl) < safety_wall) {
@@ -3647,7 +3649,7 @@ int main(int argc, char** argv) {
             {
                 std::unique_ptr<glassmax_v3::ScopedTorcPhases> torc;
                 if (use_torc) torc = std::make_unique<glassmax_v3::ScopedTorcPhases>(dual_solver, init_obj_lits_vec);
-                else CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, coord.best_model, wcnf.orig_vars);
+                
 
                 WallClockTerminator wt(rem);
                 ScopedTerminator wg(dual_solver, &wt);
