@@ -901,7 +901,7 @@ int main(int argc, char** argv) {
     const WCNF orig_wcnf = parse_wcnf(wcnf_path);
     WCNF wcnf = orig_wcnf;
     auto prep_st = glassmax_v3::preprocess_wcnf(wcnf, should_stop);
-    std::printf("c GlassMax v3.0 | vars=%d hard=%zu soft=%zu base_cost=%llu prep_up=%zu prep_sdrop=%zu prep_smerge=%zu parse=%.3fs\n",
+    std::printf("c GlassMax v3.0.1 | vars=%d hard=%zu soft=%zu base_cost=%llu prep_up=%zu prep_sdrop=%zu prep_smerge=%zu parse=%.3fs\n",
                 wcnf.orig_vars, wcnf.num_hard(), wcnf.soft_clauses.size(),
                 static_cast<unsigned long long>(wcnf.base_cost),
                 prep_st.units_propagated, prep_st.soft_sat_dropped, prep_st.soft_merged,
@@ -928,7 +928,11 @@ int main(int argc, char** argv) {
     if (w_gcd == 0) w_gcd = 1;
 
     Coordinator coord(wcnf, w_gcd);
-    coord.audit_wcnf = &orig_wcnf;
+    const bool prep_changed = (prep_st.units_propagated > 0 || prep_st.hard_dropped > 0 ||
+                               prep_st.hard_deduped > 0 || prep_st.soft_sat_dropped > 0 ||
+                               prep_st.soft_ssr_lits > 0 || prep_st.soft_merged > 0 ||
+                               prep_st.unit_pairs_canceled > 0);
+    if (prep_changed || g_strict_mode) coord.audit_wcnf = &orig_wcnf;
     NuWLSEngine nuwls(wcnf, w_gcd, should_stop);
 
     // 1. Pure MaxSAT (hard == 0): Persistent NuWLS seed + 64-bit Bitboard BnB
@@ -2988,18 +2992,19 @@ int main(int argc, char** argv) {
     // ========================================================================
     size_t obv_wave_id = 0;
     if (!force_lsu && !force_native_prop && !should_stop() && coord.has_model && !coord.optimal_by_bounds()) {
-        int obv_waves = all_init_unit ? 2 : 3;
+        int obv_waves = all_init_unit ? 1 : 2;
+        int obv_conf = all_init_unit ? 8000 : 18000;
+        double obv_wall = all_init_unit ? 1.50 : 3.20;
         for (int ow = 0; ow < obv_waves; ++ow) {
             if (should_stop() || coord.optimal_by_bounds()) break;
             uint64_t ub0 = coord.ub;
-            glassmax_v3::run_ums_obv_bs(
+            uint64_t drops = glassmax_v3::run_ums_obv_bs(
                 dual_solver, wcnf, coord, init_obj, all_init_unit,
-                sat_calls, 12000, 2.20, 101ULL + static_cast<uint64_t>(obv_wave_id++) * 1009ULL,
-                extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
-                    if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
-                        nuwls.search(coord, 60000ULL, 0.12, true);
-                    }
-                });
+                sat_calls, obv_conf, obv_wall, 101ULL + static_cast<uint64_t>(obv_wave_id++) * 1009ULL,
+                extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {});
+            if (drops > 0 && nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
+                nuwls.search(coord, 150000ULL, 0.25, true);
+            }
             if (coord.ub == ub0) break;
         }
     }
@@ -3163,16 +3168,14 @@ int main(int argc, char** argv) {
                 double w0 = solver_work_units(dual_solver);
                 int conf_b = static_cast<int>(12000.0 * std::min(8.0, mult));
                 double safety_w = std::min(10.0, 2.2 * std::sqrt(std::min(8.0, mult)));
-                glassmax_v3::run_ums_obv_bs(
+                uint64_t obv_d = glassmax_v3::run_ums_obv_bs(
                     dual_solver, wcnf, coord, init_obj, true,
                     sat_calls, conf_b, safety_w, static_cast<uint64_t>(obv_wave_id++) * 7919ULL,
-                    extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
-                        sync_warm_tot_bound();
-                        if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
-                            nuwls.search(coord, 60000ULL, 0.12, true);
-                            sync_warm_tot_bound();
-                        }
-                    });
+                    extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_warm_tot_bound(); });
+                if (obv_d > 0 && nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
+                    nuwls.search(coord, 150000ULL, 0.25, true);
+                    sync_warm_tot_bound();
+                }
                 work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
             }
 
@@ -3299,10 +3302,13 @@ int main(int argc, char** argv) {
                         coord.claim_optimum("v3_w_exact_opt", true, format_stats("v3_w_exact").c_str());
                     }
                 } else {
-                    glassmax_v3::run_ums_obv_bs(
+                    uint64_t obv_d = glassmax_v3::run_ums_obv_bs(
                         dual_solver, wcnf, coord, init_obj, false,
                         sat_calls, conf_b, safety_w, static_cast<uint64_t>(obv_wave_id++) * 3571ULL,
-                        extract_cb, lit_sat_cb, stop_cb, make_wall_term, on_w_improve);
+                        extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
+                            w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
+                        });
+                    if (obv_d > 0) on_w_improve();
                 }
                 work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
             } else if (chosen == W_POLOSAT) {
@@ -3349,10 +3355,13 @@ int main(int argc, char** argv) {
                 double w0 = solver_work_units(dual_solver);
                 int conf_b = static_cast<int>(14000.0 * std::min(8.0, mult));
                 double safety_w = std::min(10.0, 2.2 * std::sqrt(std::min(8.0, mult)));
-                glassmax_v3::run_ums_obv_bs(
+                uint64_t obv_d = glassmax_v3::run_ums_obv_bs(
                     dual_solver, wcnf, coord, init_obj, false,
                     sat_calls, conf_b, safety_w, static_cast<uint64_t>(obv_wave_id++) * 7919ULL,
-                    extract_cb, lit_sat_cb, stop_cb, make_wall_term, on_w_improve);
+                    extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
+                        w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
+                    });
+                if (obv_d > 0) on_w_improve();
                 work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
             }
 

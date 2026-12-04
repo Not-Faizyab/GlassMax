@@ -328,7 +328,7 @@ struct NuWLSEngine {
         unit_fixed[v] = sgn;
         if (state_init) {
             int8_t target = (sgn > 0) ? 1 : 0;
-            if (val[v] != target) flip_var(v);
+            if (val[v] != target) flip_var_exact(v);
             sync_good(v);
         }
     }
@@ -385,7 +385,7 @@ struct NuWLSEngine {
         }
 
         // Tier 2: General Positive-Score / Hard-Repairing Good Vars
-        bool is_g = (!fixed) && ((h_score[v] + s_score[v] > 1e-9) || (h_score[v] > 1e-9));
+        bool is_g = (!fixed) && (h_score[v] + s_score[v] > 1e-9);
         int32_t pg = pos_good[v];
         if (is_g && pg < 0) {
             pos_good[v] = static_cast<int32_t>(good_vars.size());
@@ -428,48 +428,13 @@ struct NuWLSEngine {
         return sub;
     }
 
-    // Mark CC neighbors for a touched clause (fast O(1) on <=8-lit clauses, critical-only on long clauses)
+    // Fast critical-only CC neighbor marking (zero O(deg * len) overhead on satisfied clauses!)
     inline void mark_cc_clause(const std::vector<int32_t>& lits, uint32_t beg, uint32_t end, bool critical) {
+        if (!critical) return;
         uint32_t len = end - beg;
-        if (len <= 8U) {
-            for (uint32_t idx = beg; idx < end; ++idx) conf_change[std::abs(lits[idx])] = 1;
-        } else if (critical && len <= 48U) {
+        if (len <= 32U) {
             for (uint32_t idx = beg; idx < end; ++idx) conf_change[std::abs(lits[idx])] = 1;
         }
-    }
-
-    void flip_var(int v) {
-        int8_t old_v = val[v];
-        val[v] = 1 - old_v;
-        ++total_flips;
-        last_flip[v] = total_flips;
-        conf_change[v] = 0;
-
-        // Hard clauses that BECOME MORE satisfied (false -> true literal)
-        const uint32_t hp_b = (old_v == 0) ? h_pos_off[v] : h_neg_off[v];
-        const uint32_t hp_e = (old_v == 0) ? h_pos_off[v + 1] : h_neg_off[v + 1];
-        const auto& h_inc_arr = (old_v == 0) ? h_pos_cl : h_neg_cl;
-        for (uint32_t k = hp_b; k < hp_e; ++k) {
-            uint32_t ci = h_inc_arr[k];
-            int32_t old_s = h_sat[ci];
-            h_sat[ci] = old_s + 1;
-            h_xor[ci] ^= v;
-            double w = h_w[ci];
-            if (old_s == 0) {
-                del_unsat_h(ci);
-                uint32_t beg = h_cl_off[ci], end = h_cl_off[ci + 1];
-                for (uint32_t idx = beg; idx < end; ++idx) {
-                    int u = std::abs(h_cl_lits[idx]);
-                    h_score[u] -= w;
-                    sync_good(u);
-                }
-                h_score[v] = -h_score[v] - 2.0 * w;  // wait: avoid overwriting; exact update below!
-            }
-        }
-        // Clean exact flip_var implementation (no shortcut traps!) — restore above loop cleanly:
-        val[v] = old_v;
-        --total_flips;
-        flip_var_exact(v);
     }
 
     void flip_var_exact(int v) {
@@ -971,11 +936,11 @@ struct NuWLSEngine {
             for (int v = 1; v <= n; ++v) {
                 if (unit_fixed[v] != 0) val[v] = (unit_fixed[v] > 0) ? 1 : 0;
             }
-            if (max_h_w > 2000.0 || max_s_w > 2000.0) smooth_weights(0.75);
+            if (max_h_w > 200000.0 || max_s_w > 200000.0) smooth_weights(0.75);
             else rebuild_eval_keeping_weights();
             last_seen_ub = coord.ub;
         } else if (!polish_only) {
-            if (max_h_w > 2500.0 || max_s_w > 2500.0) smooth_weights(0.70);
+            if (max_h_w > 250000.0 || max_s_w > 250000.0) smooth_weights(0.70);
             apply_structured_escape(coord);
         }
 
@@ -995,6 +960,24 @@ struct NuWLSEngine {
         uint32_t win_steps = 0;
         uint32_t win_feas = 0;
         uint64_t escape_interval = std::max<uint64_t>(40000ULL, static_cast<uint64_t>(mean_wait_flips * 2.5));
+
+        // Batched verification on giant >400k-clause formulas (eliminates 35ms/flip try_model stall!)
+        const bool batch_verify = (nh > 400000U);
+        bool has_pending_best = false;
+        uint64_t pending_best_cost = coord.has_model ? coord.ub : std::numeric_limits<uint64_t>::max();
+        std::vector<int8_t> pending_best_model;
+        double last_flush_t = 0.0;
+
+        auto flush_pending = [&]() {
+            if (!has_pending_best) return;
+            has_pending_best = false;
+            last_flush_t = elapsed_s();
+            if (coord.try_model(pending_best_model)) {
+                record_elite(coord.ub, coord.best_model);
+                last_seen_ub = coord.ub;
+            }
+            if (coord.has_model && coord.ub < pending_best_cost) pending_best_cost = coord.ub;
+        };
 
         auto update_clause_weights = [&]() {
             if (nh > 0) {
@@ -1038,7 +1021,7 @@ struct NuWLSEngine {
                 }
             }
             // Periodic NuWLS-c smooth decay (prevents weight saturation!)
-            if (max_h_w > 2500.0 || max_s_w > 2500.0) smooth_weights(0.55);
+            if (max_h_w > 250000.0 || max_s_w > 250000.0) smooth_weights(0.55);
         };
 
         // Helper: CC-preferred BMS with On-Demand 2-Level Subscore tie-breaking!
@@ -1059,7 +1042,7 @@ struct NuWLSEngine {
 
             for (size_t k = 0; k < samples; ++k) {
                 int v = (psz <= bms_k) ? pool[k] : pool[rng() % psz];
-                double sc = prefer_hard_repair ? (h_score[v] * 1.5 + s_score[v]) : tot_score(v);
+                (void)prefer_hard_repair; double sc = tot_score(v);
                 if (conf_change[v]) {
                     if (best_cc == -1 || sc > best_cc_sc + 1e-9) {
                         best_cc = v;
@@ -1108,6 +1091,7 @@ struct NuWLSEngine {
                 }
 
                 if (!polish_only && steps_since_imp >= escape_interval && step + 4096ULL < max_flips) {
+                    flush_pending();
                     apply_structured_escape(coord);
                     steps_since_imp = 0;
                     escape_interval = std::min<uint64_t>(320000ULL, static_cast<uint64_t>(escape_interval * 1.35));
@@ -1129,7 +1113,7 @@ struct NuWLSEngine {
                     chosen_v = pick_bms(good_vars, !unsat_h.empty());
                 }
             } else {
-                if (polish_only && unsat_h.empty()) break;
+                if (polish_only && unsat_h.empty()) { flush_pending(); break; }
 
                 update_clause_weights();
 
@@ -1233,16 +1217,32 @@ struct NuWLSEngine {
                 }
                 pre_feas_cost = cur_cost;
 
-                if (!coord.has_model || cur_cost < coord.ub) {
-                    if (coord.try_model(val)) {
-                        record_elite(coord.ub, coord.best_model);
-                        last_seen_ub = coord.ub;
+                if (!coord.has_model || cur_cost < pending_best_cost) {
+                    if (!batch_verify || !coord.has_model) {
+                        if (coord.try_model(val)) {
+                            record_elite(coord.ub, coord.best_model);
+                            last_seen_ub = coord.ub;
+                            pending_best_cost = coord.ub;
+                            mean_wait_flips = 0.75 * mean_wait_flips + 0.25 * static_cast<double>(std::max<uint64_t>(2000ULL, steps_since_imp));
+                            escape_interval = std::max<uint64_t>(35000ULL, static_cast<uint64_t>(mean_wait_flips * 2.5));
+                            steps_since_imp = 0;
+                            if (coord.optimal_by_bounds()) break;
+                        }
+                    } else {
+                        pending_best_cost = cur_cost;
+                        pending_best_model = val;
+                        has_pending_best = true;
                         mean_wait_flips = 0.75 * mean_wait_flips + 0.25 * static_cast<double>(std::max<uint64_t>(2000ULL, steps_since_imp));
                         escape_interval = std::max<uint64_t>(35000ULL, static_cast<uint64_t>(mean_wait_flips * 2.5));
                         steps_since_imp = 0;
-                        if (coord.optimal_by_bounds()) break;
+                        // Flush to Coordinator on >= 2% relative drop or every 0.25s (real-time o-lines, zero 35ms/flip stall!)
+                        bool big_drop = (coord.ub > cur_cost) && ((coord.ub - cur_cost) * 50ULL >= coord.ub);
+                        if (big_drop || (elapsed_s() - last_flush_t >= 0.25)) {
+                            flush_pending();
+                            if (coord.optimal_by_bounds()) break;
+                        }
                     }
-                } else if (cur_cost <= coord.ub + std::max<uint64_t>(2ULL, coord.ub / 50ULL)) {
+                } else if (cur_cost <= pending_best_cost + std::max<uint64_t>(2ULL, pending_best_cost / 50ULL)) {
                     record_elite(cur_cost, val);
                 }
             } else if (coord.has_model && unsat_h.size() <= 8 && cur_cost < coord.ub && cur_cost < near_feas_cost) {
@@ -1251,6 +1251,7 @@ struct NuWLSEngine {
                 has_near_feas = true;
             }
         }
+        flush_pending();
         return total_flips - flips_start;
     }
 };
