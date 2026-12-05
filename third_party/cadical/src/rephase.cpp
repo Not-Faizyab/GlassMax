@@ -37,6 +37,7 @@ bool Internal::rephasing () {
 // Pick the original default phase.
 
 char Internal::rephase_original () {
+  if (torc_enabled) return rephase_cons ();
   stats.rephased_original++;
   signed char val = opts.phase ? 1 : -1; // original = initial
   PHASE ("rephase", stats.rephased, "switching to original phase %d", val);
@@ -96,11 +97,14 @@ char Internal::rephase_best () {
 char Internal::rephase_cons () {
   stats.rephased_best++;
   PHASE ("rephase", stats.rephased,
-         "overwriting saved phases by TORC conservative phases");
+         "overwriting saved phases by TORC (opt targets + conservative rest)");
   signed char val;
-  for (auto idx : vars)
-    if ((val = phases.cons[idx]))
+  for (auto idx : vars) {
+    if ((val = phases.opt[idx]))
       phases.saved[idx] = val;
+    else if ((val = phases.cons[idx]))
+      phases.saved[idx] = val;
+  }
   return 'C';
 }
 
@@ -146,13 +150,7 @@ void Internal::rephase () {
   else
     single = !opts.stabilize;
 
-  if (torc_enabled) {
-    // Relaxed TORC schedule: (B, C)^omega (never O/I/W/F/#)
-    if ((count & 1) == 0)
-      type = rephase_best ();
-    else
-      type = rephase_cons ();
-  } else if (single && !opts.walk) {
+  if (single && !opts.walk) {
     // (inverted,best,flipping,best,random,best,original,best)^\omega
     switch (count % 8) {
     case 0:

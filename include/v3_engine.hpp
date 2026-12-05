@@ -496,7 +496,8 @@ uint64_t run_windowed_lns_totalizer(
     SatLitFn&& lit_sat,
     StopFn&& stop_fn,
     TermFactory&& make_term,
-    OnImproveFn&& on_improve) {
+    OnImproveFn&& on_improve,
+    const std::vector<int>* hot_core_lits = nullptr) {
 
     // Only safe to lock all remaining satisfied softs when N is manageable for assumptions
     if (!coord.has_model || init_obj.size() < 4 || init_obj.size() > 500000 || coord.optimal_by_bounds()) return 0;
@@ -515,34 +516,72 @@ uint64_t run_windowed_lns_totalizer(
     if (all_fals.empty()) return 0;
 
     std::shuffle(all_fals.begin(), all_fals.end(), rng);
-    const size_t f_take = std::min<size_t>(all_fals.size(), 96);
     std::vector<int> window;
     std::unordered_set<int> in_win;
     window.reserve(256);
 
-    for (size_t i = 0; i < f_take; ++i) {
-        if (in_win.insert(all_fals[i]).second) window.push_back(all_fals[i]);
+    // Core-Exchange + Connected-Cluster BFS Window (unlocks multi-hop XOR/graph swaps!)
+    std::vector<int> core_fals;
+    if (hot_core_lits && !hot_core_lits->empty()) {
+        for (int hb : *hot_core_lits) {
+            if (!lit_sat(hb, coord.best_model)) core_fals.push_back(hb);
+        }
+        std::shuffle(core_fals.begin(), core_fals.end(), rng);
     }
-    const size_t f_count = window.size();
 
-    // Add graph-connected satisfied neighbors first (high-synergy swap candidates!)
-    const size_t s_target = std::min<size_t>(all_sat.size(), std::max<size_t>(32, f_count));
-    for (size_t i = 0; i < f_count && window.size() < f_count + s_target; ++i) {
+    size_t f_count = 0;
+    if (!var_adj_obj.empty()) {
+        std::vector<int> seeds;
+        seeds.reserve(16);
+        for (size_t i = 0; i < core_fals.size() && seeds.size() < 4; ++i) seeds.push_back(core_fals[i]);
+        for (size_t i = 0; i < all_fals.size() && seeds.size() < 12; ++i) seeds.push_back(all_fals[i]);
+        size_t q_head = 0;
+        for (int sb : seeds) {
+            if (window.size() >= 180) break;
+            if (in_win.insert(sb).second) {
+                window.push_back(sb);
+                if (!lit_sat(sb, coord.best_model)) ++f_count;
+            }
+            while (q_head < window.size() && window.size() < 180) {
+                int cur = window[q_head++];
+                int v = std::abs(cur);
+                if (v <= 0 || static_cast<size_t>(v) >= var_adj_obj.size()) continue;
+                for (int nb : var_adj_obj[v]) {
+                    if (window.size() >= 180) break;
+                    if (in_win.insert(nb).second) {
+                        window.push_back(nb);
+                        if (!lit_sat(nb, coord.best_model)) ++f_count;
+                    }
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < core_fals.size() && f_count < 96 && window.size() < 192; ++i) {
+        if (in_win.insert(core_fals[i]).second) { window.push_back(core_fals[i]); ++f_count; }
+    }
+    for (size_t i = 0; i < all_fals.size() && f_count < 96 && window.size() < 192; ++i) {
+        if (in_win.insert(all_fals[i]).second) { window.push_back(all_fals[i]); ++f_count; }
+    }
+
+    // Add graph-connected satisfied neighbors first & fill remaining slots to ~200
+    const size_t s_target = std::min<size_t>(all_sat.size(), std::max<size_t>(48, f_count));
+    const size_t w_cap = std::min<size_t>(224, f_count + s_target);
+    for (size_t i = 0; i < window.size() && window.size() < w_cap; ++i) {
         int v = std::abs(window[i]);
         if (v > 0 && static_cast<size_t>(v) < var_adj_obj.size()) {
             for (int nb : var_adj_obj[v]) {
-                if (window.size() >= f_count + s_target) break;
+                if (window.size() >= w_cap) break;
                 if (lit_sat(nb, coord.best_model) && in_win.insert(nb).second) {
                     window.push_back(nb);
                 }
             }
         }
     }
-    // Fill remaining window slots with random satisfied softs
-    if (window.size() < f_count + s_target) {
+    if (window.size() < w_cap) {
         std::shuffle(all_sat.begin(), all_sat.end(), rng);
         for (int sb : all_sat) {
-            if (window.size() >= f_count + s_target) break;
+            if (window.size() >= w_cap) break;
             if (in_win.insert(sb).second) window.push_back(sb);
         }
     }
@@ -731,15 +770,18 @@ uint64_t run_ums_obv_bs(
             solver.assume(-b);
         }
 
+        CaDiCaL::GlassBox::set_torc_enabled(solver, true);
         solver.limit("conflicts", std::min(call_conf, std::max(50, conf_budget_total - used)));
         int r = solver.solve();
         solver.limit("conflicts", -1);
+        CaDiCaL::GlassBox::set_torc_enabled(solver, false);
         solver.disconnect_terminator();
         ++sat_calls;
 
         if (r == 10) {
             auto m = extract_model(solver);
             if (coord.try_model(m)) {
+                CaDiCaL::GlassBox::update_torc_cons_from_solver(solver);
                 ++drops;
                 on_improve();
                 cur_m = coord.best_model;

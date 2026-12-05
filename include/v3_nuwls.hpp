@@ -299,7 +299,8 @@ struct NuWLSEngine {
         s_sat.assign(ns, 0);
         h_xor.assign(nh, 0);
         s_xor.assign(ns, 0);
-        h_w.assign(nh, is_weighted ? 4.0 : 2.0);
+        const double h_init = is_weighted ? (high_dyn_range ? 1.0 : 0.5) : 2.0;
+        h_w.assign(nh, h_init);
         s_w.assign(ns, 1.0);
         for (uint32_t ci = 0; ci < ns; ++ci) s_w[ci] = tuned_soft_w[ci];
         h_score.assign(static_cast<size_t>(n) + 1, 0.0);
@@ -311,9 +312,9 @@ struct NuWLSEngine {
         pos_feas_imp.assign(static_cast<size_t>(n) + 1, -1);
         pos_good.assign(static_cast<size_t>(n) + 1, -1);
 
-        h_inc_base = is_weighted ? 4.0 : 2.0;
-        s_inc_base = 1.0;
-        max_h_w = h_inc_base;
+        h_inc_base = is_weighted ? (high_dyn_range ? 0.5 : 0.25) : 2.0;
+        s_inc_base = is_weighted ? (high_dyn_range ? 0.1 : 0.05) : 1.0;
+        max_h_w = h_init;
         max_s_w = 1.0;
         for (uint32_t ci = 0; ci < ns; ++ci) if (s_w[ci] > max_s_w) max_s_w = s_w[ci];
         ready = true;
@@ -643,10 +644,11 @@ struct NuWLSEngine {
     }
 
     void smooth_weights(double factor) {
-        max_h_w = 1.0;
+        const double h_floor = is_weighted ? (high_dyn_range ? 1.0 : 0.5) : 1.0;
+        max_h_w = h_floor;
         max_s_w = 1.0;
         for (uint32_t ci = 0; ci < nh; ++ci) {
-            h_w[ci] = std::max(is_weighted ? 2.0 : 1.0, h_w[ci] * factor);
+            h_w[ci] = std::max(h_floor, h_w[ci] * factor);
             if (h_w[ci] > max_h_w) max_h_w = h_w[ci];
         }
         for (uint32_t ci = 0; ci < ns; ++ci) {
@@ -846,7 +848,7 @@ struct NuWLSEngine {
             return;
         }
 
-        if (mode == 1 && coord.has_model && static_cast<int>(coord.best_model.size()) > n) {
+        if (mode == 1 && nh + ns <= 3000000U && coord.has_model && static_cast<int>(coord.best_model.size()) > n) {
             // Mode 1: Guided Partial-Decimation Restart around falsified soft clauses!
             val = coord.best_model;
             std::vector<uint8_t> keep(static_cast<size_t>(n) + 1, 1);
@@ -903,8 +905,33 @@ struct NuWLSEngine {
         }
     }
 
+    void sync_model_delta(const std::vector<int8_t>& target_m) {
+        if (!state_init || static_cast<int>(target_m.size()) <= n) return;
+        std::vector<int> diffs;
+        diffs.reserve(256);
+        int lim = std::max(64, n / 12);
+        bool too_many = (max_h_w > 200000.0 || max_s_w > 200000.0);
+        for (int v = 1; v <= n; ++v) {
+            int8_t want = (unit_fixed[v] != 0) ? (unit_fixed[v] > 0 ? 1 : 0) : target_m[v];
+            if (val[v] != want) {
+                if (!too_many && static_cast<int>(diffs.size()) < lim) diffs.push_back(v);
+                else { too_many = true; break; }
+            }
+        }
+        if (!too_many) {
+            for (int v : diffs) { flip_var_exact(v); sync_good(v); }
+            return;
+        }
+        val = target_m;
+        for (int v = 1; v <= n; ++v)
+            if (unit_fixed[v] != 0) val[v] = (unit_fixed[v] > 0) ? 1 : 0;
+        if (max_h_w > 200000.0 || max_s_w > 200000.0) smooth_weights(0.75);
+        else rebuild_eval_keeping_weights();
+    }
+
     template <typename CoordT>
-    uint64_t search(CoordT& coord, uint64_t max_flips, double safety_wall_sec, bool polish_only) {
+    uint64_t search(CoordT& coord, uint64_t max_flips, double safety_wall_sec, bool polish_only,
+                    double futility_sec = 0.0, double patience_sec = 0.0, bool keep_traj = false) {
         ensure_built();
         if (!ready || stopped()) return 0;
 
@@ -913,6 +940,9 @@ struct NuWLSEngine {
             return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         };
         uint64_t flips_start = total_flips;
+        uint64_t entry_ub = coord.has_model ? coord.ub : std::numeric_limits<uint64_t>::max();
+        uint64_t best_in_call = entry_ub;
+        double last_imp_t = 0.0;
         auto rand01 = [&]() -> double {
             return static_cast<double>(rng() >> 11) * (1.0 / 9007199254740992.0);
         };
@@ -920,27 +950,38 @@ struct NuWLSEngine {
         if (coord.has_model) record_elite(coord.ub, coord.best_model);
 
         if (!state_init) {
-            if (coord.has_model && static_cast<int>(coord.best_model.size()) > n) {
+            if (!polish_only && nh > 0) {
+                // Always probe Hard-Priority Decimation (or fast weighted-soft heuristic on >3M clauses)
+                // at cold entry so we don't get trapped in a poor INITSAT / OBV-BS basin!
+                decimation_fill(nullptr);
+                if (unsat_h.empty()) {
+                    if (coord.try_model(val)) {
+                        record_elite(coord.ub, coord.best_model);
+                    }
+                }
+                if (coord.has_model && static_cast<int>(coord.best_model.size()) > n &&
+                    ((nh + ns <= 3000000ULL && !unsat_h.empty()) || cur_cost >= coord.ub)) {
+                    val = coord.best_model;
+                    for (int v = 1; v <= n; ++v) {
+                        if (unit_fixed[v] != 0) val[v] = (unit_fixed[v] > 0) ? 1 : 0;
+                    }
+                    rebuild_eval_keeping_weights();
+                }
+            } else if (coord.has_model && static_cast<int>(coord.best_model.size()) > n) {
                 val = coord.best_model;
                 for (int v = 1; v <= n; ++v) {
                     if (unit_fixed[v] != 0) val[v] = (unit_fixed[v] > 0) ? 1 : 0;
                 }
                 rebuild_eval_keeping_weights();
             } else {
-                // Cold start via Weighted Hard-Priority Decimation!
                 decimation_fill(nullptr);
             }
             last_seen_ub = coord.ub;
         } else if (coord.has_model && coord.ub < last_seen_ub) {
-            val = coord.best_model;
-            for (int v = 1; v <= n; ++v) {
-                if (unit_fixed[v] != 0) val[v] = (unit_fixed[v] > 0) ? 1 : 0;
-            }
-            if (max_h_w > 200000.0 || max_s_w > 200000.0) smooth_weights(0.75);
-            else rebuild_eval_keeping_weights();
+            sync_model_delta(coord.best_model);
             last_seen_ub = coord.ub;
-        } else if (!polish_only) {
-            if (max_h_w > 250000.0 || max_s_w > 250000.0) smooth_weights(0.70);
+        } else if (!polish_only && !keep_traj) {
+            if (max_h_w > 2000.0 || max_s_w > 2000.0) smooth_weights(0.65);
             apply_structured_escape(coord);
         }
 
@@ -952,14 +993,14 @@ struct NuWLSEngine {
             pre_feas_cost = cur_cost;
         }
 
-        const size_t bms_k = (nh > 0) ? (is_weighted ? 16 : 45) : (is_weighted ? 24 : 64);
-        const double rdprob = (nh > 0) ? (is_weighted ? 0.12 : 0.08) : (is_weighted ? 0.035 : 0.008);
-        const double rwprob = (nh > 0) ? (is_weighted ? 0.45 : 0.09) : (is_weighted ? 0.45 : 0.05);
+        const size_t bms_k = (nh > 0) ? 45 : (is_weighted ? 45 : 64);
+        const double rdprob = (nh > 0) ? 0.08 : (is_weighted ? 0.025 : 0.008);
+        const double rwprob = (nh > 0) ? 0.09 : 0.05;
 
         uint64_t steps_since_imp = 0;
         uint32_t win_steps = 0;
         uint32_t win_feas = 0;
-        uint64_t escape_interval = std::max<uint64_t>(40000ULL, static_cast<uint64_t>(mean_wait_flips * 2.5));
+        uint64_t escape_interval = std::max<uint64_t>(120000ULL, static_cast<uint64_t>(mean_wait_flips * 2.5));
 
         // Batched verification on giant >400k-clause formulas (eliminates 35ms/flip try_model stall!)
         const bool batch_verify = (nh > 400000U);
@@ -991,11 +1032,13 @@ struct NuWLSEngine {
                         sync_good(u);
                     }
                 }
-                // NuWLS-c Conditional Soft Weighting: bump softs ONLY when feasible OR cur_cost >= ub!
-                if (!unsat_s.empty() && (unsat_h.empty() || !coord.has_model || cur_cost >= coord.ub)) {
-                    size_t lim = std::min<size_t>(512, unsat_s.size());
+                // NuWLS-c Conditional Soft Weighting: bump softs ONLY when feasible (or barely infeasible near UB)!
+                if (!unsat_s.empty() &&
+                    (unsat_h.empty() || (coord.has_model && cur_cost > coord.ub && unsat_h.size() <= 2))) {
+                    size_t cap = is_weighted ? 128 : 256;
+                    size_t lim = std::min<size_t>(cap, unsat_s.size());
                     for (size_t k = 0; k < lim; ++k) {
-                        uint32_t ci = (unsat_s.size() <= 512) ? unsat_s[k] : unsat_s[rng() % unsat_s.size()];
+                        uint32_t ci = (unsat_s.size() <= cap) ? unsat_s[k] : unsat_s[rng() % unsat_s.size()];
                         double inc = is_weighted ? (s_inc_base * tuned_soft_w[ci]) : s_inc_base;
                         s_w[ci] += inc;
                         if (s_w[ci] > max_s_w) max_s_w = s_w[ci];
@@ -1007,9 +1050,10 @@ struct NuWLSEngine {
                     }
                 }
             } else {
-                size_t lim = std::min<size_t>(512, unsat_s.size());
+                size_t cap = is_weighted ? 128 : 256;
+                size_t lim = std::min<size_t>(cap, unsat_s.size());
                 for (size_t k = 0; k < lim; ++k) {
-                    uint32_t ci = (unsat_s.size() <= 512) ? unsat_s[k] : unsat_s[rng() % unsat_s.size()];
+                    uint32_t ci = (unsat_s.size() <= cap) ? unsat_s[k] : unsat_s[rng() % unsat_s.size()];
                     double inc = is_weighted ? (s_inc_base * tuned_soft_w[ci]) : s_inc_base;
                     s_w[ci] += inc;
                     if (s_w[ci] > max_s_w) max_s_w = s_w[ci];
@@ -1021,7 +1065,8 @@ struct NuWLSEngine {
                 }
             }
             // Periodic NuWLS-c smooth decay (prevents weight saturation!)
-            if (max_h_w > 250000.0 || max_s_w > 250000.0) smooth_weights(0.55);
+            const double smooth_lim = is_weighted ? 250.0 : 2000.0;
+            if (max_h_w > smooth_lim || max_s_w > smooth_lim) smooth_weights(0.55);
         };
 
         // Helper: CC-preferred BMS with On-Demand 2-Level Subscore tie-breaking!
@@ -1078,6 +1123,19 @@ struct NuWLSEngine {
         for (uint64_t step = 1; step <= max_flips; ++step) {
             if ((step & 1023ULL) == 0) {
                 if (stopped() || elapsed_s() > safety_wall_sec) break;
+                {
+                    double dt_now = elapsed_s();
+                    uint64_t cur_b = coord.has_model ? std::min(pending_best_cost, coord.ub) : pending_best_cost;
+                    if (cur_b < best_in_call) { best_in_call = cur_b; last_imp_t = dt_now; }
+                    if (futility_sec > 0.0 && best_in_call >= entry_ub) {
+                        double fut = has_near_feas ? (futility_sec + 0.7) : futility_sec;
+                        if (dt_now >= fut) break;
+                    }
+                    if (patience_sec > 0.0 && best_in_call < entry_ub) {
+                        double pat = std::min(4.5, std::max(patience_sec, 0.45 * last_imp_t));
+                        if (dt_now - last_imp_t >= pat || steps_since_imp >= 3500000ULL) break;
+                    }
+                }
                 if (coord.optimal_by_bounds()) break;
 
                 if (win_steps >= 4096U) {
@@ -1094,7 +1152,7 @@ struct NuWLSEngine {
                     flush_pending();
                     apply_structured_escape(coord);
                     steps_since_imp = 0;
-                    escape_interval = std::min<uint64_t>(320000ULL, static_cast<uint64_t>(escape_interval * 1.35));
+                    escape_interval = std::min<uint64_t>(450000ULL, static_cast<uint64_t>(escape_interval * 1.35));
                 }
             }
 
@@ -1224,7 +1282,7 @@ struct NuWLSEngine {
                             last_seen_ub = coord.ub;
                             pending_best_cost = coord.ub;
                             mean_wait_flips = 0.75 * mean_wait_flips + 0.25 * static_cast<double>(std::max<uint64_t>(2000ULL, steps_since_imp));
-                            escape_interval = std::max<uint64_t>(35000ULL, static_cast<uint64_t>(mean_wait_flips * 2.5));
+                            escape_interval = std::max<uint64_t>(100000ULL, static_cast<uint64_t>(mean_wait_flips * 2.5));
                             steps_since_imp = 0;
                             if (coord.optimal_by_bounds()) break;
                         }
@@ -1233,7 +1291,7 @@ struct NuWLSEngine {
                         pending_best_model = val;
                         has_pending_best = true;
                         mean_wait_flips = 0.75 * mean_wait_flips + 0.25 * static_cast<double>(std::max<uint64_t>(2000ULL, steps_since_imp));
-                        escape_interval = std::max<uint64_t>(35000ULL, static_cast<uint64_t>(mean_wait_flips * 2.5));
+                        escape_interval = std::max<uint64_t>(100000ULL, static_cast<uint64_t>(mean_wait_flips * 2.5));
                         steps_since_imp = 0;
                         // Flush to Coordinator on >= 2% relative drop or every 0.25s (real-time o-lines, zero 35ms/flip stall!)
                         bool big_drop = (coord.ub > cur_cost) && ((coord.ub - cur_cost) * 50ULL >= coord.ub);

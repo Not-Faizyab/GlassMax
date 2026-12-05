@@ -177,22 +177,25 @@ void GlassBox::update_torc_cons_from_model(Solver& s, const std::vector<int8_t>&
         signed char want = (model[v] == 1) ? static_cast<signed char>(1) : static_cast<signed char>(-1);
         signed char ph = (ilit > 0) ? want : static_cast<signed char>(-want);
         if (idx < cons_sz) in->phases.cons[idx] = ph;
-        if (idx < saved_sz) in->phases.saved[idx] = ph;
+        if (idx < saved_sz && !(idx < static_cast<int>(in->phases.opt.size()) && in->phases.opt[idx])) {
+            in->phases.saved[idx] = ph;
+        }
     }
 }
 
-void GlassBox::prepare_torc_call(Solver& s, uint64_t c_strict) {
+void GlassBox::prepare_torc_call(Solver& s, uint64_t seed_saved) {
     Internal* in = s.internal;
-    const int64_t cs = static_cast<int64_t>(c_strict);
-    in->torc_strict_until = in->stats.conflicts + cs;
-    in->lim.rephased[0] = 0;
-    in->lim.rephased[1] = 0;
-    in->target_assigned = 0;
-    in->best_assigned = 0;
-    if (in->opts.rephase == 2)
-        in->lim.rephase = in->stats.stable_conflicts + cs;
-    else
-        in->lim.rephase = in->stats.conflicts + cs;
+    // seed_saved != 0 ONLY when incumbent UB actually improved (never wipe warm state on stalled resumes!)
+    if (seed_saved != 0) {
+        const size_t sz = std::min(in->phases.saved.size(),
+                                   std::min(in->phases.cons.size(), in->phases.opt.size()));
+        for (size_t i = 1; i < sz; ++i) {
+            if (in->phases.opt[i]) in->phases.saved[i] = in->phases.opt[i];
+            else if (in->phases.cons[i]) in->phases.saved[i] = in->phases.cons[i];
+        }
+        in->target_assigned = 0;
+        in->best_assigned = 0;
+    }
 }
 
 void GlassBox::apply_tsb(Solver& s, const std::vector<int>& falsified_asc,

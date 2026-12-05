@@ -24,21 +24,62 @@ namespace glassmax_v3 {
 //    objective literals during LSU calls, leaving non-objective variables
 //    free to re-solve hard constraints out of the old incumbent basin!
 // ============================================================================
+struct TorcController {
+    bool initialized = false;
+    uint64_t last_seeded_ub = std::numeric_limits<uint64_t>::max();
+
+    void init(CaDiCaL::Solver& s, const std::vector<std::pair<uint64_t, int>>& init_obj, int orig_vars) {
+        std::vector<int> lits;
+        lits.reserve(init_obj.size());
+        for (const auto& [w, b] : init_obj) lits.push_back(b);
+        double density = static_cast<double>(init_obj.size()) / static_cast<double>(std::max(1, orig_vars));
+        CaDiCaL::GlassBox::set_torc_targets(s, lits, density > 0.70);
+        initialized = true;
+    }
+
+    template <typename SatLitFn>
+    void on_new_incumbent(CaDiCaL::Solver& s, uint64_t cur_ub, int orig_vars,
+                          const std::vector<std::pair<uint64_t, int>>& obj,
+                          const std::vector<int8_t>& best_model, SatLitFn&& lit_sat) {
+        if (!initialized || best_model.empty() || cur_ub >= last_seeded_ub) return;
+        last_seeded_ub = cur_ub;
+        CaDiCaL::GlassBox::update_torc_cons_from_model(s, best_model, orig_vars);
+        // keep live saved phases intact
+        std::vector<std::pair<uint64_t, int>> fals;
+        fals.reserve(std::min<size_t>(obj.size(), 4096));
+        uint64_t min_w = std::numeric_limits<uint64_t>::max(), max_w = 0;
+        for (size_t i = obj.size(); i-- > 0;) {
+            int b = obj[i].second;
+            if (!lit_sat(b, best_model)) {
+                uint64_t w = obj[i].first;
+                fals.push_back({w, b});
+                if (w < min_w) min_w = w;
+                if (w > max_w) max_w = w;
+            }
+        }
+        if (fals.empty()) return;
+        size_t st = (fals.size() > 2048) ? (fals.size() - 2048) : 0;
+        std::vector<int> flits;
+        std::vector<double> wn;
+        flits.reserve(fals.size() - st);
+        wn.reserve(fals.size() - st);
+        double span = (max_w > min_w) ? static_cast<double>(max_w - min_w) : 1.0;
+        for (size_t i = st; i < fals.size(); ++i) {
+            flits.push_back(fals[i].second);
+            double r = (max_w > min_w) ? (static_cast<double>(fals[i].first - min_w) / span) : 1.0;
+            wn.push_back(0.2 + 0.8 * r);
+        }
+        // VMTF preserved during LSU
+    }
+};
+
 class ScopedTorcPhases {
 public:
     CaDiCaL::Solver& s;
-    std::vector<int> phased;
-
-    ScopedTorcPhases(CaDiCaL::Solver& solver, const std::vector<int>& obj_lits,
-                     size_t max_lits = 65536)
-        : s(solver) {
-        (void)obj_lits;
-        (void)max_lits;
+    ScopedTorcPhases(CaDiCaL::Solver& solver, const std::vector<int>&, size_t = 0) : s(solver) {
+        CaDiCaL::GlassBox::set_torc_enabled(s, true);
     }
-
-    ~ScopedTorcPhases() {
-        for (int lit : phased) s.unphase(lit);
-    }
+    ~ScopedTorcPhases() { CaDiCaL::GlassBox::set_torc_enabled(s, false); }
 };
 
 // ============================================================================
@@ -170,6 +211,7 @@ public:
 // ============================================================================
 class SingleWarmWeightedEngine {
 public:
+    TorcController* torc_ctrl = nullptr;
     // Peeling cursor on init_obj (which is sorted descending by scaled weight w_sc)
     size_t peeled_end = 0;               // [0 .. peeled_end) are proven-optimal BMO tiers!
     __uint128_t bmo_locked_lb_sc = 0;    // Exact scaled LB locked from completed BMO tiers
@@ -531,6 +573,7 @@ public:
             if (r == 10) {
                 auto m = extract_model(s);
                 if (coord.try_model(std::move(m))) {
+                    CaDiCaL::GlassBox::update_torc_cons_from_solver(s);
                     on_improve();
                     CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
                 } else {
@@ -693,6 +736,7 @@ public:
             auto term = make_term(rem);
 
             bool use_torc = ((exact_lsu_step++ & 1) == 0);
+            if (use_torc && torc_ctrl) torc_ctrl->on_new_incumbent(s, coord.ub, wcnf.orig_vars, exact_rem_lits, coord.best_model, [&](int b, const std::vector<int8_t>& m){ int v=std::abs(b); int8_t mv=(v<(int)m.size())?m[v]:0; return (b>0)?(mv==0):(mv==1); });
             int r = 0;
             if (exact_rem_level0_committed) {
                 sync_exact_rem_bound(s, wcnf, coord, w_gcd);
@@ -733,6 +777,7 @@ public:
             if (r == 10) {
                 auto m = extract_model(s);
                 if (coord.try_model(std::move(m))) {
+                    CaDiCaL::GlassBox::update_torc_cons_from_solver(s);
                     sync_exact_rem_bound(s, wcnf, coord, w_gcd);
                     on_improve();
                     sync_exact_rem_bound(s, wcnf, coord, w_gcd);
@@ -931,7 +976,9 @@ public:
         SatLitFn&& lit_sat,
         StopFn&& stop_fn,
         TermFactory&& make_term,
-        OnImproveFn&& on_improve) {
+        OnImproveFn&& on_improve,
+        const std::vector<std::vector<int>>* var_adj_obj = nullptr,
+        const std::vector<int>* hot_core_lits = nullptr) {
 
         if (!coord.has_model || coord.optimal_by_bounds() || peeled_end >= init_obj.size()) return 0;
         if (init_obj.size() - peeled_end > 250000) return 0;
@@ -941,40 +988,121 @@ public:
         ++window_waves;
 
         std::vector<std::pair<uint64_t, int>> fals, sats;
+        std::unordered_map<int, uint64_t> sat_w_map, fals_w_map;
         fals.reserve(2048);
         sats.reserve(init_obj.size() - peeled_end);
+        sat_w_map.reserve((init_obj.size() - peeled_end) * 2 + 16);
+        fals_w_map.reserve(4096);
         for (size_t i = peeled_end; i < init_obj.size(); ++i) {
             int b = init_obj[i].second;
             if (s.fixed(b) != 0) continue;
-            if (!lit_sat(b, coord.best_model)) fals.push_back(init_obj[i]);
-            else sats.push_back(init_obj[i]);
+            if (!lit_sat(b, coord.best_model)) {
+                fals.push_back(init_obj[i]);
+                fals_w_map[b] = init_obj[i].first;
+            } else {
+                sats.push_back(init_obj[i]);
+                sat_w_map[b] = init_obj[i].first;
+            }
         }
         if (fals.empty()) return 0;
 
-        // Pick top heaviest falsified softs + random mix + satisfied softs from similar weight range!
+        // Alternate heavy-first vs randomized seeds so repeated waves explore the entire graph!
+        if ((window_waves & 1ULL) == 0ULL) {
+            std::shuffle(fals.begin(), fals.end(), rng);
+        } else {
+            size_t split = std::min<size_t>(fals.size(), 64);
+            std::shuffle(fals.begin(), fals.begin() + static_cast<ptrdiff_t>(split), rng);
+            if (fals.size() > split) std::shuffle(fals.begin() + static_cast<ptrdiff_t>(split), fals.end(), rng);
+        }
+
+        std::vector<std::pair<uint64_t, int>> core_fals;
+        if (hot_core_lits && !hot_core_lits->empty()) {
+            for (int hb : *hot_core_lits) {
+                auto itf = fals_w_map.find(hb);
+                if (itf != fals_w_map.end()) core_fals.push_back({itf->second, hb});
+            }
+            std::shuffle(core_fals.begin(), core_fals.end(), rng);
+        }
+
         std::vector<std::pair<uint64_t, int>> win;
         std::unordered_set<int> in_win;
-        win.reserve(384);
+        win.reserve(320);
 
-        size_t f_top = std::min<size_t>(fals.size(), 96);
-        for (size_t i = 0; i < f_top; ++i) {
-            if (in_win.insert(fals[i].second).second) win.push_back(fals[i]);
-        }
-        if (fals.size() > f_top) {
-            std::shuffle(fals.begin() + static_cast<ptrdiff_t>(f_top), fals.end(), rng);
-            for (size_t i = f_top; i < fals.size() && win.size() < 160; ++i) {
-                if (in_win.insert(fals[i].second).second) win.push_back(fals[i]);
+        uint64_t max_win_w = fals[0].first;
+        if (var_adj_obj != nullptr && !var_adj_obj->empty()) {
+            // BFS-connected cluster growth (unlocks multi-hop swaps & 2-for-1 cross-weight trades!)
+            std::vector<std::pair<uint64_t, int>> seeds;
+            seeds.reserve(16);
+            for (size_t i = 0; i < core_fals.size() && seeds.size() < 4; ++i) seeds.push_back(core_fals[i]);
+            for (size_t i = 0; i < fals.size() && seeds.size() < 12; ++i) seeds.push_back(fals[i]);
+            size_t q_head = 0;
+            for (const auto& sd : seeds) {
+                if (win.size() >= 112) break;
+                if (in_win.insert(sd.second).second) {
+                    win.push_back(sd);
+                    if (sd.first > max_win_w) max_win_w = sd.first;
+                }
+                while (q_head < win.size() && win.size() < 112) {
+                    int v = std::abs(win[q_head++].second);
+                    if (v <= 0 || static_cast<size_t>(v) >= var_adj_obj->size()) continue;
+                    for (int nb : (*var_adj_obj)[v]) {
+                        if (win.size() >= 112) break;
+                        auto itf = fals_w_map.find(nb);
+                        if (itf != fals_w_map.end() && in_win.insert(nb).second) {
+                            win.push_back({itf->second, nb});
+                            if (itf->second > max_win_w) max_win_w = itf->second;
+                            continue;
+                        }
+                        auto itw = sat_w_map.find(nb);
+                        uint64_t allow_w = (max_win_w <= std::numeric_limits<uint64_t>::max() / 2ULL) ? (max_win_w * 2ULL) : max_win_w;
+                        if (itw != sat_w_map.end() && itw->second <= allow_w && in_win.insert(nb).second) {
+                            win.push_back({itw->second, nb});
+                        }
+                    }
+                }
             }
         }
-        uint64_t max_win_w = win.empty() ? 1ULL : win[0].first;
-        // Pick satisfied softs with weight <= max_win_w so swaps can actually reduce weight!
+
+        size_t f_added = 0;
+        for (size_t i = 0; i < core_fals.size() && win.size() < 80 && f_added < 48; ++i) {
+            if (in_win.insert(core_fals[i].second).second) {
+                win.push_back(core_fals[i]);
+                if (core_fals[i].first > max_win_w) max_win_w = core_fals[i].first;
+                ++f_added;
+            }
+        }
+        for (size_t i = 0; i < fals.size() && win.size() < 80 && f_added < 64; ++i) {
+            if (in_win.insert(fals[i].second).second) {
+                win.push_back(fals[i]);
+                if (fals[i].first > max_win_w) max_win_w = fals[i].first;
+                ++f_added;
+            }
+        }
+
+        const size_t w_cap = 160;
+        uint64_t allow_w = (max_win_w <= std::numeric_limits<uint64_t>::max() / 2ULL) ? (max_win_w * 2ULL) : max_win_w;
+        if (var_adj_obj != nullptr && !var_adj_obj->empty()) {
+            for (size_t i = 0; i < win.size() && win.size() < w_cap; ++i) {
+                int v = std::abs(win[i].second);
+                if (v > 0 && static_cast<size_t>(v) < var_adj_obj->size()) {
+                    for (int nb : (*var_adj_obj)[v]) {
+                        if (win.size() >= w_cap) break;
+                        auto itw = sat_w_map.find(nb);
+                        if (itw != sat_w_map.end() && itw->second <= allow_w && in_win.insert(nb).second) {
+                            win.push_back({itw->second, nb});
+                        }
+                    }
+                }
+            }
+        }
+        // Fill remaining slots with satisfied softs with weight <= allow_w
         std::vector<std::pair<uint64_t, int>> cand_sats;
         cand_sats.reserve(sats.size());
         for (const auto& kv : sats) {
-            if (kv.first <= max_win_w) cand_sats.push_back(kv);
+            if (kv.first <= allow_w) cand_sats.push_back(kv);
         }
         std::shuffle(cand_sats.begin(), cand_sats.end(), rng);
-        for (size_t i = 0; i < cand_sats.size() && win.size() < 320; ++i) {
+        for (size_t i = 0; i < cand_sats.size() && win.size() < w_cap; ++i) {
             if (in_win.insert(cand_sats[i].second).second) win.push_back(cand_sats[i]);
         }
         if (win.size() < 2) return 0;
@@ -1039,6 +1167,7 @@ public:
             if (r == 10) {
                 auto m = extract_model(s);
                 if (coord.try_model(std::move(m))) {
+                    CaDiCaL::GlassBox::update_torc_cons_from_solver(s);
                     ++drops;
                     on_improve();
                     CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
