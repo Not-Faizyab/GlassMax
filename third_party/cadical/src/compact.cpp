@@ -347,6 +347,8 @@ void Internal::compact () {
   mapper.map_vector (phases.target);
   mapper.map_vector (phases.best);
   mapper.map_vector (phases.prev);
+  mapper.map_vector (phases.cons);
+  mapper.map_vector (phases.opt);
 
   // Special code for 'frozentab'.
   //

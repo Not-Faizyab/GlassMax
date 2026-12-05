@@ -147,6 +147,8 @@ void Internal::enlarge (int new_max_var) {
   enlarge_zero (phases.target, new_vsize);
   enlarge_zero (phases.best, new_vsize);
   enlarge_zero (phases.prev, new_vsize);
+  enlarge_zero (phases.cons, new_vsize);
+  enlarge_zero (phases.opt, new_vsize);
   enlarge_zero (marks, new_vsize);
   // keep this last to avoid memory issues on deallocation.
   enlarge_vals (new_vsize);

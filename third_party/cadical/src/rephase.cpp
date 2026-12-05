@@ -93,6 +93,17 @@ char Internal::rephase_best () {
   return 'B';
 }
 
+char Internal::rephase_cons () {
+  stats.rephased_best++;
+  PHASE ("rephase", stats.rephased,
+         "overwriting saved phases by TORC conservative phases");
+  signed char val;
+  for (auto idx : vars)
+    if ((val = phases.cons[idx]))
+      phases.saved[idx] = val;
+  return 'C';
+}
+
 // Trigger local search 'walk' in 'walk.cpp'.
 
 char Internal::rephase_walk () {
@@ -135,7 +146,13 @@ void Internal::rephase () {
   else
     single = !opts.stabilize;
 
-  if (single && !opts.walk) {
+  if (torc_enabled) {
+    // Relaxed TORC schedule: (B, C)^omega (never O/I/W/F/#)
+    if ((count & 1) == 0)
+      type = rephase_best ();
+    else
+      type = rephase_cons ();
+  } else if (single && !opts.walk) {
     // (inverted,best,flipping,best,random,best,original,best)^\omega
     switch (count % 8) {
     case 0:

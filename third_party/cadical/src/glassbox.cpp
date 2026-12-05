@@ -133,4 +133,94 @@ void GlassBox::set_saved_model_phases(Solver& s, const std::vector<int8_t>& mode
     }
 }
 
+
+void GlassBox::set_torc_targets(Solver& s, const std::vector<int>& obj_lits, bool relax_targets) {
+    External* ext = s.external;
+    Internal* in = s.internal;
+    in->torc_relax_targets = relax_targets;
+    std::fill(in->phases.opt.begin(), in->phases.opt.end(), static_cast<signed char>(0));
+    const int opt_sz = static_cast<int>(in->phases.opt.size());
+    for (int elit : obj_lits) {
+        int ilit = lookup_live_ilit(ext, in, elit);
+        if (!ilit) continue;
+        int idx = std::abs(ilit);
+        if (idx > 0 && idx < opt_sz) {
+            // Penalty literal elit should be FALSE -> ilit FALSE!
+            in->phases.opt[idx] = (ilit > 0) ? static_cast<signed char>(-1) : static_cast<signed char>(1);
+        }
+    }
+}
+
+void GlassBox::set_torc_enabled(Solver& s, bool enabled) {
+    s.internal->torc_enabled = enabled;
+}
+
+void GlassBox::update_torc_cons_from_solver(Solver& s) {
+    Internal* in = s.internal;
+    const size_t sz = std::min(in->phases.cons.size(), in->phases.saved.size());
+    for (size_t i = 1; i < sz; ++i) {
+        if (in->phases.saved[i]) in->phases.cons[i] = in->phases.saved[i];
+    }
+}
+
+void GlassBox::update_torc_cons_from_model(Solver& s, const std::vector<int8_t>& model, int orig_vars) {
+    External* ext = s.external;
+    Internal* in = s.internal;
+    const int lim = std::min<int>(orig_vars, static_cast<int>(model.size()) - 1);
+    const int cons_sz = static_cast<int>(in->phases.cons.size());
+    const int saved_sz = static_cast<int>(in->phases.saved.size());
+    for (int v = 1; v <= lim; ++v) {
+        int ilit = lookup_live_ilit(ext, in, v);
+        if (!ilit) continue;
+        int idx = std::abs(ilit);
+        if (idx <= 0) continue;
+        signed char want = (model[v] == 1) ? static_cast<signed char>(1) : static_cast<signed char>(-1);
+        signed char ph = (ilit > 0) ? want : static_cast<signed char>(-want);
+        if (idx < cons_sz) in->phases.cons[idx] = ph;
+        if (idx < saved_sz) in->phases.saved[idx] = ph;
+    }
+}
+
+void GlassBox::prepare_torc_call(Solver& s, uint64_t c_strict) {
+    Internal* in = s.internal;
+    const int64_t cs = static_cast<int64_t>(c_strict);
+    in->torc_strict_until = in->stats.conflicts + cs;
+    in->lim.rephased[0] = 0;
+    in->lim.rephased[1] = 0;
+    in->target_assigned = 0;
+    in->best_assigned = 0;
+    if (in->opts.rephase == 2)
+        in->lim.rephase = in->stats.stable_conflicts + cs;
+    else
+        in->lim.rephase = in->stats.conflicts + cs;
+}
+
+void GlassBox::apply_tsb(Solver& s, const std::vector<int>& falsified_asc,
+                         const std::vector<double>& wnorm_asc, double tsb_mult) {
+    External* ext = s.external;
+    Internal* in = s.internal;
+    const size_t m = std::min(falsified_asc.size(), wnorm_asc.size());
+    for (size_t i = 0; i < m; ++i) {
+        int ilit = lookup_live_ilit(ext, in, falsified_asc[i]);
+        if (!ilit) continue;
+        int idx = std::abs(ilit);
+        if (in->flags(ilit).status != Flags::ACTIVE) continue;
+        // 1. VMTF queue: ascending weight order puts heaviest falsified target at queue front!
+        in->bump_queue(idx);
+        // 2. EVSIDS score: scaled bump with safe rescale detection
+        double mult = std::min(1e6, std::max(1.0, tsb_mult * wnorm_asc[i]));
+        double base_inc = in->score_inc;
+        double scaled = base_inc * mult;
+        if (scaled > 0.0 && scaled < 1e140) {
+            in->score_inc = scaled;
+            in->bump_variable_score(ilit);
+            if (in->score_inc == scaled) in->score_inc = base_inc;
+            else in->score_inc = std::max(1.0, in->score_inc / mult);
+        } else {
+            in->bump_variable_score(ilit);
+        }
+    }
+}
+
 }  // namespace CaDiCaL
+

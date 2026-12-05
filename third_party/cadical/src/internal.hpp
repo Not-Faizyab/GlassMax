@@ -268,6 +268,9 @@ struct Internal {
   size_t propagated2;        // next binary trail position to propagate
   size_t propergated;        // propagated without blocking literals
   size_t best_assigned;      // best maximum assigned ever
+  bool torc_enabled = false;
+  bool torc_relax_targets = false;
+  int64_t torc_strict_until = 0;
   size_t target_assigned;    // maximum assigned without conflict
   size_t no_conflict_until;  // largest trail prefix without conflict
   vector<int> trail;         // currently assigned literals
@@ -902,6 +905,7 @@ struct Internal {
   //
   bool rephasing ();
   char rephase_best ();
+  char rephase_cons ();
   char rephase_flipping ();
   char rephase_inverted ();
   char rephase_original ();
