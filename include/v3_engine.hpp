@@ -183,7 +183,8 @@ uint64_t run_warm_polosat(
     StopFn&& stop_fn,
     TermFactory&& make_term,
     OnImproveFn&& on_improve,
-    bool* out_proven_opt = nullptr) {
+    bool* out_proven_opt = nullptr,
+    bool allow_locked_pass_b = true) {
 
     if (!coord.has_model || init_obj.empty() || coord.optimal_by_bounds()) return 0;
     auto t0 = std::chrono::steady_clock::now();
@@ -315,33 +316,36 @@ uint64_t run_warm_polosat(
                     cur_cost = coord.ub;
                     CaDiCaL::GlassBox::set_saved_model_phases(solver, cur_m, wcnf.orig_vars);
 
-                    // Optimistic greedy batch cascade while neighborhood is hot!
-                    std::vector<int> batch;
-                    for (size_t j = i + 1; j < falsified.size() && batch.size() < 6; ++j) {
-                        if (!lit_sat(falsified[j], cur_m)) batch.push_back(falsified[j]);
-                    }
-                    if (batch.size() >= 2 && !stop_fn() && elapsed_s(t0) < safety_wall * 0.65 && budget_left() > 4) {
+                    // Iterative assumption-anchored MSS-Grow cascade while neighborhood is hot!
+                    for (int g_round = 0; g_round < 4 && !stop_fn() && !coord.optimal_by_bounds() &&
+                                          elapsed_s(t0) < safety_wall * 0.65 && budget_left() > 4; ++g_round) {
+                        std::vector<int> batch;
+                        for (size_t j = i + 1; j < falsified.size() && batch.size() < 6; ++j) {
+                            if (!lit_sat(falsified[j], cur_m)) batch.push_back(falsified[j]);
+                        }
+                        if (batch.size() < 2) break;
                         double rem_b = safety_wall - elapsed_s(t0);
-                        if (rem_b > 0.02) {
-                            auto tb = make_term(rem_b);
-                            solver.connect_terminator(tb.get());
-                            for (int bb : batch) solver.assume(-bb);
-                            solver.limit("conflicts", std::min(mut_conf * 3, std::max(2, budget_left())));
-                            int rb = solver.solve();
-                            solver.limit("conflicts", -1);
-                            solver.disconnect_terminator();
-                            ++sat_calls;
-                            if (rb == 10) {
-                                auto mb = extract_model(solver);
-                                if (coord.try_model(std::move(mb))) {
-                                    ++drops;
-                                    on_improve();
-                                    cur_m = coord.best_model;
-                                    cur_cost = coord.ub;
-                                    CaDiCaL::GlassBox::set_saved_model_phases(solver, cur_m, wcnf.orig_vars);
-                                }
+                        if (rem_b <= 0.02) break;
+                        auto tb = make_term(rem_b);
+                        solver.connect_terminator(tb.get());
+                        for (int bb : batch) solver.assume(-bb);
+                        solver.limit("conflicts", std::min(mut_conf * 3, std::max(2, budget_left())));
+                        int rb = solver.solve();
+                        solver.limit("conflicts", -1);
+                        solver.disconnect_terminator();
+                        ++sat_calls;
+                        if (rb == 10) {
+                            auto mb = extract_model(solver);
+                            if (coord.try_model(std::move(mb))) {
+                                ++drops;
+                                on_improve();
+                                cur_m = coord.best_model;
+                                cur_cost = coord.ub;
+                                CaDiCaL::GlassBox::set_saved_model_phases(solver, cur_m, wcnf.orig_vars);
+                                continue;
                             }
                         }
+                        break;
                     }
                 } else if (m_cost == cur_cost && (rng() & 3U) == 0) {
                     // Controlled zero-cost sideways step to escape flat basins!
@@ -369,10 +373,12 @@ uint64_t run_warm_polosat(
     }
 
     // ------------------------------------------------------------------------
-    // Pass B: Conflict-Guided Soft-Locking (MrsBeaver-Core via solver.failed())
-    //         Anchors satisfied softs so flipping -b can't wreck 50 others!
+    // Pass B: Assumption-Anchored Core Exchange & MSS-Grow (via solver.failed())
+    //         Uses 100% soft-locking (when !level0_bound_active) or guided prefix
+    //         locking (never asserting Level-0 units when locks are present!)
     // ------------------------------------------------------------------------
-    if (level0_bound_active || stop_fn() || coord.optimal_by_bounds() || elapsed_s(t0) >= safety_wall || budget_left() <= 20) {
+    if ((!allow_locked_pass_b && level0_bound_active) || stop_fn() || coord.optimal_by_bounds() ||
+        elapsed_s(t0) >= safety_wall || budget_left() <= 20) {
         return drops;
     }
 
@@ -382,8 +388,8 @@ uint64_t run_warm_polosat(
     if (falsified.empty() || satisfied.empty()) return drops;
 
     CaDiCaL::GlassBox::set_saved_model_phases(solver, cur_m, wcnf.orig_vars);
-    const size_t lock_cap = std::min<size_t>(satisfied.size(), 4096);
-    const size_t max_fc = std::min<size_t>(falsified.size(), 48);
+    const size_t lock_cap = std::min<size_t>(satisfied.size(), level0_bound_active ? 2048 : 8192);
+    const size_t max_fc = std::min<size_t>(falsified.size(), level0_bound_active ? 24 : 48);
     int lock_conf = std::clamp(budget_left() / 24, 16, 120);
 
     for (size_t i = 0; i < max_fc; ++i) {
@@ -399,20 +405,18 @@ uint64_t run_warm_polosat(
             if (itw != init_w_map.end()) wb = itw->second;
         }
 
-        // Build active lock set of currently satisfied softs (75% sample up to lock_cap)
+        // Lock 100% of satisfied softs up to lock_cap so SAT directly yields an improving MSS!
         std::vector<int> locks;
         locks.reserve(lock_cap);
-        size_t start_off = (i * 257U) % satisfied.size();
+        size_t start_off = (satisfied.size() <= lock_cap) ? 0 : ((i * 257U) % satisfied.size());
         for (size_t k = 0; k < satisfied.size() && locks.size() < lock_cap; ++k) {
             int s_lit = satisfied[(start_off + k) % satisfied.size()];
             if (s_lit == b) continue;
-            if (lit_sat(s_lit, cur_m)) {
-                if ((rng() & 3U) != 0) locks.push_back(s_lit);  // 75% lock density
-            }
+            if (lit_sat(s_lit, cur_m)) locks.push_back(s_lit);
         }
         if (locks.empty()) continue;
 
-        // Up to 2 failed-core relaxation steps to discover profitable swaps!
+        // Up to 2 failed-core relaxation steps + 2-for-1 Core Exchange on 1-conflict swaps
         for (int relax = 0; relax < 2; ++relax) {
             if (stop_fn() || elapsed_s(t0) >= safety_wall || budget_left() <= 8) break;
             double rem = safety_wall - elapsed_s(t0);
@@ -430,17 +434,22 @@ uint64_t run_warm_polosat(
 
             if (r == 10) {
                 auto m = extract_model(solver);
-                if (coord.try_model(std::move(m))) {
-                    ++drops;
-                    on_improve();
-                    cur_m = coord.best_model;
-                    cur_cost = coord.ub;
-                    CaDiCaL::GlassBox::set_saved_model_phases(solver, cur_m, wcnf.orig_vars);
+                uint64_t m_cost = 0;
+                if (wcnf.verify_and_eval(m, m_cost)) {
+                    if (m_cost < coord.ub && coord.try_model(m)) {
+                        ++drops;
+                        on_improve();
+                        cur_m = coord.best_model;
+                        cur_cost = coord.ub;
+                        CaDiCaL::GlassBox::set_saved_model_phases(solver, cur_m, wcnf.orig_vars);
+                    } else if (m_cost == cur_cost) {
+                        cur_m = std::move(m);
+                        CaDiCaL::GlassBox::set_saved_model_phases(solver, cur_m, wcnf.orig_vars);
+                    }
                 }
                 break;
             } else if (r == 20) {
-                // Inspect exact conflicting locks via solver.failed()!
-                if (!solver.failed(-b)) break;  // Locks themselves conflicted (shouldn't happen since cur_m is SAT)
+                if (!solver.failed(-b)) break;  // Never assert Level-0 unit when locks were present
                 std::vector<int> next_locks;
                 next_locks.reserve(locks.size());
                 uint64_t dropped_w = 0;
@@ -458,14 +467,46 @@ uint64_t run_warm_polosat(
                         next_locks.push_back(sl);
                     }
                 }
-                if (dropped_n == 0) break;  // -b alone is UNSAT under hard clauses
-                // On weighted formulas, only relax if dropping those locks can still be profitable (or tiny 1-2 swap)!
+                if (dropped_n == 0) break;
                 if (!all_init_unit && dropped_w >= wb && dropped_n > 2) break;
-                // On unweighted formulas, relaxing a small conflict set (<= 3) lets CDCL find 2-opt/3-opt moves!
                 if (all_init_unit && dropped_n > 3) break;
+
+                // Core Exchange (2-for-1): if dropping 1 conflicting lock (-b vs sl), pair with a 2nd falsified lit!
+                if (all_init_unit && dropped_n == 1 && i + 1 < falsified.size() && budget_left() > 12) {
+                    int b2 = 0;
+                    for (size_t j = i + 1; j < falsified.size(); ++j) {
+                        if (!lit_sat(falsified[j], cur_m)) { b2 = falsified[j]; break; }
+                    }
+                    if (b2 != 0 && !next_locks.empty()) {
+                        double rem2 = safety_wall - elapsed_s(t0);
+                        if (rem2 > 0.02) {
+                            auto t2 = make_term(rem2);
+                            solver.connect_terminator(t2.get());
+                            solver.assume(-b);
+                            solver.assume(-b2);
+                            for (int sl : next_locks) solver.assume(-sl);
+                            solver.limit("conflicts", std::min(lock_conf, std::max(8, budget_left())));
+                            int r2 = solver.solve();
+                            solver.limit("conflicts", -1);
+                            solver.disconnect_terminator();
+                            ++sat_calls;
+                            if (r2 == 10) {
+                                auto m2 = extract_model(solver);
+                                if (coord.try_model(std::move(m2))) {
+                                    ++drops;
+                                    on_improve();
+                                    cur_m = coord.best_model;
+                                    cur_cost = coord.ub;
+                                    CaDiCaL::GlassBox::set_saved_model_phases(solver, cur_m, wcnf.orig_vars);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 locks = std::move(next_locks);
             } else {
-                break;  // Hit conflict limit
+                break;
             }
         }
     }

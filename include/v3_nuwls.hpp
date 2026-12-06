@@ -80,6 +80,9 @@ struct NuWLSEngine {
     uint64_t cur_cost = 0;
     uint64_t total_flips = 0;
     uint64_t last_seen_ub = std::numeric_limits<uint64_t>::max();
+    bool last_call_infeas_stall = false;
+    bool did_decim_diversify = false;
+    uint32_t consec_no_imp_calls = 0;
 
     // Best near-feasible assignment for SLS-to-CDCL micro-repair handoff
     bool has_near_feas = false;
@@ -241,6 +244,7 @@ struct NuWLSEngine {
 
         std::vector<uint32_t> hp_f = h_pos_off, hn_f = h_neg_off;
         for (uint32_t ci = 0; ci < nh; ++ci) {
+            if ((ci & 4095U) == 0 && stopped()) return;
             for (uint32_t idx = h_cl_off[ci]; idx < h_cl_off[ci + 1]; ++idx) {
                 int l = h_cl_lits[idx];
                 if (l > 0) h_pos_cl[hp_f[l]++] = ci;
@@ -249,6 +253,7 @@ struct NuWLSEngine {
         }
         std::vector<uint32_t> sp_f = s_pos_off, sn_f = s_neg_off;
         for (uint32_t ci = 0; ci < ns; ++ci) {
+            if ((ci & 4095U) == 0 && stopped()) return;
             for (uint32_t idx = s_cl_off[ci]; idx < s_cl_off[ci + 1]; ++idx) {
                 int l = s_cl_lits[idx];
                 if (l > 0) s_pos_cl[sp_f[l]++] = ci;
@@ -562,6 +567,7 @@ struct NuWLSEngine {
         h_unit_q.reserve(1024);
 
         for (uint32_t ci = 0; ci < nh; ++ci) {
+            if ((ci & 8191U) == 0 && stopped()) return;
             uint32_t len = h_cl_off[ci + 1] - h_cl_off[ci];
             h_rem[ci] = len;
             if (len == 1U) h_unit_q.push_back(h_cl_lits[h_cl_off[ci]]);
@@ -663,6 +669,8 @@ struct NuWLSEngine {
             return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         };
         uint64_t flips_start = total_flips;
+        bool prev_infeas_stall = last_call_infeas_stall;
+        last_call_infeas_stall = false;
         uint64_t entry_ub = coord.has_model ? coord.ub : std::numeric_limits<uint64_t>::max();
         uint64_t best_in_call = entry_ub;
         double last_imp_t = 0.0;
@@ -672,14 +680,16 @@ struct NuWLSEngine {
 
         if (coord.has_model) record_elite(coord.ub, coord.best_model);
 
+        bool need_sync_later = false;
         if (!state_init) {
             if (!polish_only && nh > 0) {
                 decimation_fill(nullptr);
-                if (unsat_h.empty() && coord.try_model(val)) {
-                    record_elite(coord.ub, coord.best_model);
-                }
-                if (coord.has_model && static_cast<int>(coord.best_model.size()) > n &&
-                    ((nh + ns <= 3000000ULL && !unsat_h.empty()) || cur_cost >= coord.ub)) {
+                if (unsat_h.empty()) {
+                    if (coord.try_model(val)) record_elite(coord.ub, coord.best_model);
+                    if (coord.has_model && static_cast<int>(coord.best_model.size()) > n && cur_cost >= coord.ub) {
+                        need_sync_later = true;
+                    }
+                } else if (coord.has_model && static_cast<int>(coord.best_model.size()) > n) {
                     val = coord.best_model;
                     for (int v = 1; v <= n; ++v)
                         if (unit_fixed[v] != 0) val[v] = (unit_fixed[v] > 0) ? 1 : 0;
@@ -697,6 +707,21 @@ struct NuWLSEngine {
         } else if (coord.has_model && coord.ub < last_seen_ub) {
             sync_model_delta(coord.best_model);
             last_seen_ub = coord.ub;
+        } else if (!polish_only && consec_no_imp_calls >= 1 && !prev_infeas_stall &&
+                   !did_decim_diversify && nh > 0) {
+            did_decim_diversify = true;
+            std::fill(h_w.begin(), h_w.end(), 1.0);
+            s_mult = is_weighted ? 0.0 : 1.0;
+            decimation_fill(nullptr);
+            if (!unsat_h.empty() && coord.has_model && static_cast<int>(coord.best_model.size()) > n) {
+                val = coord.best_model;
+                for (int v = 1; v <= n; ++v)
+                    if (unit_fixed[v] != 0) val[v] = (unit_fixed[v] > 0) ? 1 : 0;
+                rebuild_eval_keeping_weights();
+            } else if (unsat_h.empty() && coord.has_model && static_cast<int>(coord.best_model.size()) > n && cur_cost >= coord.ub) {
+                need_sync_later = true;
+            }
+            if (coord.has_model) last_seen_ub = coord.ub;
         }
 
         if (unsat_h.empty() && coord.try_model(val)) {
@@ -737,8 +762,12 @@ struct NuWLSEngine {
         };
 
         uint64_t steps_since_imp = 0;
+        uint64_t win_flips = 0;
+        uint64_t win_feas = 0;
+        double h_boost = 1.0;
 
         for (uint64_t step = 1; step <= max_flips; ++step) {
+            if ((step & 255ULL) == 0 && stopped()) break;
             if ((step & 1023ULL) == 0) {
                 double dt_now = elapsed_s();
                 if (has_pending_best && (dt_now - last_flush_t >= 1.0)) flush_pending();
@@ -750,10 +779,41 @@ struct NuWLSEngine {
                     last_imp_t = dt_now;
                     steps_since_imp = 0;
                 }
+                double sync_t = (futility_sec > 0.0)
+                    ? std::min(0.45 * futility_sec, 0.90)
+                    : std::min(1.00, 0.45 * safety_wall_sec);
+                if (need_sync_later && (best_in_call < entry_ub || dt_now >= sync_t)) {
+                    need_sync_later = false;
+                    if (best_in_call >= entry_ub && coord.has_model && static_cast<int>(coord.best_model.size()) > n) {
+                        sync_model_delta(coord.best_model);
+                        last_seen_ub = coord.ub;
+                        win_flips = 0;
+                        win_feas = 0;
+                        h_boost = 1.0;
+                    }
+                }
                 if (futility_sec > 0.0 && best_in_call >= entry_ub && dt_now >= futility_sec) break;
                 if (patience_sec > 0.0 && best_in_call < entry_ub) {
                     double pat = std::min(6.0, std::max(patience_sec, 0.50 * last_imp_t));
                     if (dt_now - last_imp_t >= pat || steps_since_imp >= 4000000ULL) break;
+                }
+                if (!polish_only && nh > 0 && win_flips >= 125000ULL) {
+                    double fr = static_cast<double>(win_feas) / static_cast<double>(win_flips);
+                    if (fr < 0.01 && best_in_call >= entry_ub) {
+                        if (h_boost >= 8.0 && dt_now >= 0.40) {
+                            last_call_infeas_stall = true;
+                            break;
+                        }
+                        if (s_mult > 0.25) {
+                            s_mult *= 0.5;
+                            for (int v : soft_vars) sync_good(v);
+                        }
+                        h_boost = std::min(16.0, h_boost * 2.0);
+                    } else if (fr >= 0.05) {
+                        h_boost = std::max(1.0, h_boost * 0.75);
+                    }
+                    win_flips = 0;
+                    win_feas = 0;
                 }
                 if (coord.optimal_by_bounds()) break;
             }
@@ -797,11 +857,12 @@ struct NuWLSEngine {
 
                 // Update clause weights on local optimum (NuWLS / NuWeighting)
                 if (nh > 0) {
+                    double cur_h_inc = h_inc * h_boost;
                     for (uint32_t ci : unsat_h) {
-                        h_w[ci] += h_inc;
+                        h_w[ci] += cur_h_inc;
                         for (uint32_t idx = h_cl_off[ci]; idx < h_cl_off[ci + 1]; ++idx) {
                             int u = std::abs(h_cl_lits[idx]);
-                            h_score[u] += h_inc;
+                            h_score[u] += cur_h_inc;
                             sync_good(u);
                         }
                     }
@@ -962,6 +1023,8 @@ struct NuWLSEngine {
 
             if (flipvar <= 0 || unit_fixed[flipvar] != 0) break;
             flip_var_exact(flipvar);
+            ++win_flips;
+            if (unsat_h.empty()) ++win_feas;
             ++steps_since_imp;
 
             if (unsat_h.empty()) {
@@ -988,6 +1051,8 @@ struct NuWLSEngine {
         }
 
         flush_pending();
+        if (coord.has_model && best_in_call < entry_ub) consec_no_imp_calls = 0;
+        else if (!polish_only) ++consec_no_imp_calls;
         return total_flips - flips_start;
     }
 };

@@ -1,5 +1,6 @@
 #define CADICAL_PROP_V2 1
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -52,12 +53,16 @@ static inline int checked_tot_output(Totalizer& tot, CaDiCaL::Solver& s, int& ne
 }
 
 static volatile sig_atomic_t g_stop_requested = 0;
+static std::atomic<CaDiCaL::Solver*> g_active_solver{nullptr};
 static bool g_has_global_deadline = false;
 static std::chrono::steady_clock::time_point g_global_deadline;
 static bool g_strict_mode = false;
 
 static void handle_stop_signal(int) {
     g_stop_requested = 1;
+    if (auto* s = g_active_solver.load(std::memory_order_relaxed)) {
+        s->terminate();
+    }
 }
 
 static inline bool should_stop() {
@@ -188,12 +193,12 @@ struct Coordinator {
             if (wcnf.verify_and_eval(best_model, verified) && verified == ub) {
                 std::printf("s SATISFIABLE\n");
                 print_model(best_model, wcnf.orig_vars);
-                std::exit(0);
+                std::_Exit(0);
             }
         }
         std::printf("s UNKNOWN\n");
         std::fflush(stdout);
-        std::exit(0);
+        std::_Exit(0);
     }
 
     const WCNF* audit_wcnf = nullptr;
@@ -956,10 +961,20 @@ int main(int argc, char** argv) {
     // DUAL SOLVER (strictly bottom-up OLL + native effort-proportional inprocessing!)
     CaDiCaL::Solver dual_solver;
     if (use_neg_default_phase) dual_solver.set("phase", 0);
+    dual_solver.set("terminateint", 1);
     CaDiCaL::GlassBox::configure_maxsat(dual_solver, false);
+    g_active_solver.store(&dual_solver, std::memory_order_relaxed);
+    struct ActiveSolverGuard {
+        ~ActiveSolverGuard() { g_active_solver.store(nullptr, std::memory_order_relaxed); }
+    } active_solver_guard;
 
     int dual_next_var = wcnf.orig_vars + 1;
     for (size_t i = 0; i < nh; ++i) {
+        if ((i & 8191U) == 0 && should_stop()) {
+            std::printf("s UNKNOWN\n");
+            std::fflush(stdout);
+            std::_Exit(0);
+        }
         for (uint32_t idx = wcnf.hard_offsets[i]; idx < wcnf.hard_offsets[i + 1]; ++idx) {
             dual_solver.add(wcnf.hard_lits[idx]);
         }
@@ -989,6 +1004,11 @@ int main(int argc, char** argv) {
     };
 
     for (size_t i = 0; i < wcnf.soft_clauses.size(); ++i) {
+        if ((i & 8191U) == 0 && should_stop()) {
+            std::printf("s UNKNOWN\n");
+            std::fflush(stdout);
+            std::_Exit(0);
+        }
         const auto& sc = wcnf.soft_clauses[i];
         uint64_t sw = sc.weight / w_gcd;
         if (sc.lits.size() == 1) {
@@ -2924,7 +2944,10 @@ int main(int argc, char** argv) {
         uint64_t conf_start = CaDiCaL::GlassBox::conflicts(dual_solver);
 
         if (uw_lsu_step == 0) {
-            CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, coord.best_model, wcnf.orig_vars);
+            dual_solver.set("probe", 0);
+            dual_solver.set("vivify", 0);
+            CaDiCaL::GlassBox::update_torc_cons_from_model(dual_solver, coord.best_model, wcnf.orig_vars);
+            CaDiCaL::GlassBox::prepare_torc_call(dual_solver, 1ULL);
         }
         sync_warm_tot_bound();
 
@@ -2941,7 +2964,10 @@ int main(int argc, char** argv) {
 
             bool use_torc = ((uw_lsu_step++ & 1) == 0);
             if (use_torc) {
-                torc_ctrl.on_new_incumbent(dual_solver, coord.ub, wcnf.orig_vars, init_obj, coord.best_model, lit_sat_cb);
+                if (coord.ub < torc_ctrl.last_seeded_ub) {
+                    torc_ctrl.on_new_incumbent(dual_solver, coord.ub, wcnf.orig_vars, init_obj, coord.best_model, lit_sat_cb);
+                    CaDiCaL::GlassBox::prepare_torc_call(dual_solver, 1ULL);
+                }
             }
             int r = 0;
             {
@@ -2956,10 +2982,18 @@ int main(int argc, char** argv) {
                 } else {
                     dual_solver.assume(warm_tot.at_most_lit(K));
                 }
-                dual_solver.limit("conflicts", std::max(500, conf_budget_total - used));
+                dual_solver.limit("conflicts", std::clamp(conf_budget_total - used, 500, 16000));
+                auto t_c = std::chrono::steady_clock::now();
+                uint64_t c0 = CaDiCaL::GlassBox::conflicts(dual_solver);
                 r = dual_solver.solve();
                 dual_solver.limit("conflicts", -1);
                 ++sat_calls;
+                if (trace) {
+                    std::fprintf(stderr, "  [t=%.3f] warm_lsu torc=%d K=%llu r=%d dc=%llu dt=%.3fs\n",
+                                 elapsed_sec(t_start), use_torc ? 1 : 0, static_cast<unsigned long long>(K),
+                                 r, static_cast<unsigned long long>(CaDiCaL::GlassBox::conflicts(dual_solver) - c0),
+                                 elapsed_sec(t_c));
+                }
             }
 
             if (r == 10) {
@@ -2970,7 +3004,9 @@ int main(int argc, char** argv) {
                         nuwls.search(coord, 80000ULL, 0.15, true);
                         sync_warm_tot_bound();
                     }
-                    CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, coord.best_model, wcnf.orig_vars);
+                    if (!use_torc) {
+                        CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, coord.best_model, wcnf.orig_vars);
+                    }
                     uw_lsu_step = 0;  // Keep riding Torc downward momentum!
                 } else {
                     break;
@@ -2978,7 +3014,10 @@ int main(int argc, char** argv) {
             } else if (r == 20) {
                 return true;  // UNSAT under exact (res_sum <= K) -> PROVEN OPTIMUM!
             } else {
-                break;
+                int used_now = static_cast<int>(CaDiCaL::GlassBox::conflicts(dual_solver) - conf_start);
+                if (used_now >= conf_budget_total || elapsed_sec(t_wl) + 0.05 >= safety_wall || should_stop()) {
+                    break;
+                }
             }
         }
         return coord.optimal_by_bounds();
@@ -3076,10 +3115,10 @@ int main(int argc, char** argv) {
     if (!exact_track && !force_lsu && !force_native_prop && !should_stop() &&
         coord.has_model && !coord.optimal_by_bounds() && nuwls.eligible()) {
         export_units_to_nuwls();
-        double p025_wall = (init_obj.size() <= 300) ? 0.65 : std::clamp(0.85 + 0.35 * sls_cost_ratio, 0.90, 4.20);
-        double p025_fut = (init_obj.size() <= 300) ? 0.45 : ((sls_cost_ratio > 1.0) ? 0.0 : 0.70);
-        double p025_pat = (init_obj.size() <= 300) ? 0.60 : std::clamp(0.90 + 0.30 * sls_cost_ratio, 0.90, 2.40);
-        nuwls.search(coord, 2000000ULL, p025_wall, false, p025_fut, p025_pat, true);
+        double p025_wall = std::clamp(2.20 + 0.35 * sls_cost_ratio, 2.20, 4.20);
+        double p025_fut = (sls_cost_ratio > 1.0) ? 0.0 : 1.50;
+        double p025_pat = std::clamp(1.60 + 0.30 * sls_cost_ratio, 1.60, 2.50);
+        nuwls.search(coord, 10000000ULL, p025_wall, false, p025_fut, p025_pat, true);
     }
 
     // ========================================================================
@@ -3123,11 +3162,10 @@ int main(int argc, char** argv) {
     // S2: Improvement-Extended NuWLS Runway + Connected Windowed LNS + Polosat
     if (!exact_track && !force_lsu && !force_native_prop && !should_stop() &&
         coord.has_model && !coord.optimal_by_bounds()) {
-        double s2_sls_wall = (init_obj.size() <= 350) ? 1.0 :
-                             std::clamp(log_obj * 0.95 + sls_cost_ratio * 0.55, 2.0, 14.0);
-        uint64_t s2_sls_flips = (init_obj.size() <= 600) ? 5000000ULL : 30000000ULL;
-        double s2_sls_fut = std::clamp(0.22 * s2_sls_wall, 0.6, 3.8);
-        double s2_sls_pat = std::clamp(0.28 * s2_sls_wall, 0.8, 3.2);
+        double s2_sls_wall = std::clamp(log_obj * 1.10 + sls_cost_ratio * 0.60, 3.5, 14.0);
+        uint64_t s2_sls_flips = 30000000ULL;
+        double s2_sls_fut = std::clamp(0.35 * s2_sls_wall, 1.5, 4.0);
+        double s2_sls_pat = std::clamp(0.45 * s2_sls_wall, 2.5, 4.5);
         if (nuwls.eligible()) {
             export_units_to_nuwls();
             nuwls.search(coord, s2_sls_flips, s2_sls_wall, false, s2_sls_fut, s2_sls_pat, true);
@@ -3179,11 +3217,11 @@ int main(int argc, char** argv) {
 
     if (should_stop()) coord.emit_anytime_and_exit();
 
-    // Activate compact Totalizer immediately only when small relative to formula / objective size;
-    // larger ones wait until SLS + Windowed LNS cool so Level-0 Totalizers don't choke SLS/LNS!
-    const uint64_t upfront_tot_cap = (init_obj.size() <= 400)
-        ? 150000ULL
-        : std::min<uint64_t>(80000ULL, std::max<uint64_t>(25000ULL, nh / 4ULL));
+    // Scale-free upfront Totalizer clause cap proportional to formula clauses
+    const double upfront_ratio = all_init_unit ? 0.50 : 0.35;
+    const uint64_t upfront_tot_cap = std::clamp<uint64_t>(
+        static_cast<uint64_t>(static_cast<double>(std::max<size_t>(nh, 10000)) * upfront_ratio),
+        30000ULL, 180000ULL);
     if (!exact_track && all_init_unit && coord.has_model && !coord.optimal_by_bounds()) {
         try_activate_warm_tot(upfront_tot_cap);
     }
@@ -3200,24 +3238,32 @@ int main(int argc, char** argv) {
         int uw_empty[UW_NUM] = {0, 0, 0, 0};
         double uw_scale[UW_NUM] = {1.0, 1.0, 1.0, 1.0};
         int uw_epoch = 0;
+        int uw_no_imp_epochs = 0;
 
         while (!coord.optimal_by_bounds()) {
             if (should_stop()) coord.emit_anytime_and_exit();
             ++uw_epoch;
 
-            // Promote larger Totalizer (up to 650k) only after BOTH Windowed LNS and SLS cool!
+            // Stall-triggered Totalizer promotion: unlock full formula-proportional cap once SLS+LNS yield diminishes
             if (!warm_tot_active) {
-                bool lns_cooled = (!nuwls.eligible() || uw_empty[UW_SLS] >= 2) &&
-                                  (init_obj.size() > 100000 || uw_pulls[UW_WIN_LNS] >= 6 || uw_empty[UW_WIN_LNS] >= 2);
-                uint64_t dyn_cap = lns_cooled ? 650000ULL : upfront_tot_cap;
+                bool uw_sls_done = !nuwls.eligible() || nuwls.last_call_infeas_stall || uw_empty[UW_SLS] >= 1;
+                bool lns_cooled = uw_sls_done && (uw_no_imp_epochs >= 2 || uw_empty[UW_WIN_LNS] >= 1);
+                uint64_t full_uw_cap = std::clamp<uint64_t>(
+                    std::max<uint64_t>(650000ULL, static_cast<uint64_t>((nh + init_obj.size()) * 2ULL)),
+                    350000ULL, 1200000ULL);
+                uint64_t dyn_cap = lns_cooled ? full_uw_cap : upfront_tot_cap;
                 try_activate_warm_tot(dyn_cap);
             }
 
-            bool compact_tot = (warm_tot_active && warm_tot.clauses_added <= 50000U);
+            double uw_enc_ratio = warm_tot_active
+                ? static_cast<double>(warm_tot.clauses_added) / std::max<double>(10000.0, static_cast<double>(nh))
+                : 1e9;
+            bool compact_tot = (warm_tot_active && uw_enc_ratio <= 0.40);
+            bool mid_tot = (warm_tot_active && uw_enc_ratio <= 1.50);
             bool avail[UW_NUM] = {
                 warm_tot_active,
-                coord.has_model && !init_obj.empty() && !(compact_tot && uw_empty[UW_POLOSAT] >= 1),
-                nuwls.eligible() && coord.has_model && !(compact_tot && init_obj.size() <= 400),
+                coord.has_model && !init_obj.empty() && !(compact_tot && uw_empty[UW_POLOSAT] >= 2),
+                nuwls.eligible() && coord.has_model,
                 !warm_tot_level0_committed && !compact_tot && coord.has_model && !init_obj.empty()
             };
 
@@ -3228,9 +3274,8 @@ int main(int argc, char** argv) {
                 if (uw_pulls[a] == 0) { chosen = a; break; }
                 double exp_b = 0.12 * std::sqrt(std::log(static_cast<double>(uw_epoch + 2)) /
                                                 static_cast<double>(uw_pulls[a]));
-                // Tiny exact Totalizers keep priority; larger ones decay after 2 empty pulls so SLS/LNS take over
-                double lsu_bonus = (a == UW_LSU && (compact_tot || (warm_tot.clauses_added <= 150000U && uw_empty[UW_LSU] < 2)))
-                                       ? (compact_tot ? 0.35 : (0.32 / (1.0 + static_cast<double>(uw_empty[UW_LSU]))))
+                double lsu_bonus = (a == UW_LSU && (compact_tot || mid_tot) && uw_empty[UW_LSU] < 2)
+                                       ? ((compact_tot ? 0.35 : 0.32) / (1.0 + static_cast<double>(uw_empty[UW_LSU])))
                                        : 0.0;
                 double sc = uw_yield[a] + exp_b + lsu_bonus;
                 if (sc > best_sc) { best_sc = sc; chosen = a; }
@@ -3244,7 +3289,7 @@ int main(int argc, char** argv) {
 
             if (chosen == UW_LSU) {
                 double w0 = solver_work_units(dual_solver);
-                int base_c = compact_tot ? 64000 : ((warm_tot.clauses_added <= 150000U) ? 32000 : 18000);
+                int base_c = compact_tot ? 64000 : (mid_tot ? 32000 : 18000);
                 int conf_b = static_cast<int>(static_cast<double>(base_c) * mult);
                 double safety_w = std::min(45.0, (compact_tot ? 18.0 : 12.0) * std::sqrt(mult));
                 if (run_warm_tot_lsu(conf_b, safety_w)) {
@@ -3267,7 +3312,7 @@ int main(int argc, char** argv) {
                             nuwls.search(coord, 60000ULL, 0.12, true);
                             sync_warm_tot_bound();
                         }
-                    }, &ps_opt);
+                    }, &ps_opt, !compact_tot);
                 if (ps_opt || coord.optimal_by_bounds()) {
                     coord.claim_optimum("v3_cb_polosat_opt", true, format_stats("v3_cb_polosat").c_str());
                 }
@@ -3278,8 +3323,8 @@ int main(int argc, char** argv) {
                 uint64_t flips_b = static_cast<uint64_t>(2500000.0 * eff_m);
                 double safety_w = (!lsu_stalled && uw_empty[chosen] >= 2)
                                       ? 1.5
-                                      : std::min(12.0, (init_obj.size() > 500 ? 3.5 : 2.2) * std::sqrt(eff_m));
-                double sls_fut = (init_obj.size() > 1000 && lsu_stalled) ? 2.5 : 1.3;
+                                      : std::min(12.0, std::clamp(log_obj * 0.45, 2.0, 4.0) * std::sqrt(eff_m));
+                double sls_fut = lsu_stalled ? 2.2 : 1.2;
                 export_units_to_nuwls();
                 uint64_t actual_flips = nuwls.search(coord, flips_b, safety_w, false, sls_fut, 2.0, true);
                 work_spent = std::max(1.0, static_cast<double>(actual_flips) / 25.0);
@@ -3337,10 +3382,12 @@ int main(int argc, char** argv) {
             double inst_y = std::min(2.5, (frac * 10000.0) / std::max(500.0, work_spent));
             uw_yield[chosen] = 0.65 * uw_yield[chosen] + 0.35 * inst_y;
             if (d_ub > 0) {
+                uw_no_imp_epochs = 0;
                 uw_empty[chosen] = 0;
                 uw_scale[chosen] = 1.0;
             } else {
-                uw_empty[chosen]++;
+                ++uw_no_imp_epochs;
+                uw_empty[chosen] += (chosen == UW_SLS && nuwls.last_call_infeas_stall) ? 2 : 1;
                 if (chosen == UW_LSU || chosen == UW_WIN_LNS) {
                     uw_scale[chosen] = std::min(32.0, uw_scale[chosen] * 2.0);
                 } else {
@@ -3385,17 +3432,19 @@ int main(int argc, char** argv) {
             bool p_opt = false;
             w_engine.try_activate_exact_rem(dual_solver, dual_next_var, wcnf, coord, init_obj,
                                             init_lb_scaled, w_gcd, std::min<uint64_t>(w_cl_budget, upfront_tot_cap),
-                                            true, dual_halted_safely, stop_cb, p_opt, false);
+                                            true, dual_halted_safely, stop_cb, p_opt, false, false);
             if (p_opt) coord.claim_optimum("v3_w_fixed_opt", true, format_stats("v3_w_fixed").c_str());
         }
 
         enum WArm { W_SAT_LSU = 0, W_POLOSAT = 1, W_SLS = 2, W_WIN_LNS = 3, W_NUM = 4 };
-        bool w_huge_boss = (sls_cost_ratio > 1.5 && init_obj.size() >= 10000);
-        double w_yield[W_NUM] = {w_huge_boss ? 0.30 : 0.48, 0.35, (init_obj.size() > 600) ? 0.52 : 0.34, 0.34};
+        double obj_density = std::clamp(std::log10(std::max<double>(10.0, static_cast<double>(init_obj.size()))) / 5.0, 0.0, 1.0);
+        bool w_huge_boss = (sls_cost_ratio > 1.5 && obj_density >= 0.80);
+        double w_yield[W_NUM] = {0.48 - 0.18 * obj_density, 0.35, 0.32 + 0.20 * obj_density, 0.34};
         int w_pulls[W_NUM] = {0, 0, 0, 0};
         int w_empty[W_NUM] = {0, 0, 0, 0};
         double w_scale[W_NUM] = {1.0, 1.0, 1.0, 1.0};
         int w_epoch = 0;
+        int w_no_imp_epochs = 0;
 
         while (!coord.optimal_by_bounds()) {
             if (should_stop()) coord.emit_anytime_and_exit();
@@ -3403,23 +3452,26 @@ int main(int argc, char** argv) {
 
             w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
 
-            // Dynamically promote into Exact Single-Warm Encoding after Windowed LNS & SLS explore!
+            // Stall-triggered Exact Single-Warm Promotion: unlock GTE/Frontier2 as soon as SLS settles, keep Adder until LNS cools!
             if (!w_engine.exact_rem_active && !w_engine.cur_bmo.active && w_epoch >= 2) {
                 bool p_opt = false;
-                bool lns_done = (!nuwls.eligible() || w_empty[W_SLS] >= 2) &&
-                                (init_obj.size() > 100000 || w_pulls[W_WIN_LNS] >= 6 || w_empty[W_WIN_LNS] >= 2);
+                bool sls_done = !nuwls.eligible() || nuwls.last_call_infeas_stall || w_empty[W_SLS] >= 1;
+                bool lns_done = sls_done && (w_no_imp_epochs >= 2 || w_empty[W_WIN_LNS] >= 1);
                 uint64_t dyn_w_cap = lns_done ? w_cl_budget : std::min<uint64_t>(w_cl_budget, upfront_tot_cap);
                 w_engine.try_activate_exact_rem(dual_solver, dual_next_var, wcnf, coord, init_obj,
                                                 init_lb_scaled, w_gcd, dyn_w_cap,
-                                                true, dual_halted_safely, stop_cb, p_opt, lns_done);
+                                                true, dual_halted_safely, stop_cb, p_opt, lns_done, sls_done);
                 if (p_opt) coord.claim_optimum("v3_w_fixed_opt", true, format_stats("v3_w_fixed").c_str());
             }
 
             bool exact_bound_live = w_engine.exact_rem_level0_committed;
             bool has_exact_w_enc = w_engine.cur_bmo.active || w_engine.exact_rem_active;
             bool w_exact_unary = (w_engine.exact_mode != glassmax_v3::SingleWarmWeightedEngine::EXACT_ADDER);
-            bool w_tiny_exact = exact_bound_live && w_exact_unary && w_engine.exact_rem_clauses() <= 50000U;
-            bool w_exact_compact = exact_bound_live && w_engine.exact_rem_clauses() <= 200000U;
+            double w_enc_ratio = exact_bound_live
+                ? static_cast<double>(w_engine.exact_rem_clauses()) / std::max<double>(10000.0, static_cast<double>(nh))
+                : 1e9;
+            bool w_tiny_exact = exact_bound_live && w_exact_unary && w_enc_ratio <= 0.40;
+            bool w_exact_compact = exact_bound_live && w_enc_ratio <= 2.0;
             bool avail[W_NUM] = {
                 coord.has_model && !init_obj.empty(),
                 coord.has_model && !init_obj.empty() && !(w_tiny_exact && w_empty[W_POLOSAT] >= 1),
@@ -3498,10 +3550,12 @@ int main(int argc, char** argv) {
                 uint64_t flips_b = static_cast<uint64_t>(2500000.0 * eff_m);
                 double safety_w = (!lsu_stalled && w_empty[chosen] >= 2)
                                       ? 1.5
-                                      : std::min(w_huge_boss ? 12.0 : 10.0, (w_huge_boss ? 3.5 : 2.8) * std::sqrt(eff_m));
-                double sls_fut = (lsu_stalled && (w_huge_boss || init_obj.size() > 1000)) ? 2.6 : 1.3;
+                                      : std::min((!has_exact_w_enc && lsu_stalled) ? 18.0 : (w_huge_boss ? 12.0 : 10.0),
+                                                 (w_huge_boss ? 3.8 : 2.8) * std::sqrt(eff_m));
+                double sls_fut = (lsu_stalled && obj_density >= 0.60) ? 2.6 : 1.3;
+                double sls_pat = (!has_exact_w_enc && lsu_stalled && obj_density >= 0.60) ? 3.0 : 2.0;
                 export_units_to_nuwls();
-                uint64_t actual_flips = nuwls.search(coord, flips_b, safety_w, false, sls_fut, 2.0, true);
+                uint64_t actual_flips = nuwls.search(coord, flips_b, safety_w, false, sls_fut, sls_pat, true);
                 work_spent = std::max(1.0, static_cast<double>(actual_flips) / 25.0);
                 w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
                 w_engine.sync_exact_rem_bound(dual_solver, wcnf, coord, w_gcd);
@@ -3553,10 +3607,12 @@ int main(int argc, char** argv) {
             double inst_y = std::min(2.5, (frac * 10000.0) / std::max(500.0, work_spent));
             w_yield[chosen] = 0.65 * w_yield[chosen] + 0.35 * inst_y;
             if (d_ub > 0) {
+                w_no_imp_epochs = 0;
                 w_empty[chosen] = 0;
                 w_scale[chosen] = 1.0;
             } else {
-                w_empty[chosen]++;
+                ++w_no_imp_epochs;
+                w_empty[chosen] += (chosen == W_SLS && nuwls.last_call_infeas_stall) ? 2 : 1;
                 if ((chosen == W_SAT_LSU && has_exact_w_enc) || chosen == W_WIN_LNS) {
                     w_scale[chosen] = std::min(32.0, w_scale[chosen] * 2.0);
                 } else {

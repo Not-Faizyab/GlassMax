@@ -344,6 +344,7 @@ public:
 
         size_t emit_head = 0;
         while (q_emit.size() - emit_head > 1) {
+            if (stop_fn()) return false;
             const auto& L = q_emit[emit_head++];
             const auto& R = q_emit[emit_head++];
 
@@ -384,6 +385,7 @@ public:
             }
             for (const auto& [w1, l1] : L) {
                 if (w1 >= cap_sum) break;
+                if ((clauses_added & 4095U) == 0 && stop_fn()) return false;
                 for (const auto& [w2, l2] : R) {
                     if (w2 >= cap_sum) break;
                     uint64_t ws = (w1 <= cap_sum - w2) ? (w1 + w2) : cap_sum;
@@ -562,6 +564,7 @@ public:
             const size_t N = init_obj.size();
             __uint128_t total_rem = 0;
             for (size_t i = peeled_end; i < N; ++i) {
+                if ((i & 4095U) == 0 && stop_fn()) return false;
                 if (s.fixed(init_obj[i].second) == 0) {
                     total_rem += static_cast<__uint128_t>(init_obj[i].first);
                 }
@@ -578,6 +581,7 @@ public:
             size_t unfixed_in_tier = 0;
 
             for (size_t i = peeled_end; i < N; ++i) {
+                if ((i & 4095U) == 0 && stop_fn()) return false;
                 if (s.fixed(init_obj[i].second) == 0) {
                     uint64_t wi = init_obj[i].first;
                     pref_sum += static_cast<__uint128_t>(wi);
@@ -846,7 +850,8 @@ public:
         bool& dual_halted_safely,
         StopFn&& stop_fn,
         bool& out_proven_opt,
-        bool allow_adder_fallback = true) {
+        bool allow_adder_fallback = true,
+        bool allow_gte_full = true) {
 
         out_proven_opt = false;
         if (exact_rem_active) return true;
@@ -942,11 +947,13 @@ public:
             }
         }
 
-        // 3) Small distinct weights / small gap -> dry-run exact ClassTot + Order-Pruned GTE
+        // 3) Small distinct weights / small gap -> dry-run exact ClassTot + Order-Pruned GTE (solver clause headroom!)
         if (exact_mode == EXACT_NONE && distinct_ws.size() <= 24 && cap_u64 <= 4096ULL && rem.size() <= 4000) {
-            uint64_t gte_budget = allow_adder_fallback
-                ? ((wcnf.num_hard() <= 250000ULL) ? 1600000ULL : std::max<uint64_t>(max_cl_budget, 400000ULL))
-                : std::min<uint64_t>(max_cl_budget, 200000ULL);
+            uint64_t formula_cl = static_cast<uint64_t>(wcnf.num_hard() + wcnf.soft_clauses.size());
+            uint64_t headroom = (formula_cl < 1800000ULL) ? (1800000ULL - formula_cl) : 250000ULL;
+            uint64_t gte_budget = allow_gte_full
+                ? std::max<uint64_t>(max_cl_budget, headroom)
+                : std::min<uint64_t>(max_cl_budget, std::max<uint64_t>(60000ULL, formula_cl * 2ULL));
             if (exact_rem_gte.build(s, next_var, rem, cap_u64, gte_budget, stop_fn)) {
                 exact_mode = EXACT_GTE;
             }
