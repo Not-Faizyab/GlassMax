@@ -237,70 +237,135 @@ public:
             return a.first < b.first;
         });
 
-        // Phase 1: Dry-run weight-map merge tree to measure exact clause cost with ZERO solver mutation
-        uint64_t sim_clauses = 0;
-        std::function<bool(size_t, size_t, std::vector<uint64_t>&)> sim_rec =
-            [&](size_t lo, size_t hi, std::vector<uint64_t>& wts) -> bool {
-            if (stop_fn()) return false;
-            size_t sz = hi - lo;
-            if (sz == 1) {
-                wts.push_back(items[lo].first);
-                return true;
+        // Group into distinct weight classes (each identical-weight class uses a bounded LazyTotalizer!)
+        struct WClass {
+            uint64_t w;
+            size_t co;
+            std::vector<int> lits;
+        };
+        std::vector<WClass> classes;
+        for (size_t i = 0; i < items.size(); ) {
+            uint64_t wc = items[i].first;
+            size_t j = i + 1;
+            while (j < items.size() && items[j].first == wc) ++j;
+            uint64_t need_k = (cap_sum + wc - 1ULL) / wc;
+            size_t co = static_cast<size_t>(std::min<uint64_t>(j - i, std::max<uint64_t>(1ULL, need_k)));
+            std::vector<int> clits;
+            clits.reserve(j - i);
+            for (size_t k = i; k < j; ++k) clits.push_back(items[k].second);
+            classes.push_back({wc, co, std::move(clits)});
+            i = j;
+        }
+
+        // Exact clause count of LazyTotalizer::build(m, co) without mutating solver
+        std::function<uint64_t(size_t, size_t)> sim_tot = [&](size_t m, size_t c) -> uint64_t {
+            if (m <= 1) return 0;
+            size_t m1 = m / 2, m2 = m - m1;
+            size_t l = std::min(m1, c), r = std::min(m2, c);
+            uint64_t cl = sim_tot(m1, c) + sim_tot(m2, c);
+            size_t co = std::min(c, l + r);
+            cl += (co > 1 ? co - 1 : 0) + std::min(l, co) + std::min(r, co);
+            for (size_t i = 0; i < l && i + 1 < co; ++i) {
+                cl += std::min(r, co - 1 - i);
             }
-            size_t mid = lo + sz / 2;
-            std::vector<uint64_t> L, R;
-            if (!sim_rec(lo, mid, L) || !sim_rec(mid, hi, R)) return false;
+            return cl;
+        };
 
-            uint64_t pairs = static_cast<uint64_t>(L.size()) * static_cast<uint64_t>(R.size());
-            uint64_t node_cl = static_cast<uint64_t>(L.size()) + static_cast<uint64_t>(R.size()) + pairs;
-            if (sim_clauses + node_cl > max_clauses) return false;
-            sim_clauses += node_cl;
+        // Phase 1: Dry-run Class-Totalizer + Order-Pruned GTE merge with ZERO solver mutation
+        uint64_t sim_clauses = 0;
+        std::vector<std::vector<uint64_t>> q_sim;
+        q_sim.reserve(classes.size() * 2 + 2);
+        for (const auto& cls : classes) {
+            if (stop_fn()) return false;
+            sim_clauses += sim_tot(cls.lits.size(), cls.co);
+            if (sim_clauses > max_clauses) return false;
+            std::vector<uint64_t> wts;
+            wts.reserve(cls.co);
+            for (size_t k = 1; k <= cls.co; ++k) {
+                wts.push_back(std::min<uint64_t>(cap_sum, cls.w * static_cast<uint64_t>(k)));
+            }
+            q_sim.push_back(std::move(wts));
+        }
 
-            wts.reserve(std::min<size_t>(cap_sum + 1, L.size() + R.size() + pairs));
+        size_t sim_head = 0;
+        while (q_sim.size() - sim_head > 1) {
+            if (stop_fn()) return false;
+            const auto& L = q_sim[sim_head++];
+            const auto& R = q_sim[sim_head++];
+
+            std::vector<uint64_t> wts;
+            wts.reserve(std::min<size_t>(cap_sum + 1, L.size() + R.size() + L.size() * R.size()));
             for (uint64_t w1 : L) wts.push_back(w1);
             for (uint64_t w2 : R) wts.push_back(w2);
+
+            uint64_t cross_cl = 0;
             for (uint64_t w1 : L) {
+                if (w1 >= cap_sum) break;
                 for (uint64_t w2 : R) {
-                    uint64_t ws = (w1 <= cap_sum - w2) ? (w1 + w2) : cap_sum;
-                    wts.push_back(ws);
+                    if (w2 >= cap_sum) break;
+                    ++cross_cl;
+                    if (w1 + w2 >= cap_sum) {
+                        wts.push_back(cap_sum);
+                        break;  // Order chain on R subsumes all larger w2!
+                    }
+                    wts.push_back(w1 + w2);
                 }
             }
             std::sort(wts.begin(), wts.end());
             wts.erase(std::unique(wts.begin(), wts.end()), wts.end());
-            if (sim_clauses + wts.size() > max_clauses) return false;
-            return true;
-        };
 
-        std::vector<uint64_t> root_wts;
-        if (!sim_rec(0, items.size(), root_wts)) return false;
-        if (sim_clauses + root_wts.size() > max_clauses) return false;
+            uint64_t node_cl = static_cast<uint64_t>(L.size()) + static_cast<uint64_t>(R.size()) +
+                               cross_cl + (wts.size() > 1 ? static_cast<uint64_t>(wts.size() - 1) : 0ULL);
+            if (sim_clauses + node_cl > max_clauses) return false;
+            sim_clauses += node_cl;
+            q_sim.push_back(std::move(wts));
+        }
 
-        // Phase 2: Emit GTE clauses bottom-up (guaranteed <= max_clauses)
+        // Phase 2: Emit Class LazyTotalizers + Order-Pruned GTE bottom-up (guaranteed <= max_clauses)
         using NodeOut = std::vector<std::pair<uint64_t, int>>;
-        std::function<void(size_t, size_t, NodeOut&)> emit_rec =
-            [&](size_t lo, size_t hi, NodeOut& out) {
-            size_t sz = hi - lo;
-            if (sz == 1) {
-                out.push_back(items[lo]);
-                return;
+        std::vector<NodeOut> q_emit;
+        q_emit.reserve(classes.size() * 2 + 2);
+        for (const auto& cls : classes) {
+            if (stop_fn()) return false;
+            NodeOut node;
+            if (cls.lits.size() == 1) {
+                node.push_back({std::min<uint64_t>(cap_sum, cls.w), cls.lits[0]});
+            } else {
+                LazyTotalizer tot;
+                if (!tot.build(s, next_var, cls.lits, cls.co, stop_fn)) return false;
+                clauses_added += tot.clauses_added;
+                node.reserve(tot.root_out.size());
+                for (size_t k = 0; k < tot.root_out.size(); ++k) {
+                    node.push_back({std::min<uint64_t>(cap_sum, cls.w * static_cast<uint64_t>(k + 1)), tot.root_out[k]});
+                }
             }
-            size_t mid = lo + sz / 2;
-            NodeOut L, R;
-            emit_rec(lo, mid, L);
-            emit_rec(mid, hi, R);
+            q_emit.push_back(std::move(node));
+        }
+
+        size_t emit_head = 0;
+        while (q_emit.size() - emit_head > 1) {
+            const auto& L = q_emit[emit_head++];
+            const auto& R = q_emit[emit_head++];
 
             std::vector<uint64_t> sums;
-            sums.reserve(L.size() + R.size() + L.size() * R.size());
+            sums.reserve(L.size() + R.size() + 64);
             for (const auto& p : L) sums.push_back(p.first);
             for (const auto& p : R) sums.push_back(p.first);
             for (const auto& p1 : L) {
+                if (p1.first >= cap_sum) break;
                 for (const auto& p2 : R) {
-                    sums.push_back((p1.first <= cap_sum - p2.first) ? (p1.first + p2.first) : cap_sum);
+                    if (p2.first >= cap_sum) break;
+                    if (p1.first + p2.first >= cap_sum) {
+                        sums.push_back(cap_sum);
+                        break;
+                    }
+                    sums.push_back(p1.first + p2.first);
                 }
             }
             std::sort(sums.begin(), sums.end());
             sums.erase(std::unique(sums.begin(), sums.end()), sums.end());
 
+            NodeOut out;
             out.reserve(sums.size());
             std::unordered_map<uint64_t, int> sum_var;
             sum_var.reserve(sums.size() * 2 + 4);
@@ -318,22 +383,26 @@ public:
                 ++clauses_added;
             }
             for (const auto& [w1, l1] : L) {
+                if (w1 >= cap_sum) break;
                 for (const auto& [w2, l2] : R) {
+                    if (w2 >= cap_sum) break;
                     uint64_t ws = (w1 <= cap_sum - w2) ? (w1 + w2) : cap_sum;
                     s.add(-l1); s.add(-l2); s.add(sum_var[ws]); s.add(0);
                     ++clauses_added;
+                    if (ws >= cap_sum) break;
                 }
             }
-        };
-
-        emit_rec(0, items.size(), outputs);
-        // Monotonic root ordering chain: out[j+1] => out[j], so out[i] means "sum >= outputs[i].first"!
-        for (size_t j = 0; j + 1 < outputs.size(); ++j) {
-            s.add(-outputs[j + 1].second);
-            s.add(outputs[j].second);
-            s.add(0);
-            ++clauses_added;
+            // Monotonic order chain on every internal node so parent pruning & BCP remain exact!
+            for (size_t j = 0; j + 1 < out.size(); ++j) {
+                s.add(-out[j + 1].second);
+                s.add(out[j].second);
+                s.add(0);
+                ++clauses_added;
+            }
+            q_emit.push_back(std::move(out));
         }
+
+        outputs = std::move(q_emit[emit_head]);
         built = true;
         return true;
     }
@@ -776,7 +845,8 @@ public:
         bool commit_level0,
         bool& dual_halted_safely,
         StopFn&& stop_fn,
-        bool& out_proven_opt) {
+        bool& out_proven_opt,
+        bool allow_adder_fallback = true) {
 
         out_proven_opt = false;
         if (exact_rem_active) return true;
@@ -872,16 +942,20 @@ public:
             }
         }
 
-        // 3) Small distinct weights / small gap -> dry-run exact CompactGTE (arc-consistent weighted propagation!)
+        // 3) Small distinct weights / small gap -> dry-run exact ClassTot + Order-Pruned GTE
         if (exact_mode == EXACT_NONE && distinct_ws.size() <= 24 && cap_u64 <= 4096ULL && rem.size() <= 4000) {
-            uint64_t gte_budget = std::min<uint64_t>(max_cl_budget, 150000ULL);
+            uint64_t gte_budget = allow_adder_fallback
+                ? ((wcnf.num_hard() <= 250000ULL) ? 1600000ULL : std::max<uint64_t>(max_cl_budget, 400000ULL))
+                : std::min<uint64_t>(max_cl_budget, 200000ULL);
             if (exact_rem_gte.build(s, next_var, rem, cap_u64, gte_budget, stop_fn)) {
                 exact_mode = EXACT_GTE;
             }
         }
 
-        // 4) General fallback -> balanced CompactWeightedAdder
+        // 4) General fallback -> balanced CompactWeightedAdder (never lock upfront when GTE-eligible!)
         if (exact_mode == EXACT_NONE) {
+            bool gte_eligible = (distinct_ws.size() <= 24 && rem.size() <= 4000 && cap_u64 <= 4096ULL);
+            if (!allow_adder_fallback && gte_eligible) return false;
             uint64_t est = CompactWeightedAdder::estimate_clauses(rem);
             if (est > max_cl_budget) return false;
             if (!exact_rem_adder.build(s, next_var, rem, max_cl_budget, stop_fn)) return false;

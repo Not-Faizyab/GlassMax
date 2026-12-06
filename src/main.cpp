@@ -1106,7 +1106,7 @@ int main(int argc, char** argv) {
 
         if (init_obj.size() <= 50000) {
             for (const auto& [w, b] : init_obj) dual_solver.phase(-b);
-            WallClockTerminator term(0.55);
+            WallClockTerminator term(2.00);
             dual_solver.connect_terminator(&term);
             dual_solver.limit("conflicts", 3000);
             init_res = dual_solver.solve();
@@ -1122,7 +1122,7 @@ int main(int argc, char** argv) {
             std::vector<int> obj_lits; obj_lits.reserve(std::min<size_t>(50000, init_obj.size()));
             for (size_t i = 0; i < std::min<size_t>(50000, init_obj.size()); ++i) obj_lits.push_back(init_obj[i].second);
             CaDiCaL::GlassBox::set_saved_objective_phases(dual_solver, obj_lits);
-            WallClockTerminator term(1.40);
+            WallClockTerminator term(3.00);
             dual_solver.connect_terminator(&term);
             dual_solver.limit("conflicts", 3000);
             init_res = dual_solver.solve();
@@ -1132,7 +1132,7 @@ int main(int argc, char** argv) {
 
         if (init_res == 0 && use_neg_default_phase) {
             dual_solver.set("phase", 1);
-            WallClockTerminator term(0.90);
+            WallClockTerminator term(2.00);
             dual_solver.connect_terminator(&term);
             dual_solver.limit("conflicts", 2000);
             init_res = dual_solver.solve();
@@ -3090,7 +3090,7 @@ int main(int argc, char** argv) {
     if (!force_lsu && !force_native_prop && !should_stop() && coord.has_model && !coord.optimal_by_bounds()) {
         int obv_waves = all_init_unit ? 1 : 2;
         int obv_conf = all_init_unit ? 8000 : 18000;
-        double obv_wall = all_init_unit ? 1.50 : 3.20;
+        double obv_wall = all_init_unit ? 4.00 : 6.00;
         for (int ow = 0; ow < obv_waves; ++ow) {
             if (should_stop() || coord.optimal_by_bounds()) break;
             uint64_t ub0 = coord.ub;
@@ -3105,12 +3105,12 @@ int main(int argc, char** argv) {
         }
     }
 
-    // S1: Fast Core-Boost OLL Probe (<= 0.75s / 2500 conf in Anytime)
+    // S1: Fast Core-Boost OLL Probe (deterministic 2500-conflict cap, high safety wall ceiling)
     if (!should_stop() && !coord.optimal_by_bounds()) {
         int cb_conf = exact_track
             ? std::clamp(static_cast<int>(first_model_work * 2.0 + 4500.0), 4500, 16000)
             : 2500;
-        double cb_wall = exact_track ? 2.50 : 0.75;
+        double cb_wall = exact_track ? 5.00 : 2.50;
         run_dual_oll_slice(cb_conf, cb_wall);
     }
 
@@ -3246,7 +3246,7 @@ int main(int argc, char** argv) {
                 double w0 = solver_work_units(dual_solver);
                 int base_c = compact_tot ? 64000 : ((warm_tot.clauses_added <= 150000U) ? 32000 : 18000);
                 int conf_b = static_cast<int>(static_cast<double>(base_c) * mult);
-                double safety_w = std::min(30.0, (compact_tot ? 7.0 : 5.5) * std::sqrt(mult));
+                double safety_w = std::min(45.0, (compact_tot ? 18.0 : 12.0) * std::sqrt(mult));
                 if (run_warm_tot_lsu(conf_b, safety_w)) {
                     coord.claim_optimum(warm_tot_core_boosted ? "v3_cb_tot_opt" : "v3_warm_tot_opt",
                                         true, format_stats("v3_cb_tot").c_str());
@@ -3385,7 +3385,7 @@ int main(int argc, char** argv) {
             bool p_opt = false;
             w_engine.try_activate_exact_rem(dual_solver, dual_next_var, wcnf, coord, init_obj,
                                             init_lb_scaled, w_gcd, std::min<uint64_t>(w_cl_budget, upfront_tot_cap),
-                                            true, dual_halted_safely, stop_cb, p_opt);
+                                            true, dual_halted_safely, stop_cb, p_opt, false);
             if (p_opt) coord.claim_optimum("v3_w_fixed_opt", true, format_stats("v3_w_fixed").c_str());
         }
 
@@ -3411,7 +3411,7 @@ int main(int argc, char** argv) {
                 uint64_t dyn_w_cap = lns_done ? w_cl_budget : std::min<uint64_t>(w_cl_budget, upfront_tot_cap);
                 w_engine.try_activate_exact_rem(dual_solver, dual_next_var, wcnf, coord, init_obj,
                                                 init_lb_scaled, w_gcd, dyn_w_cap,
-                                                true, dual_halted_safely, stop_cb, p_opt);
+                                                true, dual_halted_safely, stop_cb, p_opt, lns_done);
                 if (p_opt) coord.claim_optimum("v3_w_fixed_opt", true, format_stats("v3_w_fixed").c_str());
             }
 
@@ -3424,7 +3424,7 @@ int main(int argc, char** argv) {
                 coord.has_model && !init_obj.empty(),
                 coord.has_model && !init_obj.empty() && !(w_tiny_exact && w_empty[W_POLOSAT] >= 1),
                 nuwls.eligible() && coord.has_model,
-                (!exact_bound_live || !w_exact_unary) && !w_engine.cur_bmo.active && coord.has_model && !init_obj.empty() && init_obj.size() <= 100000
+                !exact_bound_live && !w_engine.cur_bmo.active && coord.has_model && !init_obj.empty() && init_obj.size() <= 100000
             };
 
             int chosen = W_SAT_LSU;
