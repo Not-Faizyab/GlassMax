@@ -475,6 +475,7 @@ public:
     std::vector<std::pair<uint64_t, int>> exact_rem_lits;
     std::vector<int> exact_rem_obj_lits;
     int exact_lsu_step = 0;
+    int bmo_lsu_step = 0;
 
     size_t exact_rem_clauses() const {
         if (exact_mode == EXACT_TOT1) return exact_rem_tot1.clauses_added;
@@ -660,6 +661,7 @@ public:
                 if (!any_after) is_last_tier = true;
             }
 
+            int bmo_aux_beg = next_var;
             if (found_uniform) {
                 size_t cap = static_cast<size_t>(std::min<__uint128_t>(tlits.size(), cur_t_cost + 1));
                 uint64_t est = LazyTotalizer::estimate_clauses(raw_lits.size(), cap);
@@ -681,6 +683,9 @@ public:
                     bmo_exhausted = true;
                     return false;
                 }
+            }
+            if (next_var > bmo_aux_beg) {
+                CaDiCaL::GlassBox::set_optimistic_aux_phases(s, bmo_aux_beg, next_var - 1, true);
             }
 
             cur_bmo.active = true;
@@ -730,6 +735,9 @@ public:
         if (bmo_exhausted || !coord.has_model || coord.optimal_by_bounds()) return coord.optimal_by_bounds();
         auto t0 = std::chrono::steady_clock::now();
         uint64_t conf_start = CaDiCaL::GlassBox::conflicts(s);
+        if (bmo_lsu_step == 0) {
+            CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
+        }
 
         while (!stop_fn() && !coord.optimal_by_bounds() && elapsed_s(t0) < safety_wall) {
             int used = static_cast<int>(CaDiCaL::GlassBox::conflicts(s) - conf_start);
@@ -769,9 +777,14 @@ public:
                 bmo_locked_lb_sc += cur_bmo.fixed_lb_sc;
                 peeled_end = cur_bmo.end;
                 ++bmo_tiers_peeled;
+                bmo_lsu_step = 0;
                 bool was_last = cur_bmo.is_last;
                 cur_bmo.active = false;
-                if (was_last) return true;
+                if (was_last) {
+                    CaDiCaL::GlassBox::clear_forced_phases(s, wcnf.orig_vars);
+                    s.set("stabilizeonly", 0);
+                    return true;
+                }
                 continue;
             }
 
@@ -779,15 +792,29 @@ public:
             if (rem <= 0.03) break;
             auto term = make_term(rem);
 
+            bool use_torc = ((bmo_lsu_step & 1) == 0);
+            s.set("stabilizeonly", use_torc ? 1 : 0);
+            if (use_torc) {
+                if (torc_ctrl) torc_ctrl->on_new_incumbent(s, coord.ub, wcnf.orig_vars, cur_bmo.lits, coord.best_model, lit_sat);
+                CaDiCaL::GlassBox::apply_aperture_torc(s, tier_obj_lits, coord.best_model, wcnf.orig_vars);
+            } else {
+                CaDiCaL::GlassBox::clear_forced_phases(s, wcnf.orig_vars);
+            }
+
             int r = 0;
+            uint64_t chunk_confs = 0;
+            int chunk_lim = std::clamp(conf_budget_total - used, 400, 16000);
             if (cur_bmo.uniform) {
                 uint64_t target_k = static_cast<uint64_t>(t_cost - 1);
                 if (target_k >= cur_bmo.tot.root_size()) { bmo_exhausted = true; break; }
-                ScopedTorcPhases torc(s, tier_obj_lits);
+                std::unique_ptr<ScopedTorcPhases> torc;
+                if (use_torc) torc = std::make_unique<ScopedTorcPhases>(s, tier_obj_lits);
                 s.connect_terminator(term.get());
                 s.assume(cur_bmo.tot.at_most_lit(target_k));
-                s.limit("conflicts", std::max(400, conf_budget_total - used));
+                s.limit("conflicts", chunk_lim);
+                uint64_t c0 = CaDiCaL::GlassBox::conflicts(s);
                 r = s.solve();
+                chunk_confs = CaDiCaL::GlassBox::conflicts(s) - c0;
                 s.limit("conflicts", -1);
                 s.disconnect_terminator();
                 ++sat_calls;
@@ -795,11 +822,14 @@ public:
                 int act = next_var++;
                 cur_bmo.adder.add_leq(s, act, t_cost - 1);
                 {
-                    ScopedTorcPhases torc(s, tier_obj_lits);
+                    std::unique_ptr<ScopedTorcPhases> torc;
+                    if (use_torc) torc = std::make_unique<ScopedTorcPhases>(s, tier_obj_lits);
                     s.connect_terminator(term.get());
                     s.assume(act);
-                    s.limit("conflicts", std::max(400, conf_budget_total - used));
+                    s.limit("conflicts", chunk_lim);
+                    uint64_t c0 = CaDiCaL::GlassBox::conflicts(s);
                     r = s.solve();
+                    chunk_confs = CaDiCaL::GlassBox::conflicts(s) - c0;
                     s.limit("conflicts", -1);
                     s.disconnect_terminator();
                     ++sat_calls;
@@ -815,6 +845,7 @@ public:
                     CaDiCaL::GlassBox::update_torc_cons_from_solver(s);
                     on_improve();
                     CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
+                    bmo_lsu_step = 0;
                 } else {
                     // Should not happen under strict BMO, guard against stall
                     break;
@@ -825,13 +856,24 @@ public:
                 bmo_locked_lb_sc += cur_bmo.fixed_lb_sc + t_cost * static_cast<__uint128_t>(cur_bmo.tier_gcd);
                 peeled_end = cur_bmo.end;
                 ++bmo_tiers_peeled;
+                bmo_lsu_step = 0;
                 bool was_last = cur_bmo.is_last;
                 cur_bmo.active = false;
-                if (was_last) return true;  // All tiers peeled -> PROVEN GLOBAL OPTIMUM!
+                if (was_last) {
+                    CaDiCaL::GlassBox::clear_forced_phases(s, wcnf.orig_vars);
+                    s.set("stabilizeonly", 0);
+                    return true;  // All tiers peeled -> PROVEN GLOBAL OPTIMUM!
+                }
             } else {
-                break;  // Budget hit — pause tier cleanly, resume next slice!
+                if (chunk_confs >= 8000ULL) bmo_lsu_step ^= 1;
+                int used_now = static_cast<int>(CaDiCaL::GlassBox::conflicts(s) - conf_start);
+                if (used_now >= conf_budget_total || elapsed_s(t0) + 0.05 >= safety_wall || stop_fn()) {
+                    break;  // Budget hit — pause tier cleanly, resume next slice!
+                }
             }
         }
+        CaDiCaL::GlassBox::clear_forced_phases(s, wcnf.orig_vars);
+        s.set("stabilizeonly", 0);
         return coord.optimal_by_bounds();
     }
 
@@ -909,6 +951,7 @@ public:
 
         exact_mode = EXACT_NONE;
         exact_frontier_cl = 0;
+        const int rem_aux_beg = next_var;
 
         // 1) Uniform remainder -> exact LazyTotalizer
         if (distinct_ws.size() == 1) {
@@ -967,6 +1010,9 @@ public:
             if (est > max_cl_budget) return false;
             if (!exact_rem_adder.build(s, next_var, rem, max_cl_budget, stop_fn)) return false;
             exact_mode = EXACT_ADDER;
+        }
+        if (next_var > rem_aux_beg) {
+            CaDiCaL::GlassBox::set_optimistic_aux_phases(s, rem_aux_beg, next_var - 1, true);
         }
 
         exact_rem_active = true;
@@ -1086,6 +1132,7 @@ public:
         if (exact_lsu_step == 0) {
             CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
         }
+        s.set("stabilizeonly", 1);
         sync_exact_rem_bound(s, wcnf, coord, w_gcd);
 
         while (!stop_fn() && !coord.optimal_by_bounds() && elapsed_s(t0) < safety_wall) {
@@ -1093,7 +1140,11 @@ public:
             if (used >= conf_budget_total) break;
 
             __uint128_t K = 0;
-            if (!compute_exact_rem_K(wcnf, coord, w_gcd, K)) return true;
+            if (!compute_exact_rem_K(wcnf, coord, w_gcd, K)) {
+                CaDiCaL::GlassBox::clear_forced_phases(s, wcnf.orig_vars);
+                s.set("stabilizeonly", 0);
+                return true;
+            }
 
             double rem = safety_wall - elapsed_s(t0);
             if (rem <= 0.03) break;
@@ -1101,6 +1152,11 @@ public:
 
             bool use_torc = ((exact_lsu_step++ & 1) == 0);
             if (use_torc && torc_ctrl) torc_ctrl->on_new_incumbent(s, coord.ub, wcnf.orig_vars, exact_rem_lits, coord.best_model, [&](int b, const std::vector<int8_t>& m){ int v=std::abs(b); int8_t mv=(v<(int)m.size())?m[v]:0; return (b>0)?(mv==0):(mv==1); });
+            if (use_torc) {
+                CaDiCaL::GlassBox::apply_aperture_torc(s, exact_rem_obj_lits, coord.best_model, wcnf.orig_vars);
+            } else {
+                CaDiCaL::GlassBox::clear_forced_phases(s, wcnf.orig_vars);
+            }
             int r = 0;
             if (exact_rem_level0_committed) {
                 sync_exact_rem_bound(s, wcnf, coord, w_gcd);
@@ -1151,11 +1207,15 @@ public:
                     break;
                 }
             } else if (r == 20) {
+                CaDiCaL::GlassBox::clear_forced_phases(s, wcnf.orig_vars);
+                s.set("stabilizeonly", 0);
                 return true;  // PROVEN GLOBAL OPTIMUM!
             } else {
                 break;
             }
         }
+        CaDiCaL::GlassBox::clear_forced_phases(s, wcnf.orig_vars);
+        s.set("stabilizeonly", 0);
         return coord.optimal_by_bounds();
     }
 

@@ -626,6 +626,7 @@ struct NuWLSEngine {
             int v = unass[u_ptr++];
             assign_var(v, static_cast<int8_t>(rng() & 1ULL));
         }
+        if (stopped()) return;
 
         for (int v = 1; v <= n; ++v) val[v] = (dval[v] >= 0) ? dval[v] : 0;
         rebuild_eval_keeping_weights();
@@ -686,14 +687,10 @@ struct NuWLSEngine {
                 decimation_fill(nullptr);
                 if (unsat_h.empty()) {
                     if (coord.try_model(val)) record_elite(coord.ub, coord.best_model);
-                    if (coord.has_model && static_cast<int>(coord.best_model.size()) > n && cur_cost >= coord.ub) {
-                        need_sync_later = true;
-                    }
-                } else if (coord.has_model && static_cast<int>(coord.best_model.size()) > n) {
-                    val = coord.best_model;
-                    for (int v = 1; v <= n; ++v)
-                        if (unit_fixed[v] != 0) val[v] = (unit_fixed[v] > 0) ? 1 : 0;
-                    rebuild_eval_keeping_weights();
+                }
+                if (coord.has_model && static_cast<int>(coord.best_model.size()) > n &&
+                    (!unsat_h.empty() || cur_cost >= coord.ub)) {
+                    need_sync_later = true;
                 }
             } else if (coord.has_model && static_cast<int>(coord.best_model.size()) > n) {
                 val = coord.best_model;
@@ -713,12 +710,9 @@ struct NuWLSEngine {
             std::fill(h_w.begin(), h_w.end(), 1.0);
             s_mult = is_weighted ? 0.0 : 1.0;
             decimation_fill(nullptr);
-            if (!unsat_h.empty() && coord.has_model && static_cast<int>(coord.best_model.size()) > n) {
-                val = coord.best_model;
-                for (int v = 1; v <= n; ++v)
-                    if (unit_fixed[v] != 0) val[v] = (unit_fixed[v] > 0) ? 1 : 0;
-                rebuild_eval_keeping_weights();
-            } else if (unsat_h.empty() && coord.has_model && static_cast<int>(coord.best_model.size()) > n && cur_cost >= coord.ub) {
+            if (unsat_h.empty() && coord.try_model(val)) record_elite(coord.ub, coord.best_model);
+            if (coord.has_model && static_cast<int>(coord.best_model.size()) > n &&
+                (!unsat_h.empty() || cur_cost >= coord.ub)) {
                 need_sync_later = true;
             }
             if (coord.has_model) last_seen_ub = coord.ub;

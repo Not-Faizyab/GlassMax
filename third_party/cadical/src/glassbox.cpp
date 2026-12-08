@@ -155,6 +155,89 @@ void GlassBox::set_torc_enabled(Solver& s, bool enabled) {
     s.internal->torc_enabled = enabled;
 }
 
+void GlassBox::set_torc_force_targets(Solver& s, bool force) {
+    s.internal->torc_force_targets = force;
+}
+
+void GlassBox::set_optimistic_aux_phases(Solver& s, int var_beg, int var_end, bool also_opt) {
+    External* ext = s.external;
+    Internal* in = s.internal;
+    const int saved_sz = static_cast<int>(in->phases.saved.size());
+    const int opt_sz = static_cast<int>(in->phases.opt.size());
+    const int tgt_sz = static_cast<int>(in->phases.target.size());
+    const int best_sz = static_cast<int>(in->phases.best.size());
+    for (int v = var_beg; v <= var_end; ++v) {
+        int ilit = lookup_live_ilit(ext, in, v);
+        if (!ilit) continue;
+        int idx = std::abs(ilit);
+        signed char neg_ph = (ilit > 0) ? static_cast<signed char>(-1) : static_cast<signed char>(1);
+        if (idx > 0 && idx < saved_sz) in->phases.saved[idx] = neg_ph;
+        if (idx > 0 && idx < tgt_sz) in->phases.target[idx] = neg_ph;
+        if (idx > 0 && idx < best_sz) in->phases.best[idx] = neg_ph;
+        if (also_opt && idx > 0 && idx < opt_sz) in->phases.opt[idx] = neg_ph;
+    }
+}
+
+void GlassBox::reset_target_phases(Solver& s) {
+    s.internal->target_assigned = 0;
+    s.internal->best_assigned = 0;
+}
+
+void GlassBox::seed_nontarget_saved_phases(Solver& s, const std::vector<int8_t>& model, int orig_vars) {
+    External* ext = s.external;
+    Internal* in = s.internal;
+    const int lim = std::min<int>(orig_vars, static_cast<int>(model.size()) - 1);
+    const int saved_sz = static_cast<int>(in->phases.saved.size());
+    const int opt_sz = static_cast<int>(in->phases.opt.size());
+    for (int v = 1; v <= lim; ++v) {
+        int ilit = lookup_live_ilit(ext, in, v);
+        if (!ilit) continue;
+        int idx = std::abs(ilit);
+        if (idx <= 0 || idx >= saved_sz) continue;
+        if (idx < opt_sz && in->phases.opt[idx]) continue;
+        int8_t want = (model[v] == 1) ? 1 : -1;
+        in->phases.saved[idx] = (ilit > 0) ? want : static_cast<int8_t>(-want);
+    }
+}
+
+void GlassBox::apply_aperture_torc(Solver& s, const std::vector<int>& obj_lits,
+                                   const std::vector<int8_t>& model, int orig_vars) {
+    External* ext = s.external;
+    Internal* in = s.internal;
+    const int forced_sz = static_cast<int>(in->phases.forced.size());
+    const int lim = std::min<int>(orig_vars, static_cast<int>(model.size()) - 1);
+    // 1) Fix non-target (conservative) polarities to incumbent model
+    for (int v = 1; v <= lim; ++v) {
+        int ilit = lookup_live_ilit(ext, in, v);
+        if (!ilit) continue;
+        int idx = std::abs(ilit);
+        if (idx <= 0 || idx >= forced_sz) continue;
+        signed char want = (model[v] == 1) ? static_cast<signed char>(1) : static_cast<signed char>(-1);
+        in->phases.forced[idx] = (ilit > 0) ? want : static_cast<signed char>(-want);
+    }
+    // 2) Override all target literals to optimistic (-b -> 0 penalty)
+    for (int elit : obj_lits) {
+        int ilit = lookup_live_ilit(ext, in, elit);
+        if (!ilit) continue;
+        int idx = std::abs(ilit);
+        if (idx <= 0 || idx >= forced_sz) continue;
+        in->phases.forced[idx] = (ilit > 0) ? static_cast<signed char>(-1) : static_cast<signed char>(1);
+    }
+}
+
+void GlassBox::clear_forced_phases(Solver& s, int max_var) {
+    External* ext = s.external;
+    Internal* in = s.internal;
+    const int forced_sz = static_cast<int>(in->phases.forced.size());
+    const int lim = std::min<int>(max_var, ext->max_var);
+    for (int v = 1; v <= lim; ++v) {
+        int ilit = lookup_live_ilit(ext, in, v);
+        if (!ilit) continue;
+        int idx = std::abs(ilit);
+        if (idx > 0 && idx < forced_sz) in->phases.forced[idx] = 0;
+    }
+}
+
 void GlassBox::update_torc_cons_from_solver(Solver& s) {
     Internal* in = s.internal;
     const size_t sz = std::min(in->phases.cons.size(), in->phases.saved.size());

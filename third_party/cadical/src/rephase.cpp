@@ -97,12 +97,10 @@ char Internal::rephase_best () {
 char Internal::rephase_cons () {
   stats.rephased_best++;
   PHASE ("rephase", stats.rephased,
-         "overwriting saved phases by TORC (opt targets + conservative rest)");
+         "overwriting saved phases by TORC (opt targets only, live rest)");
   signed char val;
   for (auto idx : vars) {
     if ((val = phases.opt[idx]))
-      phases.saved[idx] = val;
-    else if ((val = phases.cons[idx]))
       phases.saved[idx] = val;
   }
   return 'C';

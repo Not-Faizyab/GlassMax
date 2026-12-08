@@ -67,7 +67,7 @@ inline bool ends_with(const std::string& s, const std::string& suffix) {
            s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-inline WCNF parse_wcnf(const std::string& path) {
+inline WCNF parse_wcnf(const std::string& path, bool (*stop_fn)() = nullptr) {
     FILE* fp = nullptr;
     bool is_pipe = false;
 
@@ -99,8 +99,10 @@ inline WCNF parse_wcnf(const std::string& path) {
     size_t cap = 0;
     ssize_t len = 0;
     std::vector<int> lits;
+    size_t line_cnt = 0;
 
     while ((len = getline(&line_buf, &cap, fp)) != -1) {
+        if (stop_fn && (++line_cnt & 16383U) == 0 && stop_fn()) break;
         const char* p = line_buf;
         while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
         if (*p == '\0' || *p == 'c') continue;

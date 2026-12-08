@@ -182,7 +182,11 @@ bool Internal::decompose_round () {
       assert (work.empty ());
       assert (scc.empty ());
       work.push_back (root);
+      uint64_t dfs_steps = 0;
       while (!unsat && !work.empty ()) {
+        if ((++dfs_steps & 4095ULL) == 0 && terminated_asynchronously ()) {
+          return false;
+        }
         int parent = work.back ();
         DFS &parent_dfs = dfs[vlit (parent)];
         if (parent_dfs.min == TRAVERSED) { // skip traversed
