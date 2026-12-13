@@ -927,20 +927,18 @@ public:
 
         for (auto& kv : rem) kv.first /= g;
 
-        __uint128_t step = static_cast<__uint128_t>(w_gcd) * static_cast<__uint128_t>(g);
-        __uint128_t rem_units = (static_cast<__uint128_t>(coord.ub) - base_real) / step;
-        if (rem_units == 0) {
-            out_proven_opt = true;
-            return false;
-        }
-        uint64_t cap_u64 = (rem_units > 1000000ULL) ? 1000000ULL : static_cast<uint64_t>(rem_units);
+        const __uint128_t step = static_cast<__uint128_t>(w_gcd) * g;
+        const __uint128_t initial_K = (coord.ub - base_real - 1) / step;
+        // Each class needs its first forbidden count, even for very large weights.
+        // Later bounds only tighten, so this also covers every subsequent frontier.
+        auto class_cap = [initial_K](size_t count, uint64_t weight) {
+            return static_cast<size_t>(std::min<__uint128_t>(count, initial_K / weight + 1));
+        };
 
         // Inspect distinct weight structure for Wave 3 cardinality / GTE routing
         std::vector<uint64_t> distinct_ws;
         distinct_ws.reserve(32);
-        uint64_t max_rem_w = 0;
         for (const auto& [w, b] : rem) {
-            if (w > max_rem_w) max_rem_w = w;
             if (distinct_ws.size() <= 24) {
                 if (std::find(distinct_ws.begin(), distinct_ws.end(), w) == distinct_ws.end()) {
                     distinct_ws.push_back(w);
@@ -956,7 +954,7 @@ public:
         // 1) Uniform remainder -> exact LazyTotalizer
         if (distinct_ws.size() == 1) {
             uint64_t w0 = distinct_ws[0];
-            size_t tot_cap = static_cast<size_t>(std::min<uint64_t>(rem.size(), cap_u64 / w0 + 1ULL));
+            size_t tot_cap = class_cap(rem.size(), w0);
             uint64_t est_tot = LazyTotalizer::estimate_clauses(rem.size(), tot_cap);
             if (est_tot <= max_cl_budget) {
                 std::vector<int> raw;
@@ -977,8 +975,8 @@ public:
                 if (w == w1) l1.push_back(b);
                 else l2.push_back(b);
             }
-            size_t c1 = static_cast<size_t>(std::min<uint64_t>(l1.size(), cap_u64 / w1 + 1ULL));
-            size_t c2 = static_cast<size_t>(std::min<uint64_t>(l2.size(), cap_u64 / w2 + 1ULL));
+            size_t c1 = class_cap(l1.size(), w1);
+            size_t c2 = class_cap(l2.size(), w2);
             uint64_t est12 = LazyTotalizer::estimate_clauses(l1.size(), c1) +
                              LazyTotalizer::estimate_clauses(l2.size(), c2) + c1 + 4ULL;
             if (!l1.empty() && !l2.empty() && est12 <= max_cl_budget &&
@@ -991,20 +989,20 @@ public:
         }
 
         // 3) Small distinct weights / small gap -> dry-run exact ClassTot + Order-Pruned GTE (solver clause headroom!)
-        if (exact_mode == EXACT_NONE && distinct_ws.size() <= 24 && cap_u64 <= 4096ULL && rem.size() <= 4000) {
+        const bool gte_eligible = distinct_ws.size() <= 24 && initial_K < 4096 && rem.size() <= 4000;
+        if (exact_mode == EXACT_NONE && gte_eligible) {
             uint64_t formula_cl = static_cast<uint64_t>(wcnf.num_hard() + wcnf.soft_clauses.size());
             uint64_t headroom = (formula_cl < 1800000ULL) ? (1800000ULL - formula_cl) : 250000ULL;
             uint64_t gte_budget = allow_gte_full
                 ? std::max<uint64_t>(max_cl_budget, headroom)
                 : std::min<uint64_t>(max_cl_budget, std::max<uint64_t>(60000ULL, formula_cl * 2ULL));
-            if (exact_rem_gte.build(s, next_var, rem, cap_u64, gte_budget, stop_fn)) {
+            if (exact_rem_gte.build(s, next_var, rem, static_cast<uint64_t>(initial_K + 1), gte_budget, stop_fn)) {
                 exact_mode = EXACT_GTE;
             }
         }
 
         // 4) General fallback -> balanced CompactWeightedAdder (never lock upfront when GTE-eligible!)
         if (exact_mode == EXACT_NONE) {
-            bool gte_eligible = (distinct_ws.size() <= 24 && rem.size() <= 4000 && cap_u64 <= 4096ULL);
             if (!allow_adder_fallback && gte_eligible) return false;
             uint64_t est = CompactWeightedAdder::estimate_clauses(rem);
             if (est > max_cl_budget) return false;
@@ -1042,31 +1040,28 @@ public:
                 s.add(0);
             }
         } else if (exact_mode == EXACT_FRONTIER2) {
-            uint64_t k64 = (K > 1000000000ULL) ? 1000000000ULL : static_cast<uint64_t>(K);
-            uint64_t a_forbid = k64 / exact_w1 + 1ULL;
-            if (a_forbid >= 1ULL && a_forbid <= exact_rem_tot1.root_size()) {
+            // root_out[i] means at least i+1 penalties. Keep the cost bound
+            // exact and narrow only indices known to fit their output vectors.
+            const auto& left = exact_rem_tot1.root_out;
+            const auto& right = exact_rem_tot2.root_out;
+            const __uint128_t a_limit = K / exact_w1;
+            if (a_limit < left.size()) {
                 if (act != 0) s.add(-act);
-                s.add(-exact_rem_tot1.root_out[a_forbid - 1]);
+                s.add(-left[static_cast<size_t>(a_limit)]);
                 s.add(0);
                 ++exact_frontier_cl;
             }
-            uint64_t b_forbid = k64 / exact_w2 + 1ULL;
-            if (b_forbid >= 1ULL && b_forbid <= exact_rem_tot2.root_size()) {
+            // For each attainable left count a, forbid the first right count
+            // with a*w1 + b*w2 > K. At a=0 this is a right-only bound.
+            const size_t max_a = static_cast<size_t>(std::min<__uint128_t>(left.size(), a_limit));
+            for (size_t a = 0; a <= max_a; ++a) {
+                const __uint128_t b_limit = (K - static_cast<__uint128_t>(a) * exact_w1) / exact_w2;
+                if (b_limit >= right.size()) continue;
                 if (act != 0) s.add(-act);
-                s.add(-exact_rem_tot2.root_out[b_forbid - 1]);
+                if (a > 0) s.add(-left[a - 1]);
+                s.add(-right[static_cast<size_t>(b_limit)]);
                 s.add(0);
                 ++exact_frontier_cl;
-            }
-            uint64_t max_a = std::min<uint64_t>(exact_rem_tot1.root_size(), k64 / exact_w1);
-            for (uint64_t a = 1; a <= max_a; ++a) {
-                uint64_t bf = (k64 - exact_w1 * a) / exact_w2 + 1ULL;
-                if (bf >= 1ULL && bf <= exact_rem_tot2.root_size()) {
-                    if (act != 0) s.add(-act);
-                    s.add(-exact_rem_tot1.root_out[a - 1]);
-                    s.add(-exact_rem_tot2.root_out[bf - 1]);
-                    s.add(0);
-                    ++exact_frontier_cl;
-                }
             }
         } else if (exact_mode == EXACT_GTE) {
             exact_rem_gte.add_leq(s, act, K);
@@ -1086,10 +1081,8 @@ public:
                                 exact_rem_base_lb_sc * static_cast<__uint128_t>(w_gcd);
         if (static_cast<__uint128_t>(coord.ub) <= base_real) return false;
         __uint128_t step = static_cast<__uint128_t>(w_gcd) * static_cast<__uint128_t>(exact_rem_gcd);
-        __uint128_t diff = static_cast<__uint128_t>(coord.ub) - base_real;
-        __uint128_t rem_units = diff / step;
-        if (rem_units == 0) return false;
-        out_K = rem_units - 1;
+        // base_real + step * sum < ub, including gaps not divisible by step.
+        out_K = (coord.ub - base_real - 1) / step;
         return true;
     }
 
