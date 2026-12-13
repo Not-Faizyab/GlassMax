@@ -6,3 +6,11 @@ bench/out_*/
 glassmax
 glassmax_dbg
 __pycache__/
+
+# Local workspace instructions and notes
+[Aa][Gg][Ee][Nn][Tt][Ss].[Mm][Dd]
+[Ss][Tt][Aa][Tt][Ee].[Mm][Dd]
+[Hh][Aa][Nn][Dd][Oo][Ff][Ff].[Mm][Dd]
+GlassMax-Hydrogen-High.md
+.agent/
+.agents/
