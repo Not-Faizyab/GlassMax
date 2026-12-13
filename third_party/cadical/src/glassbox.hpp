@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace CaDiCaL {
@@ -12,9 +13,19 @@ enum class GlassPhase {
     CORE_EXTRACT
 };
 
+struct ForcedPhaseSnapshot {
+    std::vector<std::pair<int, signed char>> prev;
+};
+
 struct GlassBox {
     static void configure_maxsat(Solver& s, bool allow_init_elim);
     static void set_phase(Solver& s, GlassPhase phase);
+    static void set_stabilize_only(Solver& s, bool on);
+    static bool is_stable(const Solver& s);
+    static void set_chrono(Solver& s, bool on);
+    static void set_phase_option(Solver& s, int phase_val);
+    static void set_search_inproc(Solver& s, bool lucky, bool walk, bool elim, bool probe, bool vivify);
+    static void disable_heavy_inproc(Solver& s);
     static int trail_size(const Solver& s);
     static void set_saved_objective_phases(Solver& s, const std::vector<int>& obj_lits);
     static void bias_objective_variables(Solver& s, const std::vector<int>& obj_lits,
@@ -32,7 +43,11 @@ struct GlassBox {
     static void seed_nontarget_saved_phases(Solver& s, const std::vector<int8_t>& model, int orig_vars);
     static void apply_aperture_torc(Solver& s, const std::vector<int>& obj_lits,
                                     const std::vector<int8_t>& model, int orig_vars);
-    static void clear_forced_phases(Solver& s, int max_var);
+    static void push_aperture_torc(Solver& s, const std::vector<int>& obj_lits,
+                                   const std::vector<int8_t>& model, int orig_vars,
+                                   ForcedPhaseSnapshot& snap);
+    static void pop_forced_phases(Solver& s, ForcedPhaseSnapshot& snap);
+    static void clear_forced_phases(Solver& s, int max_var = 0);
     static void update_torc_cons_from_solver(Solver& s);
     static void update_torc_cons_from_model(Solver& s, const std::vector<int8_t>& model, int orig_vars);
     static void prepare_torc_call(Solver& s, uint64_t c_strict);

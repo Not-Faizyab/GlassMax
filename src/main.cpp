@@ -14,6 +14,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <sys/resource.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -62,6 +63,54 @@ static bool g_strict_mode = false;
 static std::string g_snap_buf[2];
 static std::atomic<int> g_snap_active{-1};
 static std::atomic<int> g_stdout_exiting{0};
+static std::atomic<uint32_t> g_ram_tick{0};
+
+struct TelemetryStats {
+    bool enabled = false;
+    double t_parse = 0.0;
+    double t_prep = 0.0;
+    double t_init_sat = 0.0;
+    double t_dual = 0.0;
+    double t_s2 = 0.0;
+    double t_loop = 0.0;
+    double t_verify = 0.0;
+    uint64_t verify_calls = 0;
+    uint64_t verify_feas = 0;
+    uint64_t verify_imp = 0;
+    uint64_t enc_refusals = 0;
+    uint64_t arm_calls[5] = {};
+    uint64_t arm_imp[5] = {};
+    double arm_sec[5] = {};
+
+    static size_t peak_rss_mb() {
+        struct rusage ru{};
+        if (::getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+            return static_cast<size_t>(ru.ru_maxrss) / 1024ULL;
+        }
+        return glassmax::current_rss_mb();
+    }
+
+    void dump() const {
+        if (!enabled) return;
+        std::fprintf(stderr,
+            "c telemetry parse=%.3f prep=%.3f init=%.3f dual=%.3f s2=%.3f loop=%.3f ver=%.3f "
+            "vcalls=%llu vfeas=%llu vimp=%llu encref=%llu peak_rss=%zuM cur_rss=%zuM "
+            "arms=[%llu/%llu:%.2f,%llu/%llu:%.2f,%llu/%llu:%.2f,%llu/%llu:%.2f,%llu/%llu:%.2f]\n",
+            t_parse, t_prep, t_init_sat, t_dual, t_s2, t_loop, t_verify,
+            static_cast<unsigned long long>(verify_calls),
+            static_cast<unsigned long long>(verify_feas),
+            static_cast<unsigned long long>(verify_imp),
+            static_cast<unsigned long long>(enc_refusals),
+            peak_rss_mb(), glassmax::current_rss_mb(),
+            static_cast<unsigned long long>(arm_imp[0]), static_cast<unsigned long long>(arm_calls[0]), arm_sec[0],
+            static_cast<unsigned long long>(arm_imp[1]), static_cast<unsigned long long>(arm_calls[1]), arm_sec[1],
+            static_cast<unsigned long long>(arm_imp[2]), static_cast<unsigned long long>(arm_calls[2]), arm_sec[2],
+            static_cast<unsigned long long>(arm_imp[3]), static_cast<unsigned long long>(arm_calls[3]), arm_sec[3],
+            static_cast<unsigned long long>(arm_imp[4]), static_cast<unsigned long long>(arm_calls[4]), arm_sec[4]);
+        std::fflush(stderr);
+    }
+};
+static TelemetryStats g_telemetry;
 
 static void handle_stop_signal(int) {
     g_stop_requested = 1;
@@ -102,6 +151,19 @@ static inline bool should_stop() {
     if (g_has_global_deadline && std::chrono::steady_clock::now() >= g_global_deadline) {
         g_stop_requested = 1;
         return true;
+    }
+    if (g_snap_active.load(std::memory_order_relaxed) >= 0 &&
+        (g_ram_tick.fetch_add(1, std::memory_order_relaxed) & 2047U) == 0U) {
+        const size_t rss = glassmax::current_rss_mb();
+        if (rss >= 1024ULL) {
+            size_t total_mb = 0, avail_mb = 0;
+            glassmax::system_ram_mb(total_mb, avail_mb);
+            if ((avail_mb > 0 && avail_mb < 384ULL) ||
+                (total_mb > 0 && rss > (total_mb * 56ULL) / 100ULL)) {
+                g_stop_requested = 1;
+                return true;
+            }
+        }
     }
     return false;
 }
@@ -186,18 +248,6 @@ static void print_status_and_model(const char* status_line, const std::vector<in
     write_all_stdout(out.data(), out.size());
 }
 
-static void print_model(const std::vector<int8_t>& model, int orig_vars) {
-    std::fflush(stdout);
-    std::string out;
-    out.reserve(static_cast<size_t>(orig_vars) + 4);
-    out += "v ";
-    for (int v = 1; v <= orig_vars; ++v) {
-        out.push_back((v < static_cast<int>(model.size()) && model[v] == 1) ? '1' : '0');
-    }
-    out.push_back('\n');
-    write_all_stdout(out.data(), out.size());
-}
-
 // Trusted Fail-Closed Coordinator (Invariants I1, I3, I7, I9)
 struct DualCore {
     std::vector<int> lits;  // All in init_obj (U-valid cores!)
@@ -208,12 +258,13 @@ struct Coordinator {
     const WCNF& wcnf;
     uint64_t w_gcd = 1;
     bool has_model = false;
-    uint64_t ub = std::numeric_limits<uint64_t>::max();
+    __uint128_t ub = 0;
     std::vector<int8_t> best_model;
-    uint64_t oll_lb_scaled = 0;       // Exact OLL reformulation offset (I4 only!)
-    bool oll_lb_valid = true;         // Poisoned to false if I4 guard ever trips
-    uint64_t dual_orig_lb_scaled = 0; // Independent dual-ascent lower bound (I7 only!)
+    __uint128_t oll_lb_scaled = 0;       // Exact OLL reformulation offset (I4 only!)
+    bool oll_lb_valid = true;            // Poisoned to false if I4 guard ever trips
+    __uint128_t dual_orig_lb_scaled = 0; // Independent dual-ascent lower bound (I7 only!)
     std::vector<DualCore> dual_cores;
+    const WCNF* audit_wcnf = nullptr;
 
     Coordinator(const WCNF& w, uint64_t gcd) : wcnf(w), w_gcd(gcd) {
         g_snap_active.store(-1, std::memory_order_relaxed);
@@ -222,14 +273,13 @@ struct Coordinator {
         g_snap_buf[1].reserve(cap);
     }
 
-    uint64_t best_lb_scaled() const {
-        uint64_t o_lb = oll_lb_valid ? oll_lb_scaled : 0ULL;
-        return std::max<uint64_t>(o_lb, dual_orig_lb_scaled);
+    __uint128_t best_lb_scaled() const {
+        __uint128_t o_lb = oll_lb_valid ? oll_lb_scaled : 0;
+        return std::max<__uint128_t>(o_lb, dual_orig_lb_scaled);
     }
 
     __uint128_t real_lb_128() const {
-        return static_cast<__uint128_t>(wcnf.base_cost) +
-               static_cast<__uint128_t>(best_lb_scaled()) * static_cast<__uint128_t>(w_gcd);
+        return wcnf.base_cost + best_lb_scaled() * static_cast<__uint128_t>(w_gcd);
     }
 
     uint64_t real_lb_clamped() const {
@@ -239,87 +289,147 @@ struct Coordinator {
                    : static_cast<uint64_t>(v);
     }
 
+    bool lb_overshoot() const {
+        return has_model && real_lb_128() > ub;
+    }
+
     bool optimal_by_bounds() const {
-        return has_model && real_lb_128() >= static_cast<__uint128_t>(ub);
+        return has_model && real_lb_128() == ub;
     }
 
     uint64_t gap_real() const {
         if (!has_model) return std::numeric_limits<uint64_t>::max();
         __uint128_t lb128 = real_lb_128();
-        if (lb128 >= static_cast<__uint128_t>(ub)) return 0;
-        return static_cast<uint64_t>(static_cast<__uint128_t>(ub) - lb128);
+        if (lb128 >= ub) return 0;
+        __uint128_t diff = ub - lb128;
+        return (diff > std::numeric_limits<uint64_t>::max())
+                   ? std::numeric_limits<uint64_t>::max()
+                   : static_cast<uint64_t>(diff);
     }
 
     // Strict OLL-only gap for hardening and Loandra residual Totalizer (I4)
     uint64_t oll_gap_scaled() const {
         if (!has_model || !oll_lb_valid) return std::numeric_limits<uint64_t>::max();
-        __uint128_t o_lb128 = static_cast<__uint128_t>(wcnf.base_cost) +
-                              static_cast<__uint128_t>(oll_lb_scaled) * static_cast<__uint128_t>(w_gcd);
-        if (o_lb128 >= static_cast<__uint128_t>(ub)) return 0;
-        return static_cast<uint64_t>((static_cast<__uint128_t>(ub) - o_lb128) / w_gcd);
+        __uint128_t o_lb128 = wcnf.base_cost + oll_lb_scaled * static_cast<__uint128_t>(w_gcd);
+        if (o_lb128 >= ub) return 0;
+        __uint128_t g = (ub - o_lb128) / static_cast<__uint128_t>(w_gcd);
+        return (g > std::numeric_limits<uint64_t>::max())
+                   ? std::numeric_limits<uint64_t>::max()
+                   : static_cast<uint64_t>(g);
     }
 
     // Clean MSE Anytime termination path (prints verified incumbent v-line on SIGTERM/SIGINT/timeout)
     [[noreturn]] void emit_anytime_and_exit() const {
-        ::alarm(0);
         if (g_stdout_exiting.exchange(1, std::memory_order_acq_rel) != 0) {
             for (;;) ::pause();
         }
+        ::alarm(0);
+        g_active_solver.store(nullptr, std::memory_order_release);
+        g_telemetry.dump();
+        std::fflush(stdout);
         if (has_model && !best_model.empty()) {
-            bool ok = true;
-            if (wcnf.hard_lits.size() <= 2000000ULL) {
-                uint64_t verified = 0;
-                ok = wcnf.verify_and_eval(best_model, verified) && verified == ub;
-            }
-            if (ok) {
-                print_status_and_model("s SATISFIABLE", best_model, wcnf.orig_vars);
+            int idx = g_snap_active.load(std::memory_order_acquire);
+            if (idx == 0 || idx == 1) {
+                write_all_stdout(g_snap_buf[idx].data(), g_snap_buf[idx].size());
                 std::_Exit(0);
             }
+            print_status_and_model("s SATISFIABLE", best_model, wcnf.orig_vars);
+            std::_Exit(0);
         }
         static const char kUnknown[] = "s UNKNOWN\n";
-        std::fflush(stdout);
         write_all_stdout(kUnknown, sizeof(kUnknown) - 1);
         std::_Exit(0);
     }
 
-    const WCNF* audit_wcnf = nullptr;
-
     // Invariant I1: sole authority that verifies on untouched WCNF and lowers ub
-    bool try_model(std::vector<int8_t> m, uint64_t* out_cost = nullptr) {
-        uint64_t cost = 0;
-        if (!wcnf.verify_and_eval(m, cost)) return false;
+    template <typename Vec>
+    bool try_model_core(Vec&& m, __uint128_t* out_cost = nullptr, bool* out_feas = nullptr) {
+        if (out_feas) *out_feas = false;
+        std::chrono::steady_clock::time_point vt0;
+        if (g_telemetry.enabled) {
+            ++g_telemetry.verify_calls;
+            vt0 = std::chrono::steady_clock::now();
+        }
+        __uint128_t cost = 0;
+        bool ok_v = wcnf.verify_and_eval(m, cost);
+        if (!ok_v) {
+            if (g_telemetry.enabled) g_telemetry.t_verify += elapsed_sec(vt0);
+            return false;
+        }
         if (audit_wcnf != nullptr) {
-            uint64_t orig_cost = 0;
-            if (!audit_wcnf->verify_and_eval(m, orig_cost)) return false;
+            __uint128_t orig_cost = 0;
+            if (!audit_wcnf->verify_and_eval(m, orig_cost)) {
+                if (g_telemetry.enabled) g_telemetry.t_verify += elapsed_sec(vt0);
+                return false;
+            }
             if (g_strict_mode && orig_cost != cost) {
-                std::fprintf(stderr, "FATAL [PREP]: prep_cost=%llu != orig_cost=%llu\n",
-                             static_cast<unsigned long long>(cost), static_cast<unsigned long long>(orig_cost));
+                std::fprintf(stderr, "FATAL [PREP]: prep_cost=%s != orig_cost=%s\n",
+                             glassmax::u128_to_str(cost).c_str(),
+                             glassmax::u128_to_str(orig_cost).c_str());
                 std::exit(2);
             }
             cost = orig_cost;
         }
+        if (g_telemetry.enabled) {
+            ++g_telemetry.verify_feas;
+            g_telemetry.t_verify += elapsed_sec(vt0);
+        }
+        if (out_feas) *out_feas = true;
         if (out_cost) *out_cost = cost;
         if (!has_model || cost < ub) {
+            if (g_telemetry.enabled) ++g_telemetry.verify_imp;
             ub = cost;
-            best_model = std::move(m);
+            best_model = std::forward<Vec>(m);
             has_model = true;
-            std::printf("o %llu\n", static_cast<unsigned long long>(ub));
-            std::fflush(stdout);
-            if (!g_stop_requested) {
-                int next = (g_snap_active.load(std::memory_order_relaxed) == 0) ? 1 : 0;
-                std::string& dst = g_snap_buf[next];
-                dst.clear();
-                dst.append("s SATISFIABLE\nv ");
-                for (int v = 1; v <= wcnf.orig_vars; ++v) {
-                    dst.push_back((v < static_cast<int>(best_model.size()) && best_model[v] == 1) ? '1' : '0');
-                }
-                dst.push_back('\n');
-                std::atomic_signal_fence(std::memory_order_release);
-                g_snap_active.store(next, std::memory_order_release);
+            if (lb_overshoot()) {
+                std::fprintf(stderr, "FATAL [I3]: LB overshoot detected in try_model (lb=%s > ub=%s)!\n",
+                             glassmax::u128_to_str(real_lb_128()).c_str(),
+                             glassmax::u128_to_str(ub).c_str());
+#ifndef NDEBUG
+                std::exit(2);
+#endif
+                if (g_strict_mode) std::exit(2);
+                oll_lb_valid = false;
+                dual_orig_lb_scaled = 0;
             }
+            // Publish atomic emergency snapshot BEFORE writing o-line so alarm/SIGTERM never prints older model!
+            int next = (g_snap_active.load(std::memory_order_relaxed) == 0) ? 1 : 0;
+            std::string& dst = g_snap_buf[next];
+            dst.clear();
+            dst.append("s SATISFIABLE\nv ");
+            for (int v = 1; v <= wcnf.orig_vars; ++v) {
+                dst.push_back((v < static_cast<int>(best_model.size()) && best_model[v] == 1) ? '1' : '0');
+            }
+            dst.push_back('\n');
+            std::atomic_signal_fence(std::memory_order_release);
+            g_snap_active.store(next, std::memory_order_release);
+            if (g_stdout_exiting.load(std::memory_order_acquire) != 0) {
+                for (;;) ::pause();
+            }
+            std::string oline = "o " + glassmax::u128_to_str(ub) + "\n";
+            write_all_stdout(oline.data(), oline.size());
             return true;
         }
         return false;
+    }
+
+    bool try_model(const std::vector<int8_t>& m, __uint128_t* out_cost = nullptr, bool* out_feas = nullptr) {
+        return try_model_core(m, out_cost, out_feas);
+    }
+    bool try_model(std::vector<int8_t>&& m, __uint128_t* out_cost = nullptr, bool* out_feas = nullptr) {
+        return try_model_core(std::move(m), out_cost, out_feas);
+    }
+    bool try_model(const std::vector<int8_t>& m, uint64_t* out_cost) {
+        __uint128_t c = 0;
+        bool res = try_model_core(m, &c, nullptr);
+        if (out_cost) *out_cost = (c > std::numeric_limits<uint64_t>::max()) ? std::numeric_limits<uint64_t>::max() : static_cast<uint64_t>(c);
+        return res;
+    }
+    bool try_model(std::vector<int8_t>&& m, uint64_t* out_cost) {
+        __uint128_t c = 0;
+        bool res = try_model_core(std::move(m), &c, nullptr);
+        if (out_cost) *out_cost = (c > std::numeric_limits<uint64_t>::max()) ? std::numeric_limits<uint64_t>::max() : static_cast<uint64_t>(c);
+        return res;
     }
 
     // Invariant I3: fail-closed OPTIMUM FOUND certification
@@ -330,28 +440,49 @@ struct Coordinator {
             std::fprintf(stderr, "FATAL [I3]: OPTIMUM claimed without verified incumbent!\n");
             std::exit(2);
         }
-        uint64_t verified = 0;
-        if (!wcnf.verify_and_eval(best_model, verified) || verified != ub) {
+        const WCNF& chk = audit_wcnf ? *audit_wcnf : wcnf;
+        __uint128_t verified = 0;
+        if (!chk.verify_and_eval(best_model, verified) || verified != ub) {
             std::fprintf(stderr, "FATAL [I1]: Incumbent verification failed at claim_optimum!\n");
             std::exit(2);
         }
-        if (!optimal_by_bounds() && !primal_unsat_proof) {
-            std::fprintf(stderr, "FATAL [I3]: Fail-closed guard blocked unproved OPTIMUM (lb=%llu ub=%llu)!\n",
-                         static_cast<unsigned long long>(real_lb_clamped()),
-                         static_cast<unsigned long long>(ub));
+        if (lb_overshoot()) {
+            std::fprintf(stderr, "FATAL [I3]: LB overshoot at claim_optimum (lb=%s > ub=%s)!\n",
+                         glassmax::u128_to_str(real_lb_128()).c_str(),
+                         glassmax::u128_to_str(ub).c_str());
+#ifndef NDEBUG
+            std::exit(2);
+#endif
             if (g_strict_mode) std::exit(2);
             emit_anytime_and_exit();
         }
-        ::alarm(0);
+        if (!optimal_by_bounds() && !primal_unsat_proof) {
+            std::fprintf(stderr, "FATAL [I3]: Fail-closed guard blocked unproved OPTIMUM (lb=%s ub=%s)!\n",
+                         glassmax::u128_to_str(real_lb_128()).c_str(),
+                         glassmax::u128_to_str(ub).c_str());
+            if (g_strict_mode) std::exit(2);
+            emit_anytime_and_exit();
+        }
         if (g_stdout_exiting.exchange(1, std::memory_order_acq_rel) != 0) {
             for (;;) ::pause();
         }
+        ::alarm(0);
+        g_active_solver.store(nullptr, std::memory_order_release);
+        g_telemetry.dump();
+        std::fflush(stdout);
+        std::string out;
+        out.reserve(static_cast<size_t>(wcnf.orig_vars) + 256ULL);
         if (stats_line && stats_line[0]) {
-            std::printf("%s\n", stats_line);
+            out.append(stats_line);
+            out.push_back('\n');
         }
-        std::printf("s OPTIMUM FOUND\n");
-        print_model(best_model, wcnf.orig_vars);
-        std::exit(0);
+        out.append("s OPTIMUM FOUND\nv ");
+        for (int v = 1; v <= wcnf.orig_vars; ++v) {
+            out.push_back((v < static_cast<int>(best_model.size()) && best_model[v] == 1) ? '1' : '0');
+        }
+        out.push_back('\n');
+        write_all_stdout(out.data(), out.size());
+        std::_Exit(0);
     }
 };
 
@@ -403,7 +534,7 @@ public:
 
     void init(CaDiCaL::Solver& s, const std::vector<std::pair<uint64_t, int>>& init_obj_desc) {
         // Disable chronological backtracking so trail levels stay strictly monotonic (reason_map safety!)
-        s.set("chrono", 0);
+        CaDiCaL::GlassBox::set_chrono(s, false);
         int max_v = 0;
         obj.reserve(init_obj_desc.size());
         for (const auto& [w, lit] : init_obj_desc) {
@@ -836,18 +967,21 @@ static void solve_bitboard_bnb(const WCNF& wcnf, Coordinator& coord) {
 
     struct BitClause { uint64_t pos, neg, w; };
     std::vector<BitClause> clauses;
-    clauses.reserve(wcnf.soft_clauses.size());
+    const size_t ns = wcnf.num_soft();
+    clauses.reserve(ns);
     std::vector<uint64_t> var_weight(n, 0), pos_w(n, 0), neg_w(n, 0);
 
-    for (const auto& sc : wcnf.soft_clauses) {
+    for (size_t i = 0; i < ns; ++i) {
+        const uint64_t sw = wcnf.soft_weights[i];
         uint64_t pm = 0, nm = 0;
-        for (int l : sc.lits) {
+        for (uint64_t idx = wcnf.soft_offsets[i]; idx < wcnf.soft_offsets[i + 1]; ++idx) {
+            int l = wcnf.soft_lits[idx];
             int b = std::abs(l) - 1;
-            if (l > 0) { pm |= (1ULL << b); pos_w[b] += sc.weight; }
-            else { nm |= (1ULL << b); neg_w[b] += sc.weight; }
-            var_weight[b] += sc.weight;
+            if (l > 0) { pm |= (1ULL << b); pos_w[b] += sw; }
+            else { nm |= (1ULL << b); neg_w[b] += sw; }
+            var_weight[b] += sw;
         }
-        clauses.push_back({pm, nm, sc.weight});
+        clauses.push_back({pm, nm, sw});
     }
     std::sort(clauses.begin(), clauses.end(),
               [](const BitClause& a, const BitClause& b) { return a.w > b.w; });
@@ -857,36 +991,38 @@ static void solve_bitboard_bnb(const WCNF& wcnf, Coordinator& coord) {
     auto dfs = [&](auto& self, uint64_t fixed, uint64_t assign) -> void {
         if (aborted) return;
         if ((++nodes & 4095ULL) == 0 && should_stop()) { aborted = true; return; }
-        uint64_t base = wcnf.base_cost;
-        uint64_t cur_cost = base;
-        uint64_t req_pos[64] = {}, req_neg[64] = {};
+        __uint128_t base = wcnf.base_cost;
+        __uint128_t cur_cost = base;
+        __uint128_t req_pos[64] = {}, req_neg[64] = {};
 
         while (true) {
             bool changed = false;
             cur_cost = base;
-            std::memset(req_pos, 0, sizeof(uint64_t) * n);
-            std::memset(req_neg, 0, sizeof(uint64_t) * n);
+            for (int b = 0; b < n; ++b) { req_pos[b] = 0; req_neg[b] = 0; }
             uint64_t unfixed = (~fixed) & all_vars;
             for (const auto& c : clauses) {
                 uint64_t sat = ((c.pos & assign) | (c.neg & ~assign)) & fixed;
                 if (sat != 0) continue;
                 uint64_t rem = (c.pos | c.neg) & unfixed;
                 if (rem == 0) {
-                    cur_cost += c.w;
-                    if (cur_cost >= coord.ub) return;
+                    cur_cost += static_cast<__uint128_t>(c.w);
+                    if (coord.has_model && cur_cost >= coord.ub) return;
                 } else if ((rem & (rem - 1)) == 0) {
                     int b = std::countr_zero(rem);
-                    if ((c.pos & rem) != 0) req_pos[b] += c.w; else req_neg[b] += c.w;
+                    if ((c.pos & rem) != 0) req_pos[b] += static_cast<__uint128_t>(c.w);
+                    else req_neg[b] += static_cast<__uint128_t>(c.w);
                 }
             }
-            uint64_t unit_lb = 0, u = unfixed;
+            __uint128_t unit_lb = 0;
+            uint64_t u = unfixed;
             while (u) {
                 int b = std::countr_zero(u); u &= (u - 1);
-                uint64_t rp = req_pos[b], rn = req_neg[b], m = std::min(rp, rn);
+                __uint128_t rp = req_pos[b], rn = req_neg[b], m = std::min(rp, rn);
                 unit_lb += m;
-                if (cur_cost + unit_lb >= coord.ub) return;
+                if (coord.has_model && cur_cost + unit_lb >= coord.ub) return;
                 uint64_t bit = 1ULL << b;
-                bool f0 = (cur_cost + rp >= coord.ub), f1 = (cur_cost + rn >= coord.ub);
+                bool f0 = (coord.has_model && cur_cost + rp >= coord.ub);
+                bool f1 = (coord.has_model && cur_cost + rn >= coord.ub);
                 if (f0 && f1) return;
                 if (f0) { fixed |= bit; assign |= bit; changed = true; }
                 else if (f1) { fixed |= bit; assign &= ~bit; changed = true; }
@@ -896,7 +1032,7 @@ static void solve_bitboard_bnb(const WCNF& wcnf, Coordinator& coord) {
 
         uint64_t unfixed = (~fixed) & all_vars;
         if (unfixed == 0) {
-            if (cur_cost < coord.ub) {
+            if (!coord.has_model || cur_cost < coord.ub) {
                 std::vector<int8_t> m(static_cast<size_t>(n) + 1, 0);
                 for (int b = 0; b < n; ++b) m[b + 1] = ((assign >> b) & 1ULL) ? 1 : 0;
                 coord.try_model(std::move(m));
@@ -904,13 +1040,14 @@ static void solve_bitboard_bnb(const WCNF& wcnf, Coordinator& coord) {
             return;
         }
 
-        uint64_t lb = cur_cost, rem_pos[64] = {}, rem_neg[64] = {}, u = unfixed;
+        __uint128_t lb = cur_cost, rem_pos[64] = {}, rem_neg[64] = {};
+        uint64_t u = unfixed;
         while (u) {
             int b = std::countr_zero(u); u &= (u - 1);
-            uint64_t m = std::min(req_pos[b], req_neg[b]);
+            __uint128_t m = std::min(req_pos[b], req_neg[b]);
             lb += m; rem_pos[b] = req_pos[b] - m; rem_neg[b] = req_neg[b] - m;
         }
-        if (lb >= coord.ub) return;
+        if (coord.has_model && lb >= coord.ub) return;
 
         for (const auto& c : clauses) {
             uint64_t sat = ((c.pos & assign) | (c.neg & ~assign)) & fixed;
@@ -918,18 +1055,17 @@ static void solve_bitboard_bnb(const WCNF& wcnf, Coordinator& coord) {
             uint64_t rem = (c.pos | c.neg) & unfixed;
             if (std::popcount(rem) == 2) {
                 int b1 = std::countr_zero(rem), b2 = std::countr_zero(rem & (rem - 1));
-                // Opposite polarity unit residuals form an inconsistent triplet with the binary clause!
-                uint64_t& c1 = ((c.pos >> b1) & 1ULL) ? rem_neg[b1] : rem_pos[b1];
-                uint64_t& c2 = ((c.pos >> b2) & 1ULL) ? rem_neg[b2] : rem_pos[b2];
-                uint64_t d = std::min({c.w, c1, c2});
-                if (d > 0) { c1 -= d; c2 -= d; lb += d; if (lb >= coord.ub) return; }
+                __uint128_t& c1 = ((c.pos >> b1) & 1ULL) ? rem_neg[b1] : rem_pos[b1];
+                __uint128_t& c2 = ((c.pos >> b2) & 1ULL) ? rem_neg[b2] : rem_pos[b2];
+                __uint128_t d = std::min({static_cast<__uint128_t>(c.w), c1, c2});
+                if (d > 0) { c1 -= d; c2 -= d; lb += d; if (coord.has_model && lb >= coord.ub) return; }
             }
         }
 
-        int best_b = -1; uint64_t best_score = 0; u = unfixed;
+        int best_b = -1; __uint128_t best_score = 0; u = unfixed;
         while (u) {
             int b = std::countr_zero(u); u &= (u - 1);
-            uint64_t sc = (req_pos[b] + req_neg[b]) * 8ULL + var_weight[b] + 1ULL;
+            __uint128_t sc = (req_pos[b] + req_neg[b]) * 8ULL + static_cast<__uint128_t>(var_weight[b]) + 1ULL;
             if (sc > best_score) { best_score = sc; best_b = b; }
         }
         uint64_t bit = 1ULL << best_b;
@@ -975,10 +1111,43 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--test-v3-cblsu") == 0) force_v3_cblsu = true;
         else if (std::strcmp(argv[i], "--test-v3-bmo-w") == 0) force_v3_bmo_w = true;
         else if (std::strcmp(argv[i], "--strict") == 0) g_strict_mode = true;
-        else if (std::strcmp(argv[i], "--time-limit") == 0 && i + 1 < argc) time_limit_sec = std::atof(argv[++i]);
-        else if (std::strcmp(argv[i], "--track") == 0 && i + 1 < argc) { ++i; exact_track = (std::strcmp(argv[i], "exact") == 0); }
-        else if (std::strcmp(argv[i], "--trace") == 0) trace = true;
-        else if (argv[i][0] != '-') wcnf_path = argv[i];
+        else if (std::strcmp(argv[i], "--time-limit") == 0) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --time-limit\n");
+                return 1;
+            }
+            const char* arg = argv[++i];
+            char* endptr = nullptr;
+            double v = std::strtod(arg, &endptr);
+            if (endptr == arg || *endptr != '\0' || !std::isfinite(v) || v <= 0.0) {
+                std::fprintf(stderr, "Invalid --time-limit value: %s\n", arg);
+                return 1;
+            }
+            time_limit_sec = v;
+        } else if (std::strcmp(argv[i], "--track") == 0) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --track\n");
+                return 1;
+            }
+            const char* tr = argv[++i];
+            if (std::strcmp(tr, "exact") == 0) exact_track = true;
+            else if (std::strcmp(tr, "anytime") == 0) exact_track = false;
+            else {
+                std::fprintf(stderr, "Invalid --track value: %s (expected anytime or exact)\n", tr);
+                return 1;
+            }
+        } else if (std::strcmp(argv[i], "--trace") == 0) trace = true;
+        else if (std::strcmp(argv[i], "--telemetry") == 0) g_telemetry.enabled = true;
+        else if (argv[i][0] == '-') {
+            std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
+            return 1;
+        } else {
+            if (!wcnf_path.empty()) {
+                std::fprintf(stderr, "Multiple input files specified: %s and %s\n", wcnf_path.c_str(), argv[i]);
+                return 1;
+            }
+            wcnf_path = argv[i];
+        }
     }
 
     // Install MSE Anytime SIGTERM / SIGINT / SIGALRM handlers so verified incumbent v-line always flushes on timeout!
@@ -1005,7 +1174,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    WCNF wcnf = parse_wcnf(wcnf_path, should_stop);
+    WCNF wcnf;
+    try {
+        wcnf = parse_wcnf(wcnf_path, should_stop);
+    } catch (const glassmax::ParseStoppedException&) {
+        static const char kUnknown[] = "s UNKNOWN\n";
+        std::fflush(stdout);
+        write_all_stdout(kUnknown, sizeof(kUnknown) - 1);
+        std::_Exit(0);
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "Input error: %s\n", ex.what());
+        return 1;
+    }
+    g_telemetry.t_parse = elapsed_sec(t_start);
     if (should_stop()) {
         static const char kUnknown[] = "s UNKNOWN\n";
         std::fflush(stdout);
@@ -1015,14 +1196,27 @@ int main(int argc, char** argv) {
     std::unique_ptr<WCNF> audit_owner;
     glassmax_v3::PrepStats prep_st;
     if (g_strict_mode || wcnf.hard_lits.size() <= 10000000ULL) {
-        audit_owner = std::make_unique<WCNF>(wcnf);
+        if (g_strict_mode) {
+            audit_owner = std::make_unique<WCNF>(wcnf);
+        }
+        auto t_p0 = std::chrono::steady_clock::now();
         prep_st = glassmax_v3::preprocess_wcnf(wcnf, should_stop);
+        g_telemetry.t_prep = elapsed_sec(t_p0);
+        auto shrink_ex = [](auto& vec) {
+            if (vec.capacity() > vec.size() + (vec.size() >> 3) + 1024ULL) vec.shrink_to_fit();
+        };
+        shrink_ex(wcnf.hard_lits);
+        shrink_ex(wcnf.hard_offsets);
+        shrink_ex(wcnf.soft_lits);
+        shrink_ex(wcnf.soft_offsets);
+        shrink_ex(wcnf.soft_weights);
     }
-    std::printf("c GlassMax v4.0-W2 | vars=%d hard=%zu soft=%zu base_cost=%llu prep_up=%zu prep_sdrop=%zu prep_smerge=%zu parse=%.3fs\n",
-                wcnf.orig_vars, wcnf.num_hard(), wcnf.soft_clauses.size(),
-                static_cast<unsigned long long>(wcnf.base_cost),
+    const size_t ns_total = wcnf.num_soft();
+    std::printf("c GlassMax v4.0-W2 | vars=%d hard=%zu soft=%zu base_cost=%s prep_up=%zu prep_sdrop=%zu prep_smerge=%zu parse=%.3fs rss=%zuM\n",
+                wcnf.orig_vars, wcnf.num_hard(), ns_total,
+                glassmax::u128_to_str(wcnf.base_cost).c_str(),
                 prep_st.units_propagated, prep_st.soft_sat_dropped, prep_st.soft_merged,
-                elapsed_sec(t_start));
+                elapsed_sec(t_start), glassmax::current_rss_mb());
     std::fflush(stdout);
 
     if (wcnf.unsat_hard) {
@@ -1033,11 +1227,13 @@ int main(int argc, char** argv) {
     uint64_t w_gcd = 0;
     size_t unit_pos_soft = 0, unit_neg_soft = 0, non_unit_softs = 0;
     std::unordered_set<uint64_t> distinct_weights;
-    for (const auto& sc : wcnf.soft_clauses) {
-        w_gcd = (w_gcd == 0) ? sc.weight : std::gcd(w_gcd, sc.weight);
-        distinct_weights.insert(sc.weight);
-        if (sc.lits.size() == 1) {
-            if (sc.lits[0] > 0) ++unit_pos_soft; else ++unit_neg_soft;
+    for (size_t i = 0; i < ns_total; ++i) {
+        const uint64_t sw = wcnf.soft_weights[i];
+        w_gcd = (w_gcd == 0) ? sw : std::gcd(w_gcd, sw);
+        distinct_weights.insert(sw);
+        const uint64_t sbeg = wcnf.soft_offsets[i], send = wcnf.soft_offsets[i + 1];
+        if (send - sbeg == 1) {
+            if (wcnf.soft_lits[sbeg] > 0) ++unit_pos_soft; else ++unit_neg_soft;
         } else {
             ++non_unit_softs;
         }
@@ -1045,13 +1241,7 @@ int main(int argc, char** argv) {
     if (w_gcd == 0) w_gcd = 1;
 
     Coordinator coord(wcnf, w_gcd);
-    const bool prep_changed = (prep_st.units_propagated > 0 || prep_st.hard_dropped > 0 ||
-                               prep_st.hard_deduped > 0 || prep_st.soft_sat_dropped > 0 ||
-                               prep_st.soft_ssr_lits > 0 || prep_st.soft_merged > 0 ||
-                               prep_st.unit_pairs_canceled > 0);
-    if (!prep_changed && !g_strict_mode) {
-        audit_owner.reset();
-    } else if (audit_owner) {
+    if (g_strict_mode && audit_owner) {
         coord.audit_wcnf = audit_owner.get();
     }
     NuWLSEngine nuwls(wcnf, w_gcd, should_stop);
@@ -1071,7 +1261,7 @@ int main(int argc, char** argv) {
     // Scale-invariant formula properties (seed initial arm weights & effort bounds — no brittle walls!)
     const size_t nh = wcnf.num_hard();
     const double relax_overhead = static_cast<double>(non_unit_softs) / static_cast<double>(std::max(1, wcnf.orig_vars));
-    const double size_scale = std::max(1.0, static_cast<double>(wcnf.hard_lits.size() + wcnf.soft_clauses.size()) / 250000.0);
+    const double size_scale = std::max(1.0, static_cast<double>(wcnf.hard_lits.size() + ns_total) / 250000.0);
     const bool use_neg_default_phase = (unit_neg_soft >= unit_pos_soft);
 
     // DUAL SOLVER (strictly bottom-up OLL + native effort-proportional inprocessing!)
@@ -1091,20 +1281,17 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             std::_Exit(0);
         }
-        for (uint32_t idx = wcnf.hard_offsets[i]; idx < wcnf.hard_offsets[i + 1]; ++idx) {
+        for (uint64_t idx = wcnf.hard_offsets[i]; idx < wcnf.hard_offsets[i + 1]; ++idx) {
             dual_solver.add(wcnf.hard_lits[idx]);
         }
         dual_solver.add(0);
     }
 
     std::unordered_map<int, uint64_t> active_w;
-    active_w.reserve(wcnf.soft_clauses.size() * 2 + 16);
-    std::unordered_map<int, std::vector<size_t>> lit_to_softs;
-    lit_to_softs.reserve(wcnf.soft_clauses.size() * 2 + 16);
-
-    struct SoftReif { size_t soft_idx; int obj_lit; bool is_unit; };
-    std::vector<SoftReif> soft_reifs;
-    soft_reifs.reserve(wcnf.soft_clauses.size());
+    const size_t max_active_keys = std::min<size_t>(ns_total, static_cast<size_t>(wcnf.orig_vars) * 2ULL + non_unit_softs);
+    active_w.reserve(max_active_keys * 2ULL + 16ULL);
+    std::vector<size_t> reif_soft_idx;
+    reif_soft_idx.reserve(non_unit_softs);
 
     auto add_obj_lit = [&](int b, uint64_t sw) {
         if (sw == 0) return;
@@ -1119,37 +1306,34 @@ int main(int argc, char** argv) {
         if (sw > 0) active_w[b] += sw;
     };
 
-    for (size_t i = 0; i < wcnf.soft_clauses.size(); ++i) {
+    for (size_t i = 0; i < ns_total; ++i) {
         if ((i & 8191U) == 0 && should_stop()) {
             std::printf("s UNKNOWN\n");
             std::fflush(stdout);
             std::_Exit(0);
         }
-        const auto& sc = wcnf.soft_clauses[i];
-        uint64_t sw = sc.weight / w_gcd;
-        if (sc.lits.size() == 1) {
-            int b = -sc.lits[0];
-            lit_to_softs[b].push_back(i);
-            soft_reifs.push_back({i, b, true});
+        const uint64_t sw = wcnf.soft_weights[i] / w_gcd;
+        const uint64_t sbeg = wcnf.soft_offsets[i], send = wcnf.soft_offsets[i + 1];
+        if (send - sbeg == 1) {
+            int b = -wcnf.soft_lits[sbeg];
             add_obj_lit(b, sw);
         } else {
             int r = dual_next_var++;
-            for (int l : sc.lits) dual_solver.add(l);
+            for (uint64_t idx = sbeg; idx < send; ++idx) dual_solver.add(wcnf.soft_lits[idx]);
             dual_solver.add(r);
             dual_solver.add(0);
-            lit_to_softs[r].push_back(i);
-            soft_reifs.push_back({i, r, false});
+            reif_soft_idx.push_back(i);
             add_obj_lit(r, sw);
         }
     }
 
     const int init_max_var = dual_next_var - 1;
-    const uint64_t init_lb_scaled = coord.oll_lb_scaled;
+    const __uint128_t init_lb_scaled = coord.oll_lb_scaled;
     coord.dual_orig_lb_scaled = init_lb_scaled;
     std::vector<std::pair<uint64_t, int>> init_obj;
     std::unordered_map<int, uint64_t> init_w_map;
     std::unordered_map<int, uint64_t> orig_used_w;
-    uint64_t dual_lb_orig = init_lb_scaled;
+    __uint128_t dual_lb_orig = init_lb_scaled;
     bool all_init_unit = true;
 
     init_obj.reserve(active_w.size());
@@ -1172,15 +1356,14 @@ int main(int argc, char** argv) {
             if (std::abs(b) <= wcnf.orig_vars) {
                 auto& vec = var_to_obj[std::abs(b)];
                 if (vec.size() < 32) vec.push_back(b);
-            } else {
-                auto it = lit_to_softs.find(b);
-                if (it != lit_to_softs.end()) {
-                    for (size_t sidx : it->second) {
-                        for (int l : wcnf.soft_clauses[sidx].lits) {
-                            int v = std::abs(l);
-                            if (v > 0 && v <= wcnf.orig_vars && var_to_obj[v].size() < 32) {
-                                var_to_obj[v].push_back(b);
-                            }
+            } else if (b > wcnf.orig_vars) {
+                size_t k = static_cast<size_t>(b - wcnf.orig_vars - 1);
+                if (k < reif_soft_idx.size()) {
+                    size_t sidx = reif_soft_idx[k];
+                    for (uint64_t idx = wcnf.soft_offsets[sidx]; idx < wcnf.soft_offsets[sidx + 1]; ++idx) {
+                        int v = std::abs(wcnf.soft_lits[idx]);
+                        if (v > 0 && v <= wcnf.orig_vars && var_to_obj[v].size() < 32) {
+                            var_to_obj[v].push_back(b);
                         }
                     }
                 }
@@ -1219,22 +1402,22 @@ int main(int argc, char** argv) {
             int v = std::abs(b);
             return (b > 0) ? (m[v] == 0) : (m[v] == 1);
         }
-        auto it = lit_to_softs.find(b);
-        if (it == lit_to_softs.end()) return false;
-        for (size_t idx : it->second) {
-            bool cl_sat = false;
-            for (int lit : wcnf.soft_clauses[idx].lits) {
-                int v = std::abs(lit);
-                if (v <= wcnf.orig_vars && ((lit > 0 && m[v] == 1) || (lit < 0 && m[v] == 0))) {
-                    cl_sat = true; break;
-                }
+        if (b <= wcnf.orig_vars) return false;
+        size_t k = static_cast<size_t>(b - wcnf.orig_vars - 1);
+        if (k >= reif_soft_idx.size()) return false;
+        size_t sidx = reif_soft_idx[k];
+        for (uint64_t idx = wcnf.soft_offsets[sidx]; idx < wcnf.soft_offsets[sidx + 1]; ++idx) {
+            int lit = wcnf.soft_lits[idx];
+            int v = std::abs(lit);
+            if (v <= wcnf.orig_vars && ((lit > 0 && m[v] == 1) || (lit < 0 && m[v] == 0))) {
+                return true;
             }
-            if (!cl_sat) return false;
         }
-        return true;
+        return false;
     };
 
     // 4. Stage 1: Conflict-Budgeted 4-Shot INITSAT (preserves our +5.0 first-model edge!)
+    auto t_init0 = std::chrono::steady_clock::now();
     double first_model_work = 0.0;
     if (!coord.has_model && nh > 0) {
         double w0 = solver_work_units(dual_solver);
@@ -1260,14 +1443,14 @@ int main(int argc, char** argv) {
             CaDiCaL::GlassBox::set_saved_objective_phases(dual_solver, obj_lits);
             WallClockTerminator term(3.00);
             dual_solver.connect_terminator(&term);
-            dual_solver.limit("conflicts", 3000);
+            dual_solver.limit("conflicts", 16000);
             init_res = dual_solver.solve();
             dual_solver.limit("conflicts", -1);
             dual_solver.disconnect_terminator();
         }
 
         if (init_res == 0 && use_neg_default_phase) {
-            dual_solver.set("phase", 1);
+            CaDiCaL::GlassBox::set_phase_option(dual_solver, 1);
             WallClockTerminator term(2.00);
             dual_solver.connect_terminator(&term);
             dual_solver.limit("conflicts", 2000);
@@ -1279,18 +1462,15 @@ int main(int argc, char** argv) {
         // Shot 1D: Enable CaDiCaL's effort-proportional industrial simplification (bounded by formula size for fast SIGTERM response)
         if (init_res == 0) {
             bool allow_heavy_init = (nh <= 2500000ULL && wcnf.hard_lits.size() <= 10000000ULL && wcnf.orig_vars <= 800000);
-            dual_solver.set("lucky", 1);
-            dual_solver.set("probe", allow_heavy_init ? 1 : 0);
-            dual_solver.set("vivify", allow_heavy_init ? 1 : 0);
-            dual_solver.set("walk", allow_heavy_init ? 1 : 0);
-            if (allow_heavy_init && init_obj.size() <= 20000) {
+            bool allow_elim = allow_heavy_init && (init_obj.size() <= 20000);
+            if (allow_elim) {
                 for (const auto& [w, b] : init_obj) dual_solver.freeze(std::abs(b));
-                dual_solver.set("elim", 1);
             }
+            CaDiCaL::GlassBox::set_search_inproc(dual_solver, true, allow_heavy_init, allow_elim, allow_heavy_init, allow_heavy_init);
             int slice_conf = 20000;
             for (int round = 0; init_res == 0; ++round) {
                 int target_phase = (unit_neg_soft >= unit_pos_soft) ? (round % 2) : ((round + 1) % 2);
-                dual_solver.set("phase", target_phase);
+                CaDiCaL::GlassBox::set_phase_option(dual_solver, target_phase);
                 if (should_stop()) break;
                 SignalTerminator sig_t;
                 dual_solver.connect_terminator(&sig_t);
@@ -1309,11 +1489,7 @@ int main(int argc, char** argv) {
             if (init_res == 10 && !coord.has_model) {
                 coord.try_model(extract_model_from(dual_solver));
             }
-            dual_solver.set("elim", 0);
-            dual_solver.set("probe", 0);
-            dual_solver.set("vivify", 0);
-            dual_solver.set("lucky", 0);
-            dual_solver.set("walk", 0);
+            CaDiCaL::GlassBox::set_search_inproc(dual_solver, false, false, false, false, false);
         }
 
         first_model_work = std::max(1.0, solver_work_units(dual_solver) - w0);
@@ -1334,25 +1510,12 @@ int main(int argc, char** argv) {
 
     // Scale guard: prevent multi-second uninterrupted CaDiCaL inprobe passes on multi-million-clause formulas
     if (nh > 2500000ULL || wcnf.hard_lits.size() > 10000000ULL || wcnf.orig_vars > 800000) {
-        dual_solver.set("fastelim", 0);
-        dual_solver.set("congruence", 0);
-        dual_solver.set("sweep", 0);
-        dual_solver.set("backbone", 0);
-        dual_solver.set("ternary", 0);
-        dual_solver.set("condition", 0);
+        CaDiCaL::GlassBox::disable_heavy_inproc(dual_solver);
     }
+    g_telemetry.t_init_sat = elapsed_sec(t_init0);
 
-    // Restore CaDiCaL industrial inprocessing on dual_solver (previously left disabled after INITSAT!)
-    dual_solver.set("lucky", 0);
-    dual_solver.set("walk", (nh <= 3500000) ? 1 : 0);
-    if (nh <= 3500000) {
-        dual_solver.set("probe", 1);
-        dual_solver.set("vivify", 1);
-        if (nh <= 1500000 && init_obj.size() <= 12000) {
-            for (const auto& [w, b] : init_obj) dual_solver.freeze(std::abs(b));
-            dual_solver.set("elim", 1);
-        }
-    }
+    // Restore CaDiCaL post-INITSAT settings (keep walk=0; leave heavy inprobe passes untouched for nh <= 2.5M)
+    CaDiCaL::GlassBox::set_search_inproc(dual_solver, false, false, false, false, false);
     CaDiCaL::GlassBox::set_phase(dual_solver, CaDiCaL::GlassPhase::CORE_EXTRACT);
 
     // Harvest U-valid level-0 units from INITSAT
@@ -1382,7 +1545,7 @@ int main(int argc, char** argv) {
     int lns_free_target = std::clamp(wcnf.orig_vars / 12, 48, 1200);
 
     // Predicted-Cost Encoding Admission (Fable Rule 3 — NativeBoundPropagator is the universal fallback!)
-    const size_t live_clauses_est = std::max<size_t>(50000, nh + wcnf.soft_clauses.size());
+    const size_t live_clauses_est = std::max<size_t>(50000, nh + ns_total);
     bool adder_fits_63 = false;
     size_t est_adder_cl = WeightedAdder::estimate_clauses(init_obj, adder_fits_63);
     const uint64_t init_max_w = init_obj.empty() ? 1ULL : init_obj[0].first;
@@ -1392,9 +1555,12 @@ int main(int argc, char** argv) {
 
     auto sync_primal_bound = [&]() {
         if (!primal_solver || !coord.has_model) return;
-        uint64_t ub_scaled = (coord.ub - wcnf.base_cost) / w_gcd;
+        if (coord.ub <= wcnf.base_cost) return;
+        __uint128_t ub_scaled = (coord.ub - wcnf.base_cost) / static_cast<__uint128_t>(w_gcd);
         if (ub_scaled <= init_lb_scaled) return;
-        uint64_t K = ub_scaled - init_lb_scaled - 1;
+        __uint128_t K128 = ub_scaled - init_lb_scaled - 1U;
+        if (K128 > std::numeric_limits<uint64_t>::max()) return;
+        uint64_t K = static_cast<uint64_t>(K128);
         if (K >= primal_last_bound_K) return;
 
         if (primal_uses_tot) {
@@ -1424,6 +1590,14 @@ int main(int argc, char** argv) {
     auto ensure_primal_built = [&]() -> bool {
         if (primal_solver) return true;
         if (!primal_allowed || !coord.has_model) return false;
+        size_t est_primal_mb =
+            ((wcnf.hard_lits.size() * 24ULL + wcnf.soft_lits.size() * 24ULL +
+              (nh + ns_total) * 48ULL + static_cast<size_t>(wcnf.orig_vars) * 128ULL) >> 20) + 32ULL;
+        if (admit_adder) est_primal_mb += ((est_adder_cl * 80ULL) >> 20);
+        if (!glassmax::rss_budget_ok(est_primal_mb)) {
+            primal_allowed = false;
+            return false;
+        }
 
         primal_solver = std::make_unique<CaDiCaL::Solver>();
         if (use_neg_default_phase) primal_solver->set("phase", 0);
@@ -1431,26 +1605,27 @@ int main(int argc, char** argv) {
         CaDiCaL::GlassBox::configure_maxsat(*primal_solver, false);
 
         for (size_t i = 0; i < nh; ++i) {
-            if ((i & 4095U) == 0 && should_stop()) { primal_allowed = false; return false; }
-            for (uint32_t idx = wcnf.hard_offsets[i]; idx < wcnf.hard_offsets[i + 1]; ++idx) {
+            if ((i & 4095U) == 0 && should_stop()) { primal_solver.reset(); primal_allowed = false; return false; }
+            for (uint64_t idx = wcnf.hard_offsets[i]; idx < wcnf.hard_offsets[i + 1]; ++idx) {
                 primal_solver->add(wcnf.hard_lits[idx]);
             }
             primal_solver->add(0);
         }
-        for (size_t si = 0; si < soft_reifs.size(); ++si) {
-            if ((si & 4095U) == 0 && should_stop()) { primal_allowed = false; return false; }
-            const auto& sr = soft_reifs[si];
-            if (!sr.is_unit) {
-                for (int l : wcnf.soft_clauses[sr.soft_idx].lits) primal_solver->add(l);
-                primal_solver->add(sr.obj_lit);
-                primal_solver->add(0);
+        for (size_t k = 0; k < reif_soft_idx.size(); ++k) {
+            if ((k & 4095U) == 0 && should_stop()) { primal_solver.reset(); primal_allowed = false; return false; }
+            const size_t sidx = reif_soft_idx[k];
+            const int obj_lit = wcnf.orig_vars + 1 + static_cast<int>(k);
+            for (uint64_t idx = wcnf.soft_offsets[sidx]; idx < wcnf.soft_offsets[sidx + 1]; ++idx) {
+                primal_solver->add(wcnf.soft_lits[idx]);
             }
+            primal_solver->add(obj_lit);
+            primal_solver->add(0);
         }
         for (int u : shared_u_units) { primal_solver->add(u); primal_solver->add(0); }
         for (int b : primal_fixed_obj) { primal_solver->add(-b); primal_solver->add(0); }
 
-        uint64_t ub_sc_now = (coord.ub >= wcnf.base_cost) ? ((coord.ub - wcnf.base_cost) / w_gcd) : 0ULL;
-        uint64_t cur_K = (ub_sc_now > init_lb_scaled) ? (ub_sc_now - init_lb_scaled - 1) : 0ULL;
+        __uint128_t ub_sc_now = (coord.ub >= wcnf.base_cost) ? ((coord.ub - wcnf.base_cost) / static_cast<__uint128_t>(w_gcd)) : 0;
+        __uint128_t cur_K = (ub_sc_now > init_lb_scaled) ? (ub_sc_now - init_lb_scaled - 1) : 0;
         __uint128_t actual_tot_cl = static_cast<__uint128_t>(init_obj.size()) *
                                     std::min<__uint128_t>(init_obj.size(), std::max<__uint128_t>(1, cur_K)) * 2;
         bool tot_fits_actual_K = !force_native_prop && all_init_unit && init_obj.size() >= 2 &&
@@ -1563,10 +1738,12 @@ int main(int argc, char** argv) {
             native_prop->sync_dual_cores(coord.dual_cores);
         }
 
-        __uint128_t base_orig_lb = static_cast<__uint128_t>(wcnf.base_cost) +
-                                   static_cast<__uint128_t>(dual_lb_orig) * static_cast<__uint128_t>(w_gcd);
-        if (base_orig_lb >= static_cast<__uint128_t>(coord.ub)) return;
-        uint64_t orig_gap_scaled = static_cast<uint64_t>((static_cast<__uint128_t>(coord.ub) - base_orig_lb) / w_gcd);
+        __uint128_t base_orig_lb = wcnf.base_cost + dual_lb_orig * static_cast<__uint128_t>(w_gcd);
+        if (base_orig_lb >= coord.ub) return;
+        __uint128_t gap128 = (coord.ub - base_orig_lb) / static_cast<__uint128_t>(w_gcd);
+        uint64_t orig_gap_scaled = (gap128 > std::numeric_limits<uint64_t>::max())
+                                       ? std::numeric_limits<uint64_t>::max()
+                                       : static_cast<uint64_t>(gap128);
 
         for (const auto& [w, b] : init_obj) {
             if (w < orig_gap_scaled) break;
@@ -1574,8 +1751,7 @@ int main(int argc, char** argv) {
             uint64_t used = orig_used_w.count(b) ? orig_used_w[b] : 0ULL;
             if (used > w) continue;
             uint64_t rc = w - used;
-            if (base_orig_lb + static_cast<__uint128_t>(rc) * static_cast<__uint128_t>(w_gcd) >=
-                static_cast<__uint128_t>(coord.ub)) {
+            if (base_orig_lb + static_cast<__uint128_t>(rc) * static_cast<__uint128_t>(w_gcd) >= coord.ub) {
                 push_b_valid_orig_fixing(b);
                 ++rc_fixed_units;
             }
@@ -1632,11 +1808,12 @@ int main(int argc, char** argv) {
                     }
                 };
                 if (std::abs(b) <= wcnf.orig_vars) add_var_nbs(std::abs(b));
-                else {
-                    auto it = lit_to_softs.find(b);
-                    if (it != lit_to_softs.end()) {
-                        for (size_t sidx : it->second) {
-                            for (int l : wcnf.soft_clauses[sidx].lits) add_var_nbs(std::abs(l));
+                else if (b > wcnf.orig_vars) {
+                    size_t k = static_cast<size_t>(b - wcnf.orig_vars - 1);
+                    if (k < reif_soft_idx.size()) {
+                        size_t sidx = reif_soft_idx[k];
+                        for (uint64_t idx = wcnf.soft_offsets[sidx]; idx < wcnf.soft_offsets[sidx + 1]; ++idx) {
+                            add_var_nbs(std::abs(wcnf.soft_lits[idx]));
                         }
                     }
                 }
@@ -1674,7 +1851,13 @@ int main(int argc, char** argv) {
         }
 
         size_t phase_lim = std::min<size_t>(order.size(), 4096);
-        for (size_t i = 0; i < phase_lim; ++i) target_solver.phase(-order[i]);
+        std::vector<int> phased_lits(order.begin(), order.begin() + phase_lim);
+        for (int pl : phased_lits) target_solver.phase(-pl);
+        struct UnphaseGuard {
+            CaDiCaL::Solver& s;
+            const std::vector<int>& lits;
+            ~UnphaseGuard() { for (int pl : lits) s.unphase(pl); }
+        } bv_unphase_guard{target_solver, phased_lits};
 
         uint64_t conf_start = CaDiCaL::GlassBox::conflicts(target_solver);
         int base_call_conf = std::clamp(conf_budget_total / 20, 80, 1200);
@@ -1738,8 +1921,9 @@ int main(int argc, char** argv) {
 
                     if (r == 10) {
                         auto m = extract_model_from(target_solver);
-                        uint64_t cost = 0;
-                        if (coord.try_model(m, &cost)) {
+                        __uint128_t cost128 = 0;
+                        bool m_feas = false;
+                        if (coord.try_model(m, &cost128, &m_feas)) {
                             cur_m = coord.best_model;
                             ++beaver_drops;
                             ++drops;
@@ -1750,7 +1934,7 @@ int main(int argc, char** argv) {
                                 nuwls.search(coord, 80000ULL, 0.20, true);
                                 if (is_primal) sync_primal_bound();
                             }
-                        } else if (wcnf.verify_and_eval(m, cost)) {
+                        } else if (m_feas) {
                             cur_m = std::move(m);
                         }
                         for (size_t k = 0; k < csz && locked_A.size() < 4096; ++k) locked_A.push_back(-chunk[k]);
@@ -1763,7 +1947,7 @@ int main(int argc, char** argv) {
                             if (it1 != active_w.end()) {
                                 coord.oll_lb_scaled += it1->second;
                                 dual_lb_orig += it1->second;
-                                coord.dual_orig_lb_scaled = std::max<uint64_t>(coord.dual_orig_lb_scaled, dual_lb_orig);
+                                coord.dual_orig_lb_scaled = std::max<__uint128_t>(coord.dual_orig_lb_scaled, dual_lb_orig);
                                 orig_used_w[forced_b] += it1->second;
                                 active_w.erase(it1);
                                 target_solver.add(forced_b);
@@ -1784,7 +1968,6 @@ int main(int argc, char** argv) {
             base_call_conf = std::min(2500, base_call_conf + 120);
         }
 
-        for (size_t i = 0; i < phase_lim; ++i) target_solver.unphase(order[i]);
         return drops;
     };
 
@@ -1839,11 +2022,12 @@ int main(int argc, char** argv) {
 
             for (int b : targets) {
                 if (std::abs(b) <= wcnf.orig_vars) mark_free(std::abs(b));
-                else {
-                    auto it = lit_to_softs.find(b);
-                    if (it != lit_to_softs.end()) {
-                        for (size_t sidx : it->second) {
-                            for (int l : wcnf.soft_clauses[sidx].lits) mark_free(std::abs(l));
+                else if (b > wcnf.orig_vars) {
+                    size_t k = static_cast<size_t>(b - wcnf.orig_vars - 1);
+                    if (k < reif_soft_idx.size()) {
+                        size_t sidx = reif_soft_idx[k];
+                        for (uint64_t idx = wcnf.soft_offsets[sidx]; idx < wcnf.soft_offsets[sidx + 1]; ++idx) {
+                            mark_free(std::abs(wcnf.soft_lits[idx]));
                         }
                     }
                 }
@@ -1920,7 +2104,17 @@ int main(int argc, char** argv) {
             CaDiCaL::GlassBox::set_saved_model_phases(*primal_solver, coord.best_model, wcnf.orig_vars);
         }
         size_t phase_lim = std::min<size_t>(init_obj.size(), 4000);
-        for (size_t i = 0; i < phase_lim; ++i) primal_solver->phase(-init_obj[i].second);
+        std::vector<int> phased_lits;
+        phased_lits.reserve(phase_lim);
+        for (size_t i = 0; i < phase_lim; ++i) {
+            phased_lits.push_back(init_obj[i].second);
+            primal_solver->phase(-init_obj[i].second);
+        }
+        struct UnphaseGuard {
+            CaDiCaL::Solver& s;
+            const std::vector<int>& lits;
+            ~UnphaseGuard() { for (int pl : lits) s.unphase(pl); }
+        } lsu_unphase_guard{*primal_solver, phased_lits};
 
         uint64_t conf_start = CaDiCaL::GlassBox::conflicts(*primal_solver);
         bool proved_opt = false;
@@ -1929,7 +2123,7 @@ int main(int argc, char** argv) {
             int used = static_cast<int>(CaDiCaL::GlassBox::conflicts(*primal_solver) - conf_start);
             if (used >= conf_budget_total) break;
 
-            uint64_t ub_scaled = (coord.ub - wcnf.base_cost) / w_gcd;
+            __uint128_t ub_scaled = (coord.ub >= wcnf.base_cost) ? ((coord.ub - wcnf.base_cost) / static_cast<__uint128_t>(w_gcd)) : 0;
             if (ub_scaled <= init_lb_scaled) { proved_opt = true; break; }
             sync_primal_bound();
 
@@ -1950,11 +2144,11 @@ int main(int argc, char** argv) {
                 break;
             } else if (r == 10) {
                 auto m = extract_model_from(*primal_solver);
-                uint64_t cost = 0;
+                __uint128_t cost = 0;
                 if (!coord.try_model(std::move(m), &cost)) {
-                    std::fprintf(stderr, "FATAL [I6]: Primal LSU returned non-improving model cost=%llu ub=%llu!\n",
-                                 static_cast<unsigned long long>(cost),
-                                 static_cast<unsigned long long>(coord.ub));
+                    std::fprintf(stderr, "FATAL [I6]: Primal LSU returned non-improving model cost=%s ub=%s!\n",
+                                 glassmax::u128_to_str(cost).c_str(),
+                                 glassmax::u128_to_str(coord.ub).c_str());
                     std::exit(2);
                 }
                 sync_primal_bound();
@@ -1968,7 +2162,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        for (size_t i = 0; i < phase_lim; ++i) primal_solver->unphase(init_obj[i].second);
         return proved_opt;
     };
 
@@ -2167,7 +2360,7 @@ int main(int argc, char** argv) {
                 uint64_t w = it->second;
                 coord.oll_lb_scaled += w;
                 dual_lb_orig += w;
-                coord.dual_orig_lb_scaled = std::max<uint64_t>(coord.dual_orig_lb_scaled, dual_lb_orig);
+                coord.dual_orig_lb_scaled = std::max<__uint128_t>(coord.dual_orig_lb_scaled, dual_lb_orig);
                 orig_used_w[b] += w;
                 active_w.erase(it);
                 dual_solver.add(b);
@@ -2223,7 +2416,7 @@ int main(int argc, char** argv) {
                 for (int b : clique) w_min = std::min<uint64_t>(w_min, active_w[b]);
                 if (w_min == 0) continue;
 
-                coord.oll_lb_scaled += static_cast<uint64_t>(clique.size() - 1) * w_min;
+                coord.oll_lb_scaled += static_cast<__uint128_t>(clique.size() - 1) * static_cast<__uint128_t>(w_min);
                 for (int b : clique) {
                     auto it = active_w.find(b);
                     it->second -= w_min;
@@ -2245,8 +2438,8 @@ int main(int argc, char** argv) {
                     d_orig = std::min<uint64_t>(d_orig, (wit->second > used) ? (wit->second - used) : uint64_t{0});
                 }
                 if (d_orig > 0) {
-                    dual_lb_orig += static_cast<uint64_t>(clique.size() - 1) * d_orig;
-                    coord.dual_orig_lb_scaled = std::max<uint64_t>(coord.dual_orig_lb_scaled, dual_lb_orig);
+                    dual_lb_orig += static_cast<__uint128_t>(clique.size() - 1) * static_cast<__uint128_t>(d_orig);
+                    coord.dual_orig_lb_scaled = std::max<__uint128_t>(coord.dual_orig_lb_scaled, dual_lb_orig);
                     for (int b : clique) orig_used_w[b] += d_orig;
                     if (clique.size() == 2 && coord.dual_cores.size() < 512) {
                         coord.dual_cores.push_back({clique, d_orig});
@@ -2410,13 +2603,14 @@ int main(int argc, char** argv) {
     };
 
     double exhaust_hit_rate = 0.5;
+    bool oll_residual_complete = true;
 
     // Reversible Gated Loandra Residual Switch (admitted by predicted clause size, Rule 3!)
     auto try_reversible_loandra = [&](int conf_budget) -> bool {
         if (!coord.has_model || coord.optimal_by_bounds()) return false;
+        if (!coord.oll_lb_valid || !oll_residual_complete) return false;
         bool all_unit = true;
         for (const auto& kv : active_w) if (kv.second != 1) { all_unit = false; break; }
-        if (!coord.oll_lb_valid) return false;
         uint64_t g_scaled = coord.oll_gap_scaled();
         if (!all_unit || g_scaled == 0 || g_scaled > 32) return false;
 
@@ -2424,18 +2618,22 @@ int main(int argc, char** argv) {
         std::vector<int> res_lits;
         res_lits.reserve(active_w.size() * 2);
         std::unordered_set<int> res_seen;
+        std::unordered_set<size_t> seen_tids;
         for (const auto& kv : active_w) {
             int b = kv.first;
             auto it = tot_owner.find(b);
             if (it == tot_owner.end()) {
-                if (res_seen.insert(b).second) res_lits.push_back(b);
+                if (!res_seen.insert(b).second) return false;
+                res_lits.push_back(b);
             } else {
                 size_t tid = it->second.tot_id;
+                if (!seen_tids.insert(tid).second) return false;
                 int start_k = it->second.bound_1idx;
                 int end_k = std::min(tots[tid].size(), start_k + gap_init - 1);
                 for (int bk = start_k; bk <= end_k; ++bk) {
                     int olit = checked_tot_output(tots[tid], dual_solver, dual_next_var, bk);
-                    if (res_seen.insert(olit).second) res_lits.push_back(olit);
+                    if (!res_seen.insert(olit).second) return false;
+                    res_lits.push_back(olit);
                 }
             }
         }
@@ -2445,6 +2643,7 @@ int main(int argc, char** argv) {
         std::sort(res_lits.begin(), res_lits.end());
         Totalizer res_tot(res_lits);
         int loandra_act = dual_next_var++;
+        glassmax_v3::ActRetireGuard loandra_guard(dual_solver, loandra_act);
 
         uint64_t c0 = CaDiCaL::GlassBox::conflicts(dual_solver);
         while (!coord.optimal_by_bounds()) {
@@ -2490,12 +2689,11 @@ int main(int argc, char** argv) {
     std::unordered_set<int> hot_core_seen;
 
     auto run_dual_oll_slice = [&](int conf_budget, double safety_wall) -> void {
-        if (dual_halted_safely || coord.optimal_by_bounds()) return;
+        if (dual_halted_safely || !oll_residual_complete || coord.optimal_by_bounds()) return;
 
         // Restore CaDiCaL's effort-proportional probe & vivify during deep dual search (Fable Sec 4)
         if (!dual_inproc_enabled && cores_found >= 4 && nh <= 3000000) {
-            dual_solver.set("probe", 1);
-            dual_solver.set("vivify", 1);
+            CaDiCaL::GlassBox::set_search_inproc(dual_solver, false, false, false, true, true);
             dual_inproc_enabled = true;
         }
 
@@ -2612,12 +2810,13 @@ int main(int argc, char** argv) {
                     return;  // I8: interrupted call yields nothing
                 } else if (res == 10) {
                     auto model = extract_model_from(dual_solver);
-                    uint64_t actual_cost = 0;
-                    if (!wcnf.verify_and_eval(model, actual_cost)) {
+                    bool feas = false;
+                    bool imp = coord.try_model(std::move(model), nullptr, &feas);
+                    if (!feas) {
                         std::fprintf(stderr, "FATAL [I1]: Dual SAT model violates hard clause!\n");
                         std::exit(2);
                     }
-                    if (coord.try_model(std::move(model))) {
+                    if (imp) {
                         sync_primal_bound();
                         if (nuwls.eligible() && !coord.optimal_by_bounds()) {
                             nuwls.search(coord, 80000ULL, 0.20, true);
@@ -2630,9 +2829,9 @@ int main(int argc, char** argv) {
 
                     if (!extracted_any_core) {
                         if (strat_thresh <= 1) {
-                            std::fprintf(stderr, "WARN [I3/I4]: OLL SAT at strat=1 with lb=%llu < ub=%llu; invalidating OLL bound & halting dual.\n",
-                                         static_cast<unsigned long long>(coord.real_lb_clamped()),
-                                         static_cast<unsigned long long>(coord.ub));
+                            std::fprintf(stderr, "WARN [I3/I4]: OLL SAT at strat=1 with lb=%s < ub=%s; invalidating OLL bound & halting dual.\n",
+                                         glassmax::u128_to_str(coord.real_lb_128()).c_str(),
+                                         glassmax::u128_to_str(coord.ub).c_str());
                             coord.oll_lb_valid = false;
                             dual_halted_safely = true;
                             if (g_strict_mode) std::exit(2);
@@ -2700,7 +2899,7 @@ int main(int argc, char** argv) {
                         if (all_orig && core.size() >= 2 && core.size() <= 96 && coord.dual_cores.size() < 512) {
                             if (d_orig > 0) {
                                 dual_lb_orig += d_orig;
-                                coord.dual_orig_lb_scaled = std::max<uint64_t>(coord.dual_orig_lb_scaled, dual_lb_orig);
+                                coord.dual_orig_lb_scaled = std::max<__uint128_t>(coord.dual_orig_lb_scaled, dual_lb_orig);
                                 for (int b : core) orig_used_w[b] += d_orig;
                             }
                             coord.dual_cores.push_back({core, d_orig});
@@ -2721,6 +2920,12 @@ int main(int argc, char** argv) {
                         }
                         if (std::abs(b) <= wcnf.orig_vars) nuwls.import_fixed_lit(b);
                     } else {
+                        const bool amo = is_amo_clique(core);
+                        // Preflight RSS budget BEFORE mutating active_w or oll_lb_scaled!
+                        if (!amo && cores_found >= 5 && !glassmax::rss_budget_ok(32, 900)) {
+                            dual_halted_safely = true;
+                            return;
+                        }
                         coord.oll_lb_scaled += w_min;
                         for (int b : core) {
                             auto it = active_w.find(b);
@@ -2729,7 +2934,7 @@ int main(int argc, char** argv) {
                             advance_if_totalizer(b, w_min);
                         }
 
-                        if (is_amo_clique(core)) {
+                        if (amo) {
                             ++amo_cores;
                             for (int b : core) dual_solver.add(b);
                             dual_solver.add(0);
@@ -2797,31 +3002,78 @@ int main(int argc, char** argv) {
 
     // 7. GlassMax v3.0-3A-full: Complete Single-Warm Core-Boosted Loandra + Backbone Polosat + Connected Windowed LNS
     std::vector<std::vector<int>> var_adj_obj;
-    if (init_obj.size() >= 4 && init_obj.size() <= 500000 && wcnf.orig_vars <= 500000) {
-        var_adj_obj.resize(static_cast<size_t>(wcnf.orig_vars) + 1);
-        std::unordered_map<int, int> var_to_obj;
-        var_to_obj.reserve(init_obj.size() * 2);
-        for (const auto& [w, b] : init_obj) var_to_obj[std::abs(b)] = b;
+    if (init_obj.size() >= 4 && init_obj.size() <= 500000 && init_max_var <= 600000 &&
+        glassmax::rss_budget_ok(((static_cast<size_t>(init_max_var) * 64ULL) >> 20) + 32ULL, 900)) {
+        var_adj_obj.resize(static_cast<size_t>(init_max_var) + 1);
+        std::vector<std::vector<int>> orig_v_to_obj(static_cast<size_t>(wcnf.orig_vars) + 1);
+        std::unordered_map<int, std::vector<int>> reif_seed_vars;
+        reif_seed_vars.reserve(std::min<size_t>(reif_soft_idx.size() + 16, init_obj.size()) * 2 + 16);
+
+        for (const auto& [w, b] : init_obj) {
+            int bv = std::abs(b);
+            if (bv > 0 && bv <= wcnf.orig_vars) {
+                if (orig_v_to_obj[bv].size() < 16) orig_v_to_obj[bv].push_back(b);
+            } else if (bv > wcnf.orig_vars) {
+                size_t rk = static_cast<size_t>(bv - wcnf.orig_vars - 1);
+                if (rk < reif_soft_idx.size()) {
+                    size_t si = reif_soft_idx[rk];
+                    uint64_t sbeg = wcnf.soft_offsets[si], send = wcnf.soft_offsets[si + 1];
+                    auto& svs = reif_seed_vars[bv];
+                    for (uint64_t idx = sbeg; idx < send && svs.size() < 6; ++idx) {
+                        int ov = std::abs(wcnf.soft_lits[idx]);
+                        if (ov > 0 && ov <= wcnf.orig_vars) {
+                            svs.push_back(ov);
+                            if (orig_v_to_obj[ov].size() < 16) orig_v_to_obj[ov].push_back(b);
+                        }
+                    }
+                }
+            }
+        }
+
         size_t direct_edges = 0;
+        // Connect objectives sharing an original variable (e.g., non-unit reified softs or opposite polarities)
+        for (int ov = 1; ov <= wcnf.orig_vars; ++ov) {
+            const auto& objs = orig_v_to_obj[ov];
+            if (objs.size() < 2) continue;
+            for (size_t a = 0; a < objs.size(); ++a) {
+                int va = std::abs(objs[a]);
+                if (var_adj_obj[va].size() >= 16) continue;
+                for (size_t b = 0; b < objs.size(); ++b) {
+                    if (a == b || objs[a] == objs[b]) continue;
+                    if (var_adj_obj[va].size() >= 16) break;
+                    if (std::find(var_adj_obj[va].begin(), var_adj_obj[va].end(), objs[b]) == var_adj_obj[va].end()) {
+                        var_adj_obj[va].push_back(objs[b]);
+                        ++direct_edges;
+                    }
+                }
+            }
+        }
+        // Connect objectives linked directly by hard clauses (len <= 12)
         for (size_t i = 0; i < nh; ++i) {
             if ((i & 16383U) == 0 && should_stop()) break;
-            uint32_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
+            uint64_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
             if (end - beg > 12) continue;
-            int found[12];
+            int found[24];
             int fn = 0;
-            for (uint32_t idx = beg; idx < end; ++idx) {
+            for (uint64_t idx = beg; idx < end && fn < 24; ++idx) {
                 int v = std::abs(wcnf.hard_lits[idx]);
-                auto it = var_to_obj.find(v);
-                if (it != var_to_obj.end()) found[fn++] = it->second;
+                if (v <= 0 || v > wcnf.orig_vars) continue;
+                int picked = 0;
+                for (int ob : orig_v_to_obj[v]) {
+                    found[fn++] = ob;
+                    if (++picked >= 2 || fn >= 24) break;
+                }
             }
             for (int a = 0; a < fn; ++a) {
                 int va = std::abs(found[a]);
                 if (var_adj_obj[va].size() >= 16) continue;
                 for (int b = 0; b < fn; ++b) {
-                    if (a == b) continue;
+                    if (a == b || found[a] == found[b]) continue;
                     if (var_adj_obj[va].size() >= 16) break;
-                    var_adj_obj[va].push_back(found[b]);
-                    ++direct_edges;
+                    if (std::find(var_adj_obj[va].begin(), var_adj_obj[va].end(), found[b]) == var_adj_obj[va].end()) {
+                        var_adj_obj[va].push_back(found[b]);
+                        ++direct_edges;
+                    }
                 }
             }
         }
@@ -2830,12 +3082,12 @@ int main(int argc, char** argv) {
             std::vector<std::vector<int>> hard_v_adj(static_cast<size_t>(wcnf.orig_vars) + 1);
             for (size_t i = 0; i < nh; ++i) {
                 if ((i & 16383U) == 0 && should_stop()) break;
-                uint32_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
+                uint64_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
                 if (end - beg < 2 || end - beg > 5) continue;
-                for (uint32_t a = beg; a < end; ++a) {
+                for (uint64_t a = beg; a < end; ++a) {
                     int va = std::abs(wcnf.hard_lits[a]);
                     if (va <= 0 || va > wcnf.orig_vars || hard_v_adj[va].size() >= 16) continue;
-                    for (uint32_t b = beg; b < end; ++b) {
+                    for (uint64_t b = beg; b < end; ++b) {
                         if (a == b) continue;
                         int vb = std::abs(wcnf.hard_lits[b]);
                         if (vb > 0 && vb <= wcnf.orig_vars && hard_v_adj[va].size() < 16) {
@@ -2852,11 +3104,23 @@ int main(int argc, char** argv) {
                 if ((oi & 4095U) == 0 && should_stop()) break;
                 int s_b = init_obj[oi].second;
                 int sv = std::abs(s_b);
-                if (sv <= 0 || sv > wcnf.orig_vars || var_adj_obj[sv].size() >= 12) continue;
+                if (sv <= 0 || sv > init_max_var || var_adj_obj[sv].size() >= 12) continue;
                 ++cur_stamp;
                 int qh = 0, qt = 0;
-                vis_stamp[sv] = cur_stamp;
-                q[qt] = sv; d[qt++] = 0;
+                if (sv <= wcnf.orig_vars) {
+                    vis_stamp[sv] = cur_stamp;
+                    q[qt] = sv; d[qt++] = 0;
+                } else {
+                    auto it_s = reif_seed_vars.find(sv);
+                    if (it_s != reif_seed_vars.end()) {
+                        for (int ov : it_s->second) {
+                            if (qt < 8 && vis_stamp[ov] != cur_stamp) {
+                                vis_stamp[ov] = cur_stamp;
+                                q[qt] = ov; d[qt++] = 0;
+                            }
+                        }
+                    }
+                }
                 while (qh < qt && qt < 48 && var_adj_obj[sv].size() < 16) {
                     int u = q[qh];
                     uint8_t du = d[qh++];
@@ -2864,11 +3128,13 @@ int main(int argc, char** argv) {
                     for (int nxt : hard_v_adj[u]) {
                         if (vis_stamp[nxt] == cur_stamp) continue;
                         vis_stamp[nxt] = cur_stamp;
-                        auto it = var_to_obj.find(nxt);
-                        if (it != var_to_obj.end()) {
-                            var_adj_obj[sv].push_back(it->second);
-                            if (var_adj_obj[sv].size() >= 16) break;
+                        for (int ob : orig_v_to_obj[nxt]) {
+                            if (ob != s_b) {
+                                var_adj_obj[sv].push_back(ob);
+                                if (var_adj_obj[sv].size() >= 16) break;
+                            }
                         }
+                        if (var_adj_obj[sv].size() >= 16) break;
                         if (qt < 48) { q[qt] = nxt; d[qt++] = static_cast<uint8_t>(du + 1); }
                     }
                 }
@@ -2888,29 +3154,33 @@ int main(int argc, char** argv) {
     bool warm_tot_active = false;
     bool warm_tot_core_boosted = false;
     bool warm_tot_level0_committed = false;
-    uint64_t warm_tot_base_lb = 0;
+    bool warm_tot_commit_allowed = true;
+    __uint128_t warm_tot_base_lb = 0;
     uint64_t warm_tot_committed_K = std::numeric_limits<uint64_t>::max();
     uint64_t win_lns_builds = 0;
 
     auto compute_warm_K = [&](uint64_t& out_K) -> bool {
         if (!coord.has_model) return false;
-        __uint128_t lb_base = static_cast<__uint128_t>(wcnf.base_cost) +
-                              static_cast<__uint128_t>(warm_tot_base_lb) * static_cast<__uint128_t>(w_gcd);
-        if (static_cast<__uint128_t>(coord.ub) <= lb_base) return false;
-        __uint128_t diff = static_cast<__uint128_t>(coord.ub) - lb_base;
-        uint64_t gap_sc = static_cast<uint64_t>(diff / static_cast<__uint128_t>(w_gcd));
+        __uint128_t lb_base = wcnf.base_cost + warm_tot_base_lb * static_cast<__uint128_t>(w_gcd);
+        if (coord.ub <= lb_base) return false;
+        __uint128_t diff = coord.ub - lb_base;
+        __uint128_t gap_sc = diff / static_cast<__uint128_t>(w_gcd);
         if (gap_sc == 0) return false;
-        out_K = gap_sc - 1ULL;
+        __uint128_t k128 = gap_sc - 1U;
+        if (k128 > std::numeric_limits<uint64_t>::max()) return false;
+        out_K = static_cast<uint64_t>(k128);
         return true;
     };
 
     auto sync_warm_tot_bound = [&]() {
-        if (!warm_tot_active || !warm_tot_level0_committed) return;
+        if (!warm_tot_active || exact_track || !warm_tot_commit_allowed) return;
         uint64_t K = 0;
         if (!compute_warm_K(K)) return;
         if (K < warm_tot_committed_K && K < warm_tot.root_size()) {
-            warm_tot.commit_unit_at_most(dual_solver, K);
-            warm_tot_committed_K = K;
+            if (warm_tot.commit_unit_at_most(dual_solver, K)) {
+                warm_tot_committed_K = K;
+                warm_tot_level0_committed = true;
+            }
         }
     };
 
@@ -2925,7 +3195,7 @@ int main(int argc, char** argv) {
             : std::min<uint64_t>(3500000ULL, std::max<uint64_t>(600000ULL, static_cast<uint64_t>(live_clauses_est) * 2ULL));
 
         // 1. Check if True Core-Boosted OLL residual space is valid & exact
-        bool can_cb = (coord.oll_lb_valid && cores_found > 0 && hardened_units == 0 && !active_w.empty());
+        bool can_cb = (coord.oll_lb_valid && oll_residual_complete && cores_found > 0 && hardened_units == 0 && !active_w.empty());
         if (can_cb) {
             for (const auto& kv : active_w) {
                 if (kv.second != 1ULL) { can_cb = false; break; }
@@ -2961,18 +3231,20 @@ int main(int argc, char** argv) {
 
         // 2. Estimate raw unfixed init_obj Totalizer for comparison
         size_t raw_unfixed_n = 0;
-        uint64_t raw_fixed_lb = init_lb_scaled;
+        __uint128_t raw_fixed_lb = init_lb_scaled;
         for (const auto& [w, b] : init_obj) {
             int fx = dual_solver.fixed(b);
             if (fx == 0) ++raw_unfixed_n;
             else if (fx == 1) ++raw_fixed_lb;
         }
-        __uint128_t raw_lb128 = static_cast<__uint128_t>(wcnf.base_cost) +
-                                static_cast<__uint128_t>(raw_fixed_lb) * static_cast<__uint128_t>(w_gcd);
-        if (static_cast<__uint128_t>(coord.ub) <= raw_lb128) {
+        __uint128_t raw_lb128 = wcnf.base_cost + raw_fixed_lb * static_cast<__uint128_t>(w_gcd);
+        if (coord.ub <= raw_lb128) {
             coord.claim_optimum("v3_fixed_opt", true, format_stats("v3_fixed_opt").c_str());
         }
-        uint64_t raw_gap = static_cast<uint64_t>((static_cast<__uint128_t>(coord.ub) - raw_lb128) / static_cast<__uint128_t>(w_gcd));
+        __uint128_t raw_gap128 = (coord.ub - raw_lb128) / static_cast<__uint128_t>(w_gcd);
+        uint64_t raw_gap = (raw_gap128 > std::numeric_limits<uint64_t>::max())
+                               ? std::numeric_limits<uint64_t>::max()
+                               : static_cast<uint64_t>(raw_gap128);
         uint64_t raw_K = (raw_gap > 0) ? (raw_gap - 1ULL) : 0ULL;
         size_t raw_cap = static_cast<size_t>(std::min<uint64_t>(raw_unfixed_n, raw_K + 1ULL));
         uint64_t raw_est_cl = glassmax_v3::LazyTotalizer::estimate_clauses(raw_unfixed_n, raw_cap);
@@ -2980,10 +3252,13 @@ int main(int argc, char** argv) {
         // Pick Core-Boosted residual only when meaningfully smaller (avoid 2-level Totalizer indirection when marginal)
         bool use_cb = can_cb && (force_v3_cblsu || cb_est_cl <= (raw_est_cl * 85ULL) / 100ULL);
         uint64_t chosen_est_cl = use_cb ? cb_est_cl : raw_est_cl;
-        if (!force_v3_cblsu && chosen_est_cl > max_cl_budget) return false;
+        if (!force_v3_cblsu && chosen_est_cl > max_cl_budget) {
+            ++g_telemetry.enc_refusals;
+            return false;
+        }
 
         std::vector<int> tot_lits;
-        uint64_t base_lb = 0;
+        __uint128_t base_lb = 0;
         uint64_t target_K = 0;
         const int uw_aux_beg = dual_next_var;
 
@@ -3018,13 +3293,15 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            __uint128_t lb_now = static_cast<__uint128_t>(wcnf.base_cost) +
-                                 static_cast<__uint128_t>(base_lb) * static_cast<__uint128_t>(w_gcd);
-            if (static_cast<__uint128_t>(coord.ub) <= lb_now) {
+            __uint128_t lb_now = wcnf.base_cost + base_lb * static_cast<__uint128_t>(w_gcd);
+            if (coord.ub <= lb_now) {
                 coord.claim_optimum("v3_cb_fixed_opt", true, format_stats("v3_cb_fixed").c_str());
             }
-            uint64_t g_now = static_cast<uint64_t>((static_cast<__uint128_t>(coord.ub) - lb_now) / static_cast<__uint128_t>(w_gcd));
-            target_K = g_now - 1ULL;
+            __uint128_t g_now128 = (coord.ub - lb_now) / static_cast<__uint128_t>(w_gcd);
+            uint64_t g_now = (g_now128 > std::numeric_limits<uint64_t>::max())
+                                 ? std::numeric_limits<uint64_t>::max()
+                                 : static_cast<uint64_t>(g_now128);
+            target_K = (g_now > 0) ? (g_now - 1ULL) : 0ULL;
         } else {
             base_lb = raw_fixed_lb;
             tot_lits.reserve(raw_unfixed_n);
@@ -3054,11 +3331,11 @@ int main(int argc, char** argv) {
         }
 
         // Anytime mode: commit Level-0 unit bound & freeze OLL (max Level-0 BCP + backbone probing!)
+        warm_tot_commit_allowed = true;
         if (!exact_track) {
-            warm_tot_level0_committed = true;
             dual_halted_safely = true;
-            if (target_K < warm_tot.root_size()) {
-                warm_tot.commit_unit_at_most(dual_solver, target_K);
+            if (target_K < warm_tot.root_size() && warm_tot.commit_unit_at_most(dual_solver, target_K)) {
+                warm_tot_level0_committed = true;
                 warm_tot_committed_K = target_K;
             }
         }
@@ -3078,6 +3355,7 @@ int main(int argc, char** argv) {
         if (!warm_tot_active || !coord.has_model || coord.optimal_by_bounds()) return coord.optimal_by_bounds();
         auto t_wl = std::chrono::steady_clock::now();
         uint64_t conf_start = CaDiCaL::GlassBox::conflicts(dual_solver);
+        glassmax_v3::ScopedStabilizeReset stab_reset(dual_solver);
 
         if (uw_lsu_step == 0) {
             CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, coord.best_model, wcnf.orig_vars);
@@ -3090,8 +3368,7 @@ int main(int argc, char** argv) {
 
             uint64_t K = 0;
             if (!compute_warm_K(K)) {
-                CaDiCaL::GlassBox::clear_forced_phases(dual_solver, wcnf.orig_vars);
-                dual_solver.set("stabilizeonly", 0);
+                CaDiCaL::GlassBox::clear_forced_phases(dual_solver);
                 return true;
             }
             if (K >= warm_tot.root_size()) break;
@@ -3099,13 +3376,15 @@ int main(int argc, char** argv) {
             double rem = safety_wall - elapsed_sec(t_wl);
             if (rem <= 0.03) break;
 
-            bool use_torc = ((uw_lsu_step & 1) == 0);
-            dual_solver.set("stabilizeonly", use_torc ? 1 : 0);
+            const int mode = uw_lsu_step % 3;
+            const bool use_torc = (mode != 2);
+            CaDiCaL::GlassBox::set_stabilize_only(dual_solver, mode == 0);
+            std::unique_ptr<glassmax_v3::ScopedForcedPhases> forced_guard;
             if (use_torc) {
                 torc_ctrl.on_new_incumbent(dual_solver, coord.ub, wcnf.orig_vars, init_obj, coord.best_model, lit_sat_cb);
-                CaDiCaL::GlassBox::apply_aperture_torc(dual_solver, init_obj_lits_vec, coord.best_model, wcnf.orig_vars);
+                forced_guard = std::make_unique<glassmax_v3::ScopedForcedPhases>(dual_solver, init_obj_lits_vec, coord.best_model, wcnf.orig_vars);
             } else {
-                CaDiCaL::GlassBox::clear_forced_phases(dual_solver, wcnf.orig_vars);
+                CaDiCaL::GlassBox::clear_forced_phases(dual_solver);
             }
             int r = 0;
             uint64_t chunk_confs = 0;
@@ -3134,6 +3413,7 @@ int main(int argc, char** argv) {
                                  elapsed_sec(t_c));
                 }
             }
+            if (forced_guard) forced_guard->release();
 
             if (r == 10) {
                 auto m = extract_model_from(dual_solver);
@@ -3144,24 +3424,22 @@ int main(int argc, char** argv) {
                         sync_warm_tot_bound();
                     }
                     CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, coord.best_model, wcnf.orig_vars);
-                    uw_lsu_step = use_torc ? 0 : 1;  // Keep riding whichever mode broke through
+                    uw_lsu_step = mode;  // Keep riding whichever mode broke through
                 } else {
                     break;
                 }
             } else if (r == 20) {
-                CaDiCaL::GlassBox::clear_forced_phases(dual_solver, wcnf.orig_vars);
-                dual_solver.set("stabilizeonly", 0);
+                CaDiCaL::GlassBox::clear_forced_phases(dual_solver);
                 return true;  // UNSAT under exact (res_sum <= K) -> PROVEN OPTIMUM!
             } else {
-                if (chunk_confs >= 8000ULL) uw_lsu_step ^= 1;  // Toggle Torc<->Escape only after real conflict stall
+                if (chunk_confs >= 8000ULL) uw_lsu_step = (mode + 1) % 3;  // Advance mode only after real conflict stall
                 int used_now = static_cast<int>(CaDiCaL::GlassBox::conflicts(dual_solver) - conf_start);
                 if (used_now >= conf_budget_total || elapsed_sec(t_wl) + 0.05 >= safety_wall || should_stop()) {
                     break;
                 }
             }
         }
-        CaDiCaL::GlassBox::clear_forced_phases(dual_solver, wcnf.orig_vars);
-        dual_solver.set("stabilizeonly", 0);
+        CaDiCaL::GlassBox::clear_forced_phases(dual_solver);
         return coord.optimal_by_bounds();
     };
 
@@ -3191,7 +3469,7 @@ int main(int argc, char** argv) {
                                             init_lb_scaled, w_gcd, 2000000ULL, true, dual_halted_safely, stop_cb, p_opt)) {
             if (w_engine.run_exact_rem_lsu(dual_solver, dual_next_var, wcnf, coord, w_gcd,
                                            sat_calls, 500000, 10.0,
-                                           extract_cb, stop_cb, make_wall_term, [&]() {})) {
+                                           extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {})) {
                 coord.claim_optimum("v3_w_exact_opt", true, format_stats("v3_w_exact").c_str());
             }
         } else if (p_opt) {
@@ -3265,7 +3543,7 @@ int main(int argc, char** argv) {
         double obv_wall = all_init_unit ? 4.00 : 6.00;
         for (int ow = 0; ow < obv_waves; ++ow) {
             if (should_stop() || coord.optimal_by_bounds()) break;
-            uint64_t ub0 = coord.ub;
+            __uint128_t ub0 = coord.ub;
             uint64_t drops = glassmax_v3::run_ums_obv_bs(
                 dual_solver, wcnf, coord, init_obj, all_init_unit,
                 sat_calls, obv_conf, obv_wall, 101ULL + static_cast<uint64_t>(obv_wave_id++) * 1009ULL,
@@ -3277,13 +3555,18 @@ int main(int argc, char** argv) {
         }
     }
 
-    // S1: Fast Core-Boost OLL Probe (deterministic 2500-conflict cap, high safety wall ceiling)
+    // S1: Fast Core-Boost OLL Probe (deterministic 2500-conflict cap, adaptive extension when productive!)
     if (!should_stop() && !coord.optimal_by_bounds()) {
         int cb_conf = exact_track
             ? std::clamp(static_cast<int>(first_model_work * 2.0 + 4500.0), 4500, 16000)
             : 2500;
         double cb_wall = exact_track ? 5.00 : 2.50;
+        uint64_t cores0 = cores_found;
         run_dual_oll_slice(cb_conf, cb_wall);
+        if (!exact_track && (cores_found - cores0) >= 4ULL && !dual_halted_safely &&
+            !should_stop() && !coord.optimal_by_bounds() && glassmax::rss_budget_ok(64, 1024)) {
+            run_dual_oll_slice(3500, 3.00);
+        }
     }
 
     // S2: Improvement-Extended NuWLS Runway + Connected Windowed LNS + Polosat
@@ -3299,7 +3582,7 @@ int main(int argc, char** argv) {
             export_units_to_nuwls();
             nuwls.search(coord, s2_sls_flips, s2_sls_wall, false, s2_sls_fut, s2_sls_pat, true);
             if (nuwls.has_near_feas && !should_stop() && !coord.optimal_by_bounds()) {
-                uint64_t ub_pre = coord.ub;
+                __uint128_t ub_pre = coord.ub;
                 CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, nuwls.near_feas_model, wcnf.orig_vars);
                 nuwls.has_near_feas = false;
                 nuwls.near_feas_cost = std::numeric_limits<uint64_t>::max();
@@ -3356,15 +3639,15 @@ int main(int argc, char** argv) {
 
     // ========================================================================
     // Phase 3A-UW: Complete Single-Warm Synergy Loop (ZERO cold primal_solver!)
-    //   Fixes dead-arm backoff: UW_LSU scales deep (1x..32x), while stalled
-    //   UW_SLS / UW_POLOSAT stay tight (<= 2.5s) once warm_tot is active!
+    //   - Decoupled UW_OBV vs UW_WIN_LNS arms
+    //   - Time-normalized log-gap reward & non-bloating Totalizer scale bounds
     // ========================================================================
     if (!exact_track && all_init_unit && !should_stop() && !coord.optimal_by_bounds()) {
-        enum UWArm { UW_LSU = 0, UW_POLOSAT = 1, UW_SLS = 2, UW_WIN_LNS = 3, UW_NUM = 4 };
-        double uw_yield[UW_NUM] = {0.52, 0.36, 0.34, 0.30};
-        int uw_pulls[UW_NUM] = {0, 0, 0, 0};
-        int uw_empty[UW_NUM] = {0, 0, 0, 0};
-        double uw_scale[UW_NUM] = {1.0, 1.0, 1.0, 1.0};
+        enum UWArm { UW_LSU = 0, UW_POLOSAT = 1, UW_SLS = 2, UW_WIN_LNS = 3, UW_OBV = 4, UW_NUM = 5 };
+        double uw_yield[UW_NUM] = {0.52, 0.36, 0.34, 0.32, 0.24};
+        int uw_pulls[UW_NUM] = {0, 0, 0, 0, 0};
+        int uw_empty[UW_NUM] = {0, 0, 0, 0, 0};
+        double uw_scale[UW_NUM] = {1.0, 1.0, 1.0, 1.0, 1.0};
         int uw_epoch = 0;
         int uw_no_imp_epochs = 0;
 
@@ -3372,7 +3655,7 @@ int main(int argc, char** argv) {
             if (should_stop()) coord.emit_anytime_and_exit();
             ++uw_epoch;
 
-            // Stall-triggered Totalizer promotion: unlock full formula-proportional cap once SLS+LNS yield diminishes
+            // Stall-triggered Totalizer promotion: formula-proportional cap once SLS+LNS yield diminishes
             if (!warm_tot_active) {
                 bool uw_sls_done = !nuwls.eligible() || nuwls.last_call_infeas_stall || uw_empty[UW_SLS] >= 1;
                 bool lns_cooled = uw_sls_done && (uw_no_imp_epochs >= 2 || uw_empty[UW_WIN_LNS] >= 1);
@@ -3388,20 +3671,25 @@ int main(int argc, char** argv) {
                 : 1e9;
             bool compact_tot = (warm_tot_active && uw_enc_ratio <= 0.40);
             bool mid_tot = (warm_tot_active && uw_enc_ratio <= 1.50);
+            bool bloated_tot = (warm_tot_active && uw_enc_ratio > 2.50);
             bool avail[UW_NUM] = {
                 warm_tot_active,
                 coord.has_model && !init_obj.empty() && !(compact_tot && uw_empty[UW_POLOSAT] >= 2),
                 nuwls.eligible() && coord.has_model,
-                !warm_tot_level0_committed && !compact_tot && coord.has_model && !init_obj.empty()
+                !warm_tot_level0_committed && !compact_tot && coord.has_model && !init_obj.empty() && init_obj.size() <= 100000,
+                coord.has_model && !init_obj.empty() && !compact_tot && !(warm_tot_active && uw_empty[UW_OBV] >= 1)
             };
 
             int chosen = UW_POLOSAT;
             double best_sc = -1.0;
             for (int a = 0; a < UW_NUM; ++a) {
                 if (!avail[a]) continue;
-                if (uw_pulls[a] == 0) { chosen = a; break; }
-                double exp_b = 0.12 * std::sqrt(std::log(static_cast<double>(uw_epoch + 2)) /
-                                                static_cast<double>(uw_pulls[a]));
+                // Only force initial 1-pull on core arms (skip forced pull on OBV when warm_tot is already active)
+                if (uw_pulls[a] == 0 && (a != UW_OBV || !warm_tot_active)) { chosen = a; break; }
+                double exp_b = (uw_pulls[a] > 0)
+                    ? (0.12 * std::sqrt(std::log(static_cast<double>(uw_epoch + 2)) /
+                                        static_cast<double>(uw_pulls[a])))
+                    : 0.20;
                 double lsu_bonus = (a == UW_LSU && (compact_tot || mid_tot) && uw_empty[UW_LSU] < 2)
                                        ? ((compact_tot ? 0.35 : 0.32) / (1.0 + static_cast<double>(uw_empty[UW_LSU])))
                                        : 0.0;
@@ -3410,17 +3698,23 @@ int main(int argc, char** argv) {
             }
 
             uint64_t gap_before = std::max<uint64_t>(1ULL, coord.gap_real());
-            uint64_t ub_before = coord.ub;
-            if (trace) std::fprintf(stderr, "[t=%.3f] Phase 3A-UW ep=%d arm=%d ub=%llu\n", elapsed_sec(t_start), uw_epoch, chosen, static_cast<unsigned long long>(ub_before));
+            __uint128_t ub_before = coord.ub;
+            if (trace) std::fprintf(stderr, "[t=%.3f] Phase 3A-UW ep=%d arm=%d ub=%s\n", elapsed_sec(t_start), uw_epoch, chosen, glassmax::u128_to_str(ub_before).c_str());
+            auto arm_t0 = std::chrono::steady_clock::now();
+            g_telemetry.arm_calls[chosen]++;
             uw_pulls[chosen]++;
             double mult = std::min(32.0, uw_scale[chosen]);
             double work_spent = 1.0;
+            bool arm_executed = true;
 
             if (chosen == UW_LSU) {
                 double w0 = solver_work_units(dual_solver);
-                int base_c = compact_tot ? 64000 : 32000;
-                int conf_b = static_cast<int>(static_cast<double>(base_c) * mult);
-                double safety_w = std::min(45.0, (compact_tot ? 18.0 : 12.0) * std::sqrt(mult));
+                double max_lsu_mult = !bloated_tot ? mult : std::min(4.0, mult);
+                int base_c = compact_tot ? 64000 : (bloated_tot ? 16000 : 32000);
+                int conf_b = static_cast<int>(static_cast<double>(base_c) * max_lsu_mult);
+                double safety_w = !bloated_tot
+                                      ? std::min(45.0, (compact_tot ? 18.0 : 12.0) * std::sqrt(max_lsu_mult))
+                                      : std::min(12.0, 6.0 * std::sqrt(max_lsu_mult));
                 if (run_warm_tot_lsu(conf_b, safety_w)) {
                     coord.claim_optimum(warm_tot_core_boosted ? "v3_cb_tot_opt" : "v3_warm_tot_opt",
                                         true, format_stats("v3_cb_tot").c_str());
@@ -3456,6 +3750,7 @@ int main(int argc, char** argv) {
                 double sls_fut = lsu_stalled ? 2.2 : 1.2;
                 export_units_to_nuwls();
                 uint64_t actual_flips = nuwls.search(coord, flips_b, safety_w, false, sls_fut, 2.0, true);
+                if (actual_flips == 0 && !nuwls.has_near_feas) arm_executed = false;
                 work_spent = std::max(1.0, static_cast<double>(actual_flips) / 25.0);
                 sync_warm_tot_bound();
                 // SLS Near-Feasible -> Warm CDCL Micro-Repair Handoff (turns near-feas SLS valleys into verified models!)
@@ -3482,33 +3777,48 @@ int main(int argc, char** argv) {
                         coord.claim_optimum("v3_repair_tot_opt", true, format_stats("v3_repair").c_str());
                     }
                 }
-            } else {
+            } else if (chosen == UW_WIN_LNS) {
                 double w0 = solver_work_units(dual_solver);
                 double eff_lns_m = (uw_empty[chosen] >= 2) ? 1.0 : std::min(6.0, mult);
                 int conf_b = static_cast<int>(8000.0 * eff_lns_m);
                 double safety_w = (uw_empty[chosen] >= 2) ? 1.5 : std::min(7.0, 2.0 * std::sqrt(eff_lns_m));
-                uint64_t win_d = 0;
-                if ((++win_lns_builds & 3ULL) != 0ULL && init_obj.size() <= 100000) {
-                    win_d = glassmax_v3::run_windowed_lns_totalizer(
-                        dual_solver, dual_next_var, wcnf, coord, init_obj, var_adj_obj,
-                        sat_calls, std::min(conf_b, 8000), safety_w, static_cast<uint64_t>(win_lns_builds) * 997ULL,
-                        extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_warm_tot_bound(); }, &hot_core_lits);
-                } else {
-                    win_d = glassmax_v3::run_ums_obv_bs(
-                        dual_solver, wcnf, coord, init_obj, true,
-                        sat_calls, std::min(conf_b, 8000), std::min(safety_w, 2.5), static_cast<uint64_t>(obv_wave_id++) * 7919ULL,
-                        extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_warm_tot_bound(); });
-                }
+                uint64_t calls0 = sat_calls;
+                uint64_t win_d = glassmax_v3::run_windowed_lns_totalizer(
+                    dual_solver, dual_next_var, wcnf, coord, init_obj, var_adj_obj,
+                    sat_calls, std::min(conf_b, 8000), safety_w, static_cast<uint64_t>(++win_lns_builds) * 997ULL,
+                    extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_warm_tot_bound(); }, &hot_core_lits);
+                if (sat_calls == calls0) arm_executed = false;
                 if (win_d > 0 && nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
+                    nuwls.search(coord, 150000ULL, 0.25, true);
+                    sync_warm_tot_bound();
+                }
+                work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
+            } else {  // UW_OBV (decoupled clause-free prefix OBV-BS!)
+                double w0 = solver_work_units(dual_solver);
+                double eff_obv_m = (uw_empty[chosen] >= 2) ? 1.0 : std::min(4.0, mult);
+                int conf_b = static_cast<int>(6000.0 * eff_obv_m);
+                double safety_w = (uw_empty[chosen] >= 2) ? 1.5 : std::min(4.5, 2.0 * std::sqrt(eff_obv_m));
+                uint64_t obv_d = glassmax_v3::run_ums_obv_bs(
+                    dual_solver, wcnf, coord, init_obj, true,
+                    sat_calls, std::min(conf_b, 12000), safety_w, static_cast<uint64_t>(obv_wave_id++) * 7919ULL,
+                    extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_warm_tot_bound(); });
+                if (obv_d > 0 && nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
                     nuwls.search(coord, 150000ULL, 0.25, true);
                     sync_warm_tot_bound();
                 }
                 work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
             }
 
-            uint64_t d_ub = (coord.has_model && coord.ub < ub_before) ? (ub_before - coord.ub) : 0ULL;
-            double frac = static_cast<double>(d_ub) / static_cast<double>(gap_before);
-            double inst_y = std::min(2.5, (frac * 10000.0) / std::max(500.0, work_spent));
+            __uint128_t d_ub = (coord.has_model && coord.ub < ub_before) ? (ub_before - coord.ub) : 0;
+            uint64_t gap_after = std::max<uint64_t>(1ULL, coord.gap_real());
+            if (g_telemetry.enabled) {
+                g_telemetry.arm_sec[chosen] += elapsed_sec(arm_t0);
+                if (d_ub > 0) g_telemetry.arm_imp[chosen]++;
+            }
+            double log_gain = (d_ub > 0 && gap_before > gap_after)
+                ? (std::log(static_cast<double>(gap_before) + 1.0) - std::log(static_cast<double>(gap_after) + 1.0))
+                : 0.0;
+            double inst_y = std::min(2.5, (log_gain * 10000.0) / std::max(500.0, work_spent));
             uw_yield[chosen] = 0.65 * uw_yield[chosen] + 0.35 * inst_y;
             if (d_ub > 0) {
                 uw_no_imp_epochs = 0;
@@ -3517,10 +3827,14 @@ int main(int argc, char** argv) {
             } else {
                 ++uw_no_imp_epochs;
                 uw_empty[chosen] += (chosen == UW_SLS && nuwls.last_call_infeas_stall) ? 2 : 1;
-                if (chosen == UW_LSU || chosen == UW_WIN_LNS) {
-                    uw_scale[chosen] = std::min(32.0, uw_scale[chosen] * 2.0);
-                } else {
-                    uw_scale[chosen] = std::min(4.0, uw_scale[chosen] * 1.5);
+                if (arm_executed) {
+                    if (chosen == UW_LSU && !bloated_tot) {
+                        uw_scale[chosen] = std::min(32.0, uw_scale[chosen] * 2.0);
+                    } else if (chosen == UW_WIN_LNS) {
+                        uw_scale[chosen] = std::min(16.0, uw_scale[chosen] * 1.5);
+                    } else {
+                        uw_scale[chosen] = std::min(4.0, uw_scale[chosen] * 1.5);
+                    }
                 }
             }
         }
@@ -3623,8 +3937,10 @@ int main(int argc, char** argv) {
             }
 
             uint64_t gap_before = std::max<uint64_t>(1ULL, coord.gap_real());
-            uint64_t ub_before = coord.ub;
-            if (trace) std::fprintf(stderr, "[t=%.3f] Phase 3B-W ep=%d arm=%d ub=%llu\n", elapsed_sec(t_start), w_epoch, chosen, static_cast<unsigned long long>(ub_before));
+            __uint128_t ub_before = coord.ub;
+            if (trace) std::fprintf(stderr, "[t=%.3f] Phase 3B-W ep=%d arm=%d ub=%s\n", elapsed_sec(t_start), w_epoch, chosen, glassmax::u128_to_str(ub_before).c_str());
+            auto arm_t0 = std::chrono::steady_clock::now();
+            g_telemetry.arm_calls[chosen]++;
             w_pulls[chosen]++;
             double mult = std::min(32.0, w_scale[chosen]);
             double work_spent = 1.0;
@@ -3647,7 +3963,7 @@ int main(int argc, char** argv) {
                 } else if (w_engine.exact_rem_active) {
                     if (w_engine.run_exact_rem_lsu(dual_solver, dual_next_var, wcnf, coord, w_gcd,
                                                    sat_calls, conf_b, safety_w,
-                                                   extract_cb, stop_cb, make_wall_term, on_w_improve)) {
+                                                   extract_cb, lit_sat_cb, stop_cb, make_wall_term, on_w_improve)) {
                         coord.claim_optimum("v3_w_exact_opt", true, format_stats("v3_w_exact").c_str());
                     }
                 } else {
@@ -3732,7 +4048,11 @@ int main(int argc, char** argv) {
                 work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
             }
 
-            uint64_t d_ub = (coord.has_model && coord.ub < ub_before) ? (ub_before - coord.ub) : 0ULL;
+            __uint128_t d_ub = (coord.has_model && coord.ub < ub_before) ? (ub_before - coord.ub) : 0;
+            if (g_telemetry.enabled) {
+                g_telemetry.arm_sec[chosen] += elapsed_sec(arm_t0);
+                if (d_ub > 0) g_telemetry.arm_imp[chosen]++;
+            }
             double frac = static_cast<double>(d_ub) / static_cast<double>(gap_before);
             double inst_y = std::min(2.5, (frac * 10000.0) / std::max(500.0, work_spent));
             w_yield[chosen] = 0.65 * w_yield[chosen] + 0.35 * inst_y;
@@ -3793,8 +4113,8 @@ int main(int argc, char** argv) {
         }
 
         uint64_t gap_before = std::max<uint64_t>(1ULL, coord.gap_real());
-        uint64_t ub_before = coord.ub;
-        uint64_t lb_before = coord.real_lb_clamped();
+        __uint128_t ub_before = coord.ub;
+        __uint128_t lb_before = coord.real_lb_128();
         arm_pulls[chosen]++;
 
         double mult = std::min(32.0, arm_work_scale[chosen]);
@@ -3870,8 +4190,8 @@ int main(int argc, char** argv) {
             work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
         }
 
-        uint64_t d_ub = (coord.has_model && coord.ub < ub_before) ? (ub_before - coord.ub) : 0ULL;
-        uint64_t d_lb = (coord.real_lb_clamped() > lb_before) ? (coord.real_lb_clamped() - lb_before) : 0ULL;
+        __uint128_t d_ub = (coord.has_model && coord.ub < ub_before) ? (ub_before - coord.ub) : 0;
+        __uint128_t d_lb = (coord.real_lb_128() > lb_before) ? (coord.real_lb_128() - lb_before) : 0;
         bool productive = (d_ub > 0 || d_lb > 0);
 
         double lb_weight = exact_track ? 1.0 : 0.02;

@@ -39,6 +39,54 @@ void GlassBox::set_phase(Solver& s, GlassPhase phase) {
     }
 }
 
+void GlassBox::set_stabilize_only(Solver& s, bool on) {
+    Internal* in = s.internal;
+    if (!in->lim.initialized) {
+        in->opts.stabilizeonly = on ? 1 : 0;
+        return;
+    }
+    if (on) {
+        in->opts.stabilizeonly = 1;
+        if (in->opts.stabilize && !in->stable) {
+            in->stable = true;
+            in->swap_averages();
+        }
+    } else {
+        in->opts.stabilizeonly = 0;
+    }
+}
+
+bool GlassBox::is_stable(const Solver& s) {
+    return s.internal->stable;
+}
+
+void GlassBox::set_chrono(Solver& s, bool on) {
+    s.internal->opts.chrono = on ? 1 : 0;
+}
+
+void GlassBox::set_phase_option(Solver& s, int phase_val) {
+    s.internal->opts.phase = phase_val ? 1 : 0;
+}
+
+void GlassBox::set_search_inproc(Solver& s, bool lucky, bool walk, bool elim, bool probe, bool vivify) {
+    Internal* in = s.internal;
+    in->opts.lucky = lucky ? 1 : 0;
+    in->opts.walk = walk ? 1 : 0;
+    in->opts.elim = elim ? 1 : 0;
+    in->opts.probe = probe ? 1 : 0;
+    in->opts.vivify = vivify ? 1 : 0;
+}
+
+void GlassBox::disable_heavy_inproc(Solver& s) {
+    Internal* in = s.internal;
+    in->opts.fastelim = 0;
+    in->opts.congruence = 0;
+    in->opts.sweep = 0;
+    in->opts.backbone = 0;
+    in->opts.ternary = 0;
+    in->opts.condition = 0;
+}
+
 int GlassBox::trail_size(const Solver& s) {
     return s.internal->get_trail_size();
 }
@@ -200,6 +248,50 @@ void GlassBox::seed_nontarget_saved_phases(Solver& s, const std::vector<int8_t>&
     }
 }
 
+void GlassBox::push_aperture_torc(Solver& s, const std::vector<int>& obj_lits,
+                                   const std::vector<int8_t>& model, int orig_vars,
+                                   ForcedPhaseSnapshot& snap) {
+    External* ext = s.external;
+    Internal* in = s.internal;
+    const int forced_sz = static_cast<int>(in->phases.forced.size());
+    std::vector<uint8_t> recorded(static_cast<size_t>(forced_sz), 0);
+    for (const auto& kv : snap.prev) {
+        if (kv.first > 0 && kv.first < forced_sz) recorded[static_cast<size_t>(kv.first)] = 1;
+    }
+    auto set_forced = [&](int idx, signed char ph) {
+        if (idx <= 0 || idx >= forced_sz) return;
+        if (!recorded[static_cast<size_t>(idx)]) {
+            recorded[static_cast<size_t>(idx)] = 1;
+            snap.prev.push_back({idx, in->phases.forced[idx]});
+        }
+        in->phases.forced[idx] = ph;
+    };
+    const int lim = std::min<int>(orig_vars, static_cast<int>(model.size()) - 1);
+    for (int v = 1; v <= lim; ++v) {
+        int ilit = lookup_live_ilit(ext, in, v);
+        if (!ilit) continue;
+        signed char want = (model[v] == 1) ? static_cast<signed char>(1) : static_cast<signed char>(-1);
+        set_forced(std::abs(ilit), (ilit > 0) ? want : static_cast<signed char>(-want));
+    }
+    for (int elit : obj_lits) {
+        int ilit = lookup_live_ilit(ext, in, elit);
+        if (!ilit) continue;
+        set_forced(std::abs(ilit), (ilit > 0) ? static_cast<signed char>(-1) : static_cast<signed char>(1));
+    }
+}
+
+void GlassBox::pop_forced_phases(Solver& s, ForcedPhaseSnapshot& snap) {
+    Internal* in = s.internal;
+    const int forced_sz = static_cast<int>(in->phases.forced.size());
+    for (size_t i = snap.prev.size(); i-- > 0;) {
+        int idx = snap.prev[i].first;
+        if (idx > 0 && idx < forced_sz) {
+            in->phases.forced[idx] = snap.prev[i].second;
+        }
+    }
+    snap.prev.clear();
+}
+
 void GlassBox::apply_aperture_torc(Solver& s, const std::vector<int>& obj_lits,
                                    const std::vector<int8_t>& model, int orig_vars) {
     External* ext = s.external;
@@ -226,16 +318,9 @@ void GlassBox::apply_aperture_torc(Solver& s, const std::vector<int>& obj_lits,
 }
 
 void GlassBox::clear_forced_phases(Solver& s, int max_var) {
-    External* ext = s.external;
+    (void)max_var;
     Internal* in = s.internal;
-    const int forced_sz = static_cast<int>(in->phases.forced.size());
-    const int lim = std::min<int>(max_var, ext->max_var);
-    for (int v = 1; v <= lim; ++v) {
-        int ilit = lookup_live_ilit(ext, in, v);
-        if (!ilit) continue;
-        int idx = std::abs(ilit);
-        if (idx > 0 && idx < forced_sz) in->phases.forced[idx] = 0;
-    }
+    std::fill(in->phases.forced.begin(), in->phases.forced.end(), static_cast<signed char>(0));
 }
 
 void GlassBox::update_torc_cons_from_solver(Solver& s) {

@@ -20,7 +20,7 @@ struct PrepStats {
     size_t soft_ssr_lits = 0;
     size_t soft_merged = 0;
     size_t unit_pairs_canceled = 0;
-    uint64_t base_cost_gain = 0;
+    __uint128_t base_cost_gain = 0;
 };
 
 inline uint64_t pack_lit_pair(int a, int b) {
@@ -49,7 +49,7 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
     if (wcnf.unsat_hard || wcnf.orig_vars <= 0) return st;
 
     const int n = wcnf.orig_vars;
-    const uint64_t base0 = wcnf.base_cost;
+    const __uint128_t base0 = wcnf.base_cost;
 
     // ------------------------------------------------------------------------
     // Pass 1: Exact Hard Unit Propagation to Fixpoint
@@ -74,7 +74,7 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
     };
 
     for (size_t i = 0; i < nh; ++i) {
-        uint32_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
+        uint64_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
         if (end == beg) { wcnf.unsat_hard = true; return st; }
         if (end - beg == 1) {
             if (!enqueue_unit(wcnf.hard_lits[beg])) return st;
@@ -82,31 +82,34 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
     }
 
     if (!unit_q.empty() && !stop_fn()) {
-        if (wcnf.hard_lits.size() <= 25000000ULL) {
+        const size_t est_occ_mb = ((wcnf.hard_lits.size() * 8ULL + nh * 8ULL) >> 20) + 16ULL;
+        if (wcnf.hard_lits.size() <= 25000000ULL && glassmax::rss_budget_ok(est_occ_mb)) {
             // Fast O(touched) occurrence-list UP to exact fixpoint
-            std::vector<uint32_t> occ_cnt(static_cast<size_t>(2 * n + 2), 0);
+            std::vector<uint64_t> occ_cnt(static_cast<size_t>(n) * 2ULL + 2ULL, 0);
             auto lidx = [](int l) -> size_t {
-                return static_cast<size_t>(l > 0 ? (2 * l) : (2 * (-l) + 1));
+                int64_t v = (l > 0) ? (2LL * static_cast<int64_t>(l))
+                                    : (2LL * static_cast<int64_t>(-l) + 1LL);
+                return static_cast<size_t>(v);
             };
             std::vector<uint32_t> rem_len(nh, 0);
             std::vector<uint8_t> cl_sat(nh, 0);
             for (size_t i = 0; i < nh; ++i) {
-                uint32_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
-                rem_len[i] = end - beg;
+                uint64_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
+                rem_len[i] = static_cast<uint32_t>(end - beg);
                 if (rem_len[i] <= 1) continue;
-                for (uint32_t idx = beg; idx < end; ++idx) {
+                for (uint64_t idx = beg; idx < end; ++idx) {
                     int l = wcnf.hard_lits[idx];
                     if (std::abs(l) <= n) ++occ_cnt[lidx(l)];
                 }
             }
-            std::vector<uint32_t> occ_off(occ_cnt.size() + 1, 0);
+            std::vector<uint64_t> occ_off(occ_cnt.size() + 1, 0);
             for (size_t i = 0; i < occ_cnt.size(); ++i) occ_off[i + 1] = occ_off[i] + occ_cnt[i];
-            std::vector<uint32_t> occ_cl(occ_off.back(), 0);
-            std::vector<uint32_t> fill = occ_off;
+            std::vector<uint32_t> occ_cl(static_cast<size_t>(occ_off.back()), 0);
+            std::vector<uint64_t> fill = occ_off;
             for (size_t i = 0; i < nh; ++i) {
-                uint32_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
+                uint64_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
                 if (end - beg <= 1) continue;
-                for (uint32_t idx = beg; idx < end; ++idx) {
+                for (uint64_t idx = beg; idx < end; ++idx) {
                     int l = wcnf.hard_lits[idx];
                     if (std::abs(l) <= n) occ_cl[fill[lidx(l)]++] = static_cast<uint32_t>(i);
                 }
@@ -117,12 +120,12 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
                 int u = unit_q[qh];
                 // Mark clauses containing +u as satisfied
                 size_t pi = lidx(u);
-                for (uint32_t k = occ_off[pi]; k < occ_off[pi + 1]; ++k) {
+                for (uint64_t k = occ_off[pi]; k < occ_off[pi + 1]; ++k) {
                     cl_sat[occ_cl[k]] = 1;
                 }
                 // Shorten clauses containing -u
                 size_t ni = lidx(-u);
-                for (uint32_t k = occ_off[ni]; k < occ_off[ni + 1]; ++k) {
+                for (uint64_t k = occ_off[ni]; k < occ_off[ni + 1]; ++k) {
                     uint32_t ci = occ_cl[k];
                     if (cl_sat[ci]) continue;
                     if (rem_len[ci] > 0) --rem_len[ci];
@@ -132,8 +135,8 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
                     }
                     if (rem_len[ci] == 1) {
                         int sole = 0;
-                        uint32_t beg = wcnf.hard_offsets[ci], end = wcnf.hard_offsets[ci + 1];
-                        for (uint32_t idx = beg; idx < end; ++idx) {
+                        uint64_t beg = wcnf.hard_offsets[ci], end = wcnf.hard_offsets[ci + 1];
+                        for (uint64_t idx = beg; idx < end; ++idx) {
                             int l = wcnf.hard_lits[idx];
                             int v = std::abs(l);
                             int8_t av = assign[v];
@@ -153,10 +156,10 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
                 size_t prev_q = unit_q.size();
                 for (size_t i = 0; i < nh; ++i) {
                     if ((i & 8191U) == 0 && stop_fn()) break;
-                    uint32_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
+                    uint64_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
                     int unass_cnt = 0, sole = 0;
                     bool sat = false;
-                    for (uint32_t idx = beg; idx < end; ++idx) {
+                    for (uint64_t idx = beg; idx < end; ++idx) {
                         int l = wcnf.hard_lits[idx];
                         int8_t av = assign[std::abs(l)];
                         if (av == 0) { sole = l; ++unass_cnt; }
@@ -175,8 +178,8 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
 
     // Rebuild simplified hard & soft clauses if any units were propagated
     if (!unit_q.empty() && !stop_fn()) {
-        std::vector<int> new_hlits;
-        std::vector<uint32_t> new_hoff;
+        std::vector<int32_t> new_hlits;
+        std::vector<uint64_t> new_hoff;
         new_hlits.reserve(wcnf.hard_lits.size());
         new_hoff.reserve(nh + unit_q.size() + 1);
         new_hoff.push_back(0);
@@ -184,16 +187,16 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
         // Emit forced unit clauses first so every downstream solver enforces them at Level 0!
         for (int u : unit_q) {
             new_hlits.push_back(u);
-            new_hoff.push_back(static_cast<uint32_t>(new_hlits.size()));
+            new_hoff.push_back(static_cast<uint64_t>(new_hlits.size()));
         }
 
         std::vector<int> tmp;
         tmp.reserve(64);
         for (size_t i = 0; i < nh; ++i) {
-            uint32_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
+            uint64_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
             bool sat = false;
             tmp.clear();
-            for (uint32_t idx = beg; idx < end; ++idx) {
+            for (uint64_t idx = beg; idx < end; ++idx) {
                 int l = wcnf.hard_lits[idx];
                 int8_t av = assign[std::abs(l)];
                 if (av == 0) {
@@ -206,19 +209,28 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
             if (sat) { ++st.hard_dropped; continue; }
             if (tmp.empty()) { wcnf.unsat_hard = true; return st; }
             new_hlits.insert(new_hlits.end(), tmp.begin(), tmp.end());
-            new_hoff.push_back(static_cast<uint32_t>(new_hlits.size()));
+            new_hoff.push_back(static_cast<uint64_t>(new_hlits.size()));
         }
         wcnf.hard_lits.swap(new_hlits);
         wcnf.hard_offsets.swap(new_hoff);
         nh = wcnf.num_hard();
 
         // Simplify soft clauses under forced units
-        std::vector<glassmax::SoftClause> new_soft;
-        new_soft.reserve(wcnf.soft_clauses.size());
-        for (auto& sc : wcnf.soft_clauses) {
+        const size_t ns = wcnf.num_soft();
+        std::vector<int32_t> new_slits;
+        std::vector<uint64_t> new_soff;
+        std::vector<uint64_t> new_sw;
+        new_slits.reserve(wcnf.soft_lits.size());
+        new_soff.reserve(ns + 1);
+        new_sw.reserve(ns);
+        new_soff.push_back(0);
+        for (size_t si = 0; si < ns; ++si) {
+            uint64_t beg = wcnf.soft_offsets[si], end = wcnf.soft_offsets[si + 1];
+            uint64_t w = wcnf.soft_weights[si];
             bool sat = false;
             tmp.clear();
-            for (int l : sc.lits) {
+            for (uint64_t idx = beg; idx < end; ++idx) {
+                int l = wcnf.soft_lits[idx];
                 int8_t av = assign[std::abs(l)];
                 if (av == 0) {
                     tmp.push_back(l);
@@ -232,24 +244,27 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
                 continue;
             }
             if (tmp.empty()) {
-                wcnf.base_cost += sc.weight;
+                wcnf.base_cost += w;
                 continue;
             }
-            sc.lits.swap(tmp);
-            new_soft.push_back(std::move(sc));
+            new_slits.insert(new_slits.end(), tmp.begin(), tmp.end());
+            new_soff.push_back(static_cast<uint64_t>(new_slits.size()));
+            new_sw.push_back(w);
         }
-        wcnf.soft_clauses.swap(new_soft);
+        wcnf.soft_lits.swap(new_slits);
+        wcnf.soft_offsets.swap(new_soff);
+        wcnf.soft_weights.swap(new_sw);
     }
 
     // ------------------------------------------------------------------------
     // Pass 2: Binary-Hard Soft Subsumption & Self-Subsuming Resolution (SSR)
     // ------------------------------------------------------------------------
-    if (!wcnf.soft_clauses.empty() && nh > 0 && !stop_fn()) {
+    if (wcnf.num_soft() > 0 && nh > 0 && !stop_fn()) {
         std::unordered_set<uint64_t> bin_hard;
         bin_hard.reserve(std::min<size_t>(nh, 524288));
         size_t bin_cnt = 0;
         for (size_t i = 0; i < nh && bin_cnt < 1000000; ++i) {
-            uint32_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
+            uint64_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
             if (end - beg == 2) {
                 int a = wcnf.hard_lits[beg], b = wcnf.hard_lits[beg + 1];
                 if (a > b) std::swap(a, b);
@@ -262,23 +277,34 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
                 if (a > b) std::swap(a, b);
                 return bin_hard.find(pack_lit_pair(a, b)) != bin_hard.end();
             };
-            std::vector<glassmax::SoftClause> kept;
-            kept.reserve(wcnf.soft_clauses.size());
-            for (size_t si = 0; si < wcnf.soft_clauses.size(); ++si) {
+            const size_t ns = wcnf.num_soft();
+            std::vector<int32_t> kept_slits;
+            std::vector<uint64_t> kept_soff;
+            std::vector<uint64_t> kept_sw;
+            kept_slits.reserve(wcnf.soft_lits.size());
+            kept_soff.reserve(ns + 1);
+            kept_sw.reserve(ns);
+            kept_soff.push_back(0);
+            for (size_t si = 0; si < ns; ++si) {
                 if ((si & 8191U) == 0 && stop_fn()) {
-                    for (size_t k = si; k < wcnf.soft_clauses.size(); ++k) kept.push_back(std::move(wcnf.soft_clauses[k]));
+                    for (size_t k = si; k < ns; ++k) {
+                        uint64_t kb = wcnf.soft_offsets[k], ke = wcnf.soft_offsets[k + 1];
+                        kept_slits.insert(kept_slits.end(), wcnf.soft_lits.begin() + kb, wcnf.soft_lits.begin() + ke);
+                        kept_soff.push_back(static_cast<uint64_t>(kept_slits.size()));
+                        kept_sw.push_back(wcnf.soft_weights[k]);
+                    }
                     break;
                 }
-                auto& sc = wcnf.soft_clauses[si];
-                size_t k = sc.lits.size();
+                uint64_t sbeg = wcnf.soft_offsets[si], send = wcnf.soft_offsets[si + 1];
+                size_t k = static_cast<size_t>(send - sbeg);
+                bool subsumed = false;
+                uint16_t dead_mask = 0;
                 if (k >= 2 && k <= 16) {
-                    bool subsumed = false;
-                    uint16_t dead_mask = 0;
                     for (size_t a = 0; a < k && !subsumed; ++a) {
                         if (dead_mask & (1U << a)) continue;
                         for (size_t b = a + 1; b < k; ++b) {
                             if (dead_mask & (1U << b)) continue;
-                            int la = sc.lits[a], lb = sc.lits[b];
+                            int la = wcnf.soft_lits[sbeg + a], lb = wcnf.soft_lits[sbeg + b];
                             if (has_bin(la, lb)) {
                                 subsumed = true;
                                 break;
@@ -296,47 +322,58 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
                             }
                         }
                     }
-                    if (subsumed) {
-                        ++st.soft_sat_dropped;
-                        continue;
-                    }
-                    if (dead_mask != 0) {
-                        std::vector<int> nl;
-                        nl.reserve(k);
-                        for (size_t a = 0; a < k; ++a) {
-                            if (!(dead_mask & (1U << a))) nl.push_back(sc.lits[a]);
-                        }
-                        sc.lits.swap(nl);
-                    }
                 }
-                kept.push_back(std::move(sc));
+                if (subsumed) {
+                    ++st.soft_sat_dropped;
+                    continue;
+                }
+                if (dead_mask != 0) {
+                    for (size_t a = 0; a < k; ++a) {
+                        if (!(dead_mask & (1U << a))) kept_slits.push_back(wcnf.soft_lits[sbeg + a]);
+                    }
+                } else {
+                    kept_slits.insert(kept_slits.end(), wcnf.soft_lits.begin() + sbeg, wcnf.soft_lits.begin() + send);
+                }
+                kept_soff.push_back(static_cast<uint64_t>(kept_slits.size()));
+                kept_sw.push_back(wcnf.soft_weights[si]);
             }
-            wcnf.soft_clauses.swap(kept);
+            wcnf.soft_lits.swap(kept_slits);
+            wcnf.soft_offsets.swap(kept_soff);
+            wcnf.soft_weights.swap(kept_sw);
         }
     }
 
     // ------------------------------------------------------------------------
     // Pass 3: Exact Soft Clause Deduplication + Complementary Unit Cancellation
     // ------------------------------------------------------------------------
-    if (!wcnf.soft_clauses.empty() && !stop_fn()) {
+    const size_t ns3 = wcnf.num_soft();
+    if (ns3 > 0 && ns3 <= 2500000ULL && !stop_fn() &&
+        glassmax::rss_budget_ok(((wcnf.soft_lits.size() * 16ULL + ns3 * 96ULL) >> 20) + 16ULL)) {
         std::unordered_map<int, uint64_t> unit_soft_w;
-        unit_soft_w.reserve(wcnf.soft_clauses.size());
+        unit_soft_w.reserve(ns3);
         std::unordered_map<std::vector<int>, size_t, VecIntHash> multi_idx;
-        multi_idx.reserve(wcnf.soft_clauses.size() / 2 + 16);
-        std::vector<glassmax::SoftClause> merged_multi;
-        merged_multi.reserve(wcnf.soft_clauses.size() / 2 + 16);
+        multi_idx.reserve(ns3 / 2 + 16);
+        std::vector<int32_t> m_slits;
+        std::vector<uint64_t> m_soff{0};
+        std::vector<uint64_t> m_sw;
+        m_slits.reserve(wcnf.soft_lits.size());
+        m_soff.reserve(ns3 / 2 + 16);
+        m_sw.reserve(ns3 / 2 + 16);
 
-        const uint64_t MAX_SAFE_W = std::numeric_limits<uint64_t>::max() / 4ULL;
+        const uint64_t MAX_U64 = std::numeric_limits<uint64_t>::max();
+        std::vector<int> cl_buf;
+        cl_buf.reserve(32);
 
-        for (auto& sc : wcnf.soft_clauses) {
-            if (sc.weight == 0) continue;
-            if (sc.lits.size() == 1) {
-                int l = sc.lits[0];
-                uint64_t w = sc.weight;
+        for (size_t si = 0; si < ns3; ++si) {
+            uint64_t w = wcnf.soft_weights[si];
+            if (w == 0) continue;
+            uint64_t sbeg = wcnf.soft_offsets[si], send = wcnf.soft_offsets[si + 1];
+            if (send - sbeg == 1) {
+                int l = wcnf.soft_lits[sbeg];
                 auto opp = unit_soft_w.find(-l);
                 if (opp != unit_soft_w.end() && opp->second > 0) {
                     uint64_t c = std::min(w, opp->second);
-                    wcnf.base_cost += c;
+                    wcnf.base_cost += static_cast<__uint128_t>(c);
                     w -= c;
                     opp->second -= c;
                     ++st.unit_pairs_canceled;
@@ -345,54 +382,75 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
                 if (w > 0) {
                     auto it = unit_soft_w.find(l);
                     if (it != unit_soft_w.end()) {
-                        if (it->second <= MAX_SAFE_W && w <= MAX_SAFE_W) {
+                        if (w <= MAX_U64 - it->second) {
                             it->second += w;
                             ++st.soft_merged;
                         } else {
-                            merged_multi.push_back({w, {l}});
+                            m_slits.push_back(l);
+                            m_soff.push_back(static_cast<uint64_t>(m_slits.size()));
+                            m_sw.push_back(w);
                         }
                     } else {
                         unit_soft_w.emplace(l, w);
                     }
                 }
             } else {
-                std::sort(sc.lits.begin(), sc.lits.end());
-                auto it = multi_idx.find(sc.lits);
-                if (it != multi_idx.end() &&
-                    merged_multi[it->second].weight <= MAX_SAFE_W && sc.weight <= MAX_SAFE_W) {
-                    merged_multi[it->second].weight += sc.weight;
+                cl_buf.assign(wcnf.soft_lits.begin() + sbeg, wcnf.soft_lits.begin() + send);
+                std::sort(cl_buf.begin(), cl_buf.end());
+                auto it = multi_idx.find(cl_buf);
+                if (it != multi_idx.end() && w <= MAX_U64 - m_sw[it->second]) {
+                    m_sw[it->second] += w;
                     ++st.soft_merged;
                 } else {
-                    if (it == multi_idx.end()) multi_idx.emplace(sc.lits, merged_multi.size());
-                    merged_multi.push_back(std::move(sc));
+                    if (it == multi_idx.end()) multi_idx.emplace(cl_buf, m_sw.size());
+                    m_slits.insert(m_slits.end(), cl_buf.begin(), cl_buf.end());
+                    m_soff.push_back(static_cast<uint64_t>(m_slits.size()));
+                    m_sw.push_back(w);
                 }
             }
         }
 
-        // Rebuild deterministic sorted soft_clauses
+        // Rebuild deterministic sorted soft CSR
         std::vector<std::pair<int, uint64_t>> units_vec(unit_soft_w.begin(), unit_soft_w.end());
         std::sort(units_vec.begin(), units_vec.end());
 
-        std::vector<glassmax::SoftClause> final_soft;
-        final_soft.reserve(units_vec.size() + merged_multi.size());
+        std::vector<int32_t> final_slits;
+        std::vector<uint64_t> final_soff;
+        std::vector<uint64_t> final_sw;
+        final_slits.reserve(units_vec.size() + m_slits.size());
+        final_soff.reserve(units_vec.size() + m_sw.size() + 1);
+        final_sw.reserve(units_vec.size() + m_sw.size());
+        final_soff.push_back(0);
         for (const auto& [l, w] : units_vec) {
-            if (w > 0) final_soft.push_back({w, {l}});
+            if (w > 0) {
+                final_slits.push_back(l);
+                final_soff.push_back(static_cast<uint64_t>(final_slits.size()));
+                final_sw.push_back(w);
+            }
         }
-        for (auto& sc : merged_multi) {
-            if (sc.weight > 0) final_soft.push_back(std::move(sc));
+        for (size_t mi = 0; mi < m_sw.size(); ++mi) {
+            if (m_sw[mi] > 0) {
+                uint64_t b = m_soff[mi], e = m_soff[mi + 1];
+                final_slits.insert(final_slits.end(), m_slits.begin() + b, m_slits.begin() + e);
+                final_soff.push_back(static_cast<uint64_t>(final_slits.size()));
+                final_sw.push_back(m_sw[mi]);
+            }
         }
-        wcnf.soft_clauses.swap(final_soft);
+        wcnf.soft_lits.swap(final_slits);
+        wcnf.soft_offsets.swap(final_soff);
+        wcnf.soft_weights.swap(final_sw);
     }
 
     // ------------------------------------------------------------------------
     // Pass 4: Exact Hard Clause Deduplication (when nh <= 1.5M)
     // ------------------------------------------------------------------------
     nh = wcnf.num_hard();
-    if (nh > 1 && nh <= 1500000 && !stop_fn()) {
+    if (nh > 1 && nh <= 1500000 && !stop_fn() &&
+        glassmax::rss_budget_ok(((wcnf.hard_lits.size() * 16ULL + nh * 96ULL) >> 20) + 16ULL)) {
         std::unordered_set<std::vector<int>, VecIntHash> seen_h;
         seen_h.reserve(nh);
-        std::vector<int> new_hlits;
-        std::vector<uint32_t> new_hoff;
+        std::vector<int32_t> new_hlits;
+        std::vector<uint64_t> new_hoff;
         new_hlits.reserve(wcnf.hard_lits.size());
         new_hoff.reserve(nh + 1);
         new_hoff.push_back(0);
@@ -402,17 +460,17 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
         for (size_t i = 0; i < nh; ++i) {
             if ((i & 16383U) == 0 && stop_fn()) {
                 for (size_t k = i; k < nh; ++k) {
-                    uint32_t b = wcnf.hard_offsets[k], e = wcnf.hard_offsets[k + 1];
+                    uint64_t b = wcnf.hard_offsets[k], e = wcnf.hard_offsets[k + 1];
                     new_hlits.insert(new_hlits.end(), wcnf.hard_lits.begin() + b, wcnf.hard_lits.begin() + e);
-                    new_hoff.push_back(static_cast<uint32_t>(new_hlits.size()));
+                    new_hoff.push_back(static_cast<uint64_t>(new_hlits.size()));
                 }
                 break;
             }
-            uint32_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
+            uint64_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
             cl.assign(wcnf.hard_lits.begin() + beg, wcnf.hard_lits.begin() + end);
             if (seen_h.insert(cl).second) {
                 new_hlits.insert(new_hlits.end(), cl.begin(), cl.end());
-                new_hoff.push_back(static_cast<uint32_t>(new_hlits.size()));
+                new_hoff.push_back(static_cast<uint64_t>(new_hlits.size()));
             } else {
                 ++st.hard_deduped;
             }

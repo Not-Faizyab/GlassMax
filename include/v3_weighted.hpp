@@ -27,7 +27,8 @@ namespace glassmax_v3 {
 struct TorcController {
     bool initialized = false;
     bool initial_tsb_done = false;
-    uint64_t last_seeded_ub = std::numeric_limits<uint64_t>::max();
+    bool has_seeded = false;
+    __uint128_t last_seeded_ub = 0;
 
     void init(CaDiCaL::Solver& s, const std::vector<std::pair<uint64_t, int>>& init_obj, int orig_vars) {
         std::vector<int> lits;
@@ -39,10 +40,11 @@ struct TorcController {
     }
 
     template <typename SatLitFn>
-    void on_new_incumbent(CaDiCaL::Solver& s, uint64_t cur_ub, int orig_vars,
+    void on_new_incumbent(CaDiCaL::Solver& s, __uint128_t cur_ub, int orig_vars,
                           const std::vector<std::pair<uint64_t, int>>& obj,
                           const std::vector<int8_t>& best_model, SatLitFn&& lit_sat) {
-        if (!initialized || best_model.empty() || cur_ub >= last_seeded_ub) return;
+        if (!initialized || best_model.empty() || (has_seeded && cur_ub >= last_seeded_ub)) return;
+        has_seeded = true;
         last_seeded_ub = cur_ub;
         CaDiCaL::GlassBox::update_torc_cons_from_model(s, best_model, orig_vars);
 
@@ -89,6 +91,46 @@ public:
     ~ScopedTorcPhases() { CaDiCaL::GlassBox::set_torc_enabled(s, false); }
 };
 
+class ScopedForcedPhases {
+public:
+    CaDiCaL::Solver& s;
+    CaDiCaL::ForcedPhaseSnapshot snap;
+    bool active = false;
+    ScopedForcedPhases(CaDiCaL::Solver& solver, const std::vector<int>& obj_lits,
+                       const std::vector<int8_t>& model, int orig_vars)
+        : s(solver), active(true) {
+        CaDiCaL::GlassBox::push_aperture_torc(s, obj_lits, model, orig_vars, snap);
+    }
+    void release() {
+        if (active) {
+            CaDiCaL::GlassBox::pop_forced_phases(s, snap);
+            active = false;
+        }
+    }
+    ~ScopedForcedPhases() { release(); }
+};
+
+struct ActRetireGuard {
+    CaDiCaL::Solver& s;
+    int act;
+    bool retired = false;
+    ActRetireGuard(CaDiCaL::Solver& solver, int a) : s(solver), act(a) {}
+    void retire() {
+        if (!retired) {
+            retired = true;
+            s.add(-act);
+            s.add(0);
+        }
+    }
+    ~ActRetireGuard() { retire(); }
+};
+
+struct ScopedStabilizeReset {
+    CaDiCaL::Solver& s;
+    explicit ScopedStabilizeReset(CaDiCaL::Solver& solver) : s(solver) {}
+    ~ScopedStabilizeReset() { CaDiCaL::GlassBox::set_stabilize_only(s, false); }
+};
+
 // ============================================================================
 // 2. CompactWeightedAdder: Balanced FIFO Half-Sided Binary Adder Tree
 //    - 100% monotonically sound (2c + s >= a + b + d) & complete
@@ -104,12 +146,42 @@ public:
 
     static uint64_t estimate_clauses(const std::vector<std::pair<uint64_t, int>>& wlits) {
         if (wlits.empty()) return 0;
-        uint64_t total_bits = 0;
+        uint64_t cnt[128] = {};
+        size_t max_b = 0;
+        bool any = false;
         for (const auto& [w, b] : wlits) {
-            total_bits += static_cast<uint64_t>(__builtin_popcountll(w));
+            if (w == 0) continue;
+            uint64_t tmp = w;
+            while (tmp) {
+                size_t bit = static_cast<size_t>(__builtin_ctzll(tmp));
+                tmp &= (tmp - 1ULL);
+                cnt[bit]++;
+                if (bit > max_b) max_b = bit;
+                any = true;
+            }
         }
-        // Each full adder consumes 1 net bit and adds 7 clauses; upper bound ~ 4.2 * total_bits
-        return total_bits * 5ULL + 128ULL;
+        if (!any) return 0;
+        uint64_t clauses = 0;
+        for (size_t b = 0; b <= max_b; ++b) {
+            if (cnt[b] >= 3) {
+                uint64_t fa = (cnt[b] - 1ULL) / 2ULL;
+                clauses += 7ULL * fa;
+                cnt[b] -= 2ULL * fa;
+                if (b + 1 < 128) {
+                    cnt[b + 1] += fa;
+                    if (b + 1 > max_b) max_b = b + 1;
+                }
+            }
+            if (cnt[b] == 2) {
+                clauses += 3ULL;
+                cnt[b] = 1ULL;
+                if (b + 1 < 128) {
+                    cnt[b + 1] += 1ULL;
+                    if (b + 1 > max_b) max_b = b + 1;
+                }
+            }
+        }
+        return clauses;
     }
 
     template <typename StopFn>
@@ -136,12 +208,21 @@ public:
             }
         }
         if (cols.empty()) return false;
+        uint64_t est_cl = estimate_clauses(wlits);
+        if (est_cl > max_clauses) return false;
+        if (est_cl > 50000ULL && !glassmax::rss_budget_ok(((est_cl * 80ULL) >> 20) + 32ULL)) {
+            return false;
+        }
 
+        uint64_t next_poll = 4096ULL;
         out_bits.reserve(cols.size() + 16);
         for (size_t b = 0; b < cols.size(); ++b) {
             size_t head = 0;
             while (cols[b].size() - head >= 3) {
-                if ((clauses_added & 4095U) == 0 && (stop_fn() || clauses_added > max_clauses)) return false;
+                if (clauses_added >= next_poll) {
+                    next_poll = clauses_added + 4096ULL;
+                    if (stop_fn() || clauses_added > max_clauses) return false;
+                }
                 int x = cols[b][head++];
                 int y = cols[b][head++];
                 int z = cols[b][head++];
@@ -161,7 +242,10 @@ public:
                 cols[b + 1].push_back(car_v);
             }
             if (cols[b].size() - head == 2) {
-                if ((clauses_added & 4095U) == 0 && (stop_fn() || clauses_added > max_clauses)) return false;
+                if (clauses_added >= next_poll) {
+                    next_poll = clauses_added + 4096ULL;
+                    if (stop_fn() || clauses_added > max_clauses) return false;
+                }
                 int x = cols[b][head++];
                 int y = cols[b][head++];
                 int sum_v = next_var++;
@@ -277,7 +361,7 @@ public:
         q_sim.reserve(classes.size() * 2 + 2);
         for (const auto& cls : classes) {
             if (stop_fn()) return false;
-            sim_clauses += sim_tot(cls.lits.size(), cls.co);
+            sim_clauses += LazyTotalizer::estimate_clauses(cls.lits.size(), cls.co);
             if (sim_clauses > max_clauses) return false;
             std::vector<uint64_t> wts;
             wts.reserve(cls.co);
@@ -287,6 +371,26 @@ public:
             q_sim.push_back(std::move(wts));
         }
 
+        const bool use_direct_stamp = (cap_sum <= 262144ULL);
+        std::vector<uint32_t> stamp;
+        uint32_t epoch = 0;
+        if (use_direct_stamp) stamp.assign(static_cast<size_t>(cap_sum) + 1ULL, 0U);
+
+        auto push_dedup_sum = [&](std::vector<uint64_t>& dst, uint64_t s_val, size_t compact_thresh) {
+            if (use_direct_stamp) {
+                if (stamp[static_cast<size_t>(s_val)] != epoch) {
+                    stamp[static_cast<size_t>(s_val)] = epoch;
+                    dst.push_back(s_val);
+                }
+            } else {
+                dst.push_back(s_val);
+                if (dst.size() >= compact_thresh) {
+                    std::sort(dst.begin(), dst.end());
+                    dst.erase(std::unique(dst.begin(), dst.end()), dst.end());
+                }
+            }
+        };
+
         size_t sim_head = 0;
         while (q_sim.size() - sim_head > 1) {
             if (stop_fn()) return false;
@@ -294,31 +398,49 @@ public:
             const auto& R = q_sim[sim_head++];
 
             std::vector<uint64_t> wts;
-            wts.reserve(std::min<size_t>(cap_sum + 1, L.size() + R.size() + L.size() * R.size()));
-            for (uint64_t w1 : L) wts.push_back(w1);
-            for (uint64_t w2 : R) wts.push_back(w2);
+            size_t base_reserve = L.size() + R.size() + 64;
+            if (use_direct_stamp) {
+                ++epoch;
+                if (epoch == 0) {
+                    std::fill(stamp.begin(), stamp.end(), 0U);
+                    epoch = 1;
+                }
+                base_reserve = std::min<size_t>(static_cast<size_t>(cap_sum) + 1ULL, base_reserve);
+            }
+            wts.reserve(base_reserve);
+            size_t compact_thresh = std::max<size_t>(4096ULL, (L.size() + R.size()) * 4ULL);
+            for (uint64_t w1 : L) push_dedup_sum(wts, w1, compact_thresh);
+            for (uint64_t w2 : R) push_dedup_sum(wts, w2, compact_thresh);
 
             uint64_t cross_cl = 0;
+            uint64_t base_node_cl = static_cast<uint64_t>(L.size()) + static_cast<uint64_t>(R.size());
             for (uint64_t w1 : L) {
                 if (w1 >= cap_sum) break;
                 for (uint64_t w2 : R) {
                     if (w2 >= cap_sum) break;
                     ++cross_cl;
-                    if (w1 + w2 >= cap_sum) {
-                        wts.push_back(cap_sum);
+                    if (sim_clauses + base_node_cl + cross_cl > max_clauses) return false;
+                    if (w1 >= cap_sum - w2) {
+                        push_dedup_sum(wts, cap_sum, compact_thresh);
                         break;  // Order chain on R subsumes all larger w2!
                     }
-                    wts.push_back(w1 + w2);
+                    push_dedup_sum(wts, w1 + w2, compact_thresh);
                 }
             }
             std::sort(wts.begin(), wts.end());
-            wts.erase(std::unique(wts.begin(), wts.end()), wts.end());
+            if (!use_direct_stamp) {
+                wts.erase(std::unique(wts.begin(), wts.end()), wts.end());
+            }
 
-            uint64_t node_cl = static_cast<uint64_t>(L.size()) + static_cast<uint64_t>(R.size()) +
-                               cross_cl + (wts.size() > 1 ? static_cast<uint64_t>(wts.size() - 1) : 0ULL);
+            uint64_t node_cl = base_node_cl + cross_cl +
+                               (wts.size() > 1 ? static_cast<uint64_t>(wts.size() - 1) : 0ULL);
             if (sim_clauses + node_cl > max_clauses) return false;
             sim_clauses += node_cl;
             q_sim.push_back(std::move(wts));
+        }
+
+        if (sim_clauses > 50000ULL && !glassmax::rss_budget_ok(((sim_clauses * 80ULL) >> 20) + 32ULL)) {
+            return false;
         }
 
         // Phase 2: Emit Class LazyTotalizers + Order-Pruned GTE bottom-up (guaranteed <= max_clauses)
@@ -342,6 +464,10 @@ public:
             q_emit.push_back(std::move(node));
         }
 
+        std::vector<int> sum_to_var;
+        if (use_direct_stamp) sum_to_var.assign(static_cast<size_t>(cap_sum) + 1ULL, 0);
+        uint64_t next_poll = clauses_added + 4096ULL;
+
         size_t emit_head = 0;
         while (q_emit.size() - emit_head > 1) {
             if (stop_fn()) return false;
@@ -350,46 +476,64 @@ public:
 
             std::vector<uint64_t> sums;
             sums.reserve(L.size() + R.size() + 64);
-            for (const auto& p : L) sums.push_back(p.first);
-            for (const auto& p : R) sums.push_back(p.first);
+            if (use_direct_stamp) {
+                ++epoch;
+                if (epoch == 0) {
+                    std::fill(stamp.begin(), stamp.end(), 0U);
+                    epoch = 1;
+                }
+            }
+            size_t compact_thresh = std::max<size_t>(4096ULL, (L.size() + R.size()) * 4ULL);
+            for (const auto& p : L) push_dedup_sum(sums, p.first, compact_thresh);
+            for (const auto& p : R) push_dedup_sum(sums, p.first, compact_thresh);
             for (const auto& p1 : L) {
                 if (p1.first >= cap_sum) break;
                 for (const auto& p2 : R) {
                     if (p2.first >= cap_sum) break;
-                    if (p1.first + p2.first >= cap_sum) {
-                        sums.push_back(cap_sum);
+                    if (p1.first >= cap_sum - p2.first) {
+                        push_dedup_sum(sums, cap_sum, compact_thresh);
                         break;
                     }
-                    sums.push_back(p1.first + p2.first);
+                    push_dedup_sum(sums, p1.first + p2.first, compact_thresh);
                 }
             }
             std::sort(sums.begin(), sums.end());
-            sums.erase(std::unique(sums.begin(), sums.end()), sums.end());
+            if (!use_direct_stamp) {
+                sums.erase(std::unique(sums.begin(), sums.end()), sums.end());
+            }
 
             NodeOut out;
             out.reserve(sums.size());
-            std::unordered_map<uint64_t, int> sum_var;
-            sum_var.reserve(sums.size() * 2 + 4);
             for (uint64_t sv : sums) {
                 int v = next_var++;
                 out.push_back({sv, v});
-                sum_var[sv] = v;
+                if (use_direct_stamp) sum_to_var[static_cast<size_t>(sv)] = v;
             }
+            auto lookup_out = [&](uint64_t ws) -> int {
+                if (use_direct_stamp) return sum_to_var[static_cast<size_t>(ws)];
+                auto it = std::lower_bound(out.begin(), out.end(), ws,
+                                           [](const auto& a, uint64_t v) { return a.first < v; });
+                return it->second;
+            };
+
             for (const auto& [w1, l1] : L) {
-                s.add(-l1); s.add(sum_var[w1]); s.add(0);
+                s.add(-l1); s.add(lookup_out(w1)); s.add(0);
                 ++clauses_added;
             }
             for (const auto& [w2, l2] : R) {
-                s.add(-l2); s.add(sum_var[w2]); s.add(0);
+                s.add(-l2); s.add(lookup_out(w2)); s.add(0);
                 ++clauses_added;
             }
             for (const auto& [w1, l1] : L) {
                 if (w1 >= cap_sum) break;
-                if ((clauses_added & 4095U) == 0 && stop_fn()) return false;
+                if (clauses_added >= next_poll) {
+                    next_poll = clauses_added + 4096ULL;
+                    if (stop_fn()) return false;
+                }
                 for (const auto& [w2, l2] : R) {
                     if (w2 >= cap_sum) break;
                     uint64_t ws = (w1 <= cap_sum - w2) ? (w1 + w2) : cap_sum;
-                    s.add(-l1); s.add(-l2); s.add(sum_var[ws]); s.add(0);
+                    s.add(-l1); s.add(-l2); s.add(lookup_out(ws)); s.add(0);
                     ++clauses_added;
                     if (ws >= cap_sum) break;
                 }
@@ -498,13 +642,13 @@ public:
         const glassmax::WCNF& wcnf,
         const CoordT& coord,
         const std::vector<std::pair<uint64_t, int>>& init_obj,
-        uint64_t init_lb_scaled,
+        __uint128_t init_lb_scaled,
         uint64_t w_gcd,
         bool& dual_halted_safely) {
 
         if (!coord.has_model || peeled_end >= init_obj.size()) return 0;
 
-        __uint128_t fixed_lb_sc = static_cast<__uint128_t>(init_lb_scaled) + bmo_locked_lb_sc;
+        __uint128_t fixed_lb_sc = init_lb_scaled + bmo_locked_lb_sc;
         for (size_t i = peeled_end; i < init_obj.size(); ++i) {
             if (s.fixed(init_obj[i].second) == 1) {
                 fixed_lb_sc += static_cast<__uint128_t>(init_obj[i].first);
@@ -735,6 +879,7 @@ public:
         if (bmo_exhausted || !coord.has_model || coord.optimal_by_bounds()) return coord.optimal_by_bounds();
         auto t0 = std::chrono::steady_clock::now();
         uint64_t conf_start = CaDiCaL::GlassBox::conflicts(s);
+        ScopedStabilizeReset stab_reset(s);
         if (bmo_lsu_step == 0) {
             CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
         }
@@ -781,8 +926,7 @@ public:
                 bool was_last = cur_bmo.is_last;
                 cur_bmo.active = false;
                 if (was_last) {
-                    CaDiCaL::GlassBox::clear_forced_phases(s, wcnf.orig_vars);
-                    s.set("stabilizeonly", 0);
+                    CaDiCaL::GlassBox::clear_forced_phases(s);
                     return true;
                 }
                 continue;
@@ -792,18 +936,21 @@ public:
             if (rem <= 0.03) break;
             auto term = make_term(rem);
 
-            bool use_torc = ((bmo_lsu_step & 1) == 0);
-            s.set("stabilizeonly", use_torc ? 1 : 0);
+            const int mode = bmo_lsu_step % 3;
+            const bool use_torc = (mode != 2);
+            CaDiCaL::GlassBox::set_stabilize_only(s, mode == 0);
+            std::unique_ptr<ScopedForcedPhases> forced_guard;
             if (use_torc) {
                 if (torc_ctrl) torc_ctrl->on_new_incumbent(s, coord.ub, wcnf.orig_vars, cur_bmo.lits, coord.best_model, lit_sat);
-                CaDiCaL::GlassBox::apply_aperture_torc(s, tier_obj_lits, coord.best_model, wcnf.orig_vars);
+                forced_guard = std::make_unique<ScopedForcedPhases>(s, tier_obj_lits, coord.best_model, wcnf.orig_vars);
             } else {
-                CaDiCaL::GlassBox::clear_forced_phases(s, wcnf.orig_vars);
+                CaDiCaL::GlassBox::clear_forced_phases(s);
             }
 
             int r = 0;
             uint64_t chunk_confs = 0;
             int chunk_lim = std::clamp(conf_budget_total - used, 400, 16000);
+            std::vector<int8_t> extracted_m;
             if (cur_bmo.uniform) {
                 uint64_t target_k = static_cast<uint64_t>(t_cost - 1);
                 if (target_k >= cur_bmo.tot.root_size()) { bmo_exhausted = true; break; }
@@ -818,8 +965,13 @@ public:
                 s.limit("conflicts", -1);
                 s.disconnect_terminator();
                 ++sat_calls;
+                if (r == 10) {
+                    extracted_m = extract_model(s);
+                    CaDiCaL::GlassBox::update_torc_cons_from_solver(s);
+                }
             } else {
                 int act = next_var++;
+                ActRetireGuard act_guard(s, act);
                 cur_bmo.adder.add_leq(s, act, t_cost - 1);
                 {
                     std::unique_ptr<ScopedTorcPhases> torc;
@@ -833,26 +985,25 @@ public:
                     s.limit("conflicts", -1);
                     s.disconnect_terminator();
                     ++sat_calls;
+                    if (r == 10) {
+                        // Extract model & TORC state BEFORE retiring -act invalidates SATISFIED state!
+                        extracted_m = extract_model(s);
+                        CaDiCaL::GlassBox::update_torc_cons_from_solver(s);
+                    }
                 }
-                // Deactivate temporary strict-improvement assumption clause cleanly!
-                s.add(-act);
-                s.add(0);
+                act_guard.retire();
             }
+            if (forced_guard) forced_guard->release();
 
             if (r == 10) {
-                auto m = extract_model(s);
-                if (coord.try_model(std::move(m))) {
-                    CaDiCaL::GlassBox::update_torc_cons_from_solver(s);
+                if (coord.try_model(std::move(extracted_m))) {
                     on_improve();
                     CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
-                    bmo_lsu_step = 0;
+                    bmo_lsu_step = mode;
                 } else {
-                    // Should not happen under strict BMO, guard against stall
                     break;
                 }
             } else if (r == 20) {
-                // Exact optimal cost of tier T proven == t_cost!
-                // sum(T) <= t_cost is ALREADY locked at Level 0!
                 bmo_locked_lb_sc += cur_bmo.fixed_lb_sc + t_cost * static_cast<__uint128_t>(cur_bmo.tier_gcd);
                 peeled_end = cur_bmo.end;
                 ++bmo_tiers_peeled;
@@ -860,20 +1011,18 @@ public:
                 bool was_last = cur_bmo.is_last;
                 cur_bmo.active = false;
                 if (was_last) {
-                    CaDiCaL::GlassBox::clear_forced_phases(s, wcnf.orig_vars);
-                    s.set("stabilizeonly", 0);
-                    return true;  // All tiers peeled -> PROVEN GLOBAL OPTIMUM!
+                    CaDiCaL::GlassBox::clear_forced_phases(s);
+                    return true;
                 }
             } else {
-                if (chunk_confs >= 8000ULL) bmo_lsu_step ^= 1;
+                if (chunk_confs >= 8000ULL) bmo_lsu_step = (mode + 1) % 3;
                 int used_now = static_cast<int>(CaDiCaL::GlassBox::conflicts(s) - conf_start);
                 if (used_now >= conf_budget_total || elapsed_s(t0) + 0.05 >= safety_wall || stop_fn()) {
-                    break;  // Budget hit — pause tier cleanly, resume next slice!
+                    break;
                 }
             }
         }
-        CaDiCaL::GlassBox::clear_forced_phases(s, wcnf.orig_vars);
-        s.set("stabilizeonly", 0);
+        CaDiCaL::GlassBox::clear_forced_phases(s);
         return coord.optimal_by_bounds();
     }
 
@@ -885,7 +1034,7 @@ public:
         const glassmax::WCNF& wcnf,
         const CoordT& coord,
         const std::vector<std::pair<uint64_t, int>>& init_obj,
-        uint64_t init_lb_scaled,
+        __uint128_t init_lb_scaled,
         uint64_t w_gcd,
         uint64_t max_cl_budget,
         bool commit_level0,
@@ -901,7 +1050,7 @@ public:
 
         std::vector<std::pair<uint64_t, int>> rem;
         rem.reserve(init_obj.size() - peeled_end);
-        __uint128_t base_sc = static_cast<__uint128_t>(init_lb_scaled) + bmo_locked_lb_sc;
+        __uint128_t base_sc = init_lb_scaled + bmo_locked_lb_sc;
         uint64_t g = 0;
 
         for (size_t i = peeled_end; i < init_obj.size(); ++i) {
@@ -985,13 +1134,18 @@ public:
                 exact_w1 = w1;
                 exact_w2 = w2;
                 exact_mode = EXACT_FRONTIER2;
+            } else {
+                exact_rem_tot1.root_out.clear();
+                exact_rem_tot1.built = false;
+                exact_rem_tot2.root_out.clear();
+                exact_rem_tot2.built = false;
             }
         }
 
         // 3) Small distinct weights / small gap -> dry-run exact ClassTot + Order-Pruned GTE (solver clause headroom!)
         const bool gte_eligible = distinct_ws.size() <= 24 && initial_K < 4096 && rem.size() <= 4000;
         if (exact_mode == EXACT_NONE && gte_eligible) {
-            uint64_t formula_cl = static_cast<uint64_t>(wcnf.num_hard() + wcnf.soft_clauses.size());
+            uint64_t formula_cl = static_cast<uint64_t>(wcnf.num_hard() + wcnf.num_soft());
             uint64_t headroom = (formula_cl < 1800000ULL) ? (1800000ULL - formula_cl) : 250000ULL;
             uint64_t gte_budget = allow_gte_full
                 ? std::max<uint64_t>(max_cl_budget, headroom)
@@ -1102,7 +1256,7 @@ public:
     }
 
     // Exact Single-Warm Weighted Adder LSU with Alternating Torc / Incumbent Polarity!
-    template <typename CoordT, typename ExtractFn, typename StopFn,
+    template <typename CoordT, typename ExtractFn, typename SatLitFn, typename StopFn,
               typename TermFactory, typename OnImproveFn>
     bool run_exact_rem_lsu(
         CaDiCaL::Solver& s,
@@ -1114,6 +1268,7 @@ public:
         int conf_budget_total,
         double safety_wall,
         ExtractFn&& extract_model,
+        SatLitFn&& lit_sat,
         StopFn&& stop_fn,
         TermFactory&& make_term,
         OnImproveFn&& on_improve) {
@@ -1121,11 +1276,11 @@ public:
         if (!exact_rem_active || !coord.has_model || coord.optimal_by_bounds()) return coord.optimal_by_bounds();
         auto t0 = std::chrono::steady_clock::now();
         uint64_t conf_start = CaDiCaL::GlassBox::conflicts(s);
+        ScopedStabilizeReset stab_reset(s);
 
         if (exact_lsu_step == 0) {
             CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
         }
-        s.set("stabilizeonly", 1);
         sync_exact_rem_bound(s, wcnf, coord, w_gcd);
 
         while (!stop_fn() && !coord.optimal_by_bounds() && elapsed_s(t0) < safety_wall) {
@@ -1134,8 +1289,7 @@ public:
 
             __uint128_t K = 0;
             if (!compute_exact_rem_K(wcnf, coord, w_gcd, K)) {
-                CaDiCaL::GlassBox::clear_forced_phases(s, wcnf.orig_vars);
-                s.set("stabilizeonly", 0);
+                CaDiCaL::GlassBox::clear_forced_phases(s);
                 return true;
             }
 
@@ -1143,72 +1297,83 @@ public:
             if (rem <= 0.03) break;
             auto term = make_term(rem);
 
-            bool use_torc = ((exact_lsu_step++ & 1) == 0);
-            if (use_torc && torc_ctrl) torc_ctrl->on_new_incumbent(s, coord.ub, wcnf.orig_vars, exact_rem_lits, coord.best_model, [&](int b, const std::vector<int8_t>& m){ int v=std::abs(b); int8_t mv=(v<(int)m.size())?m[v]:0; return (b>0)?(mv==0):(mv==1); });
+            const int mode = exact_lsu_step % 3;
+            const bool use_torc = (mode != 2);
+            CaDiCaL::GlassBox::set_stabilize_only(s, mode == 0);
+            std::unique_ptr<ScopedForcedPhases> forced_guard;
             if (use_torc) {
-                CaDiCaL::GlassBox::apply_aperture_torc(s, exact_rem_obj_lits, coord.best_model, wcnf.orig_vars);
+                if (torc_ctrl) torc_ctrl->on_new_incumbent(s, coord.ub, wcnf.orig_vars, exact_rem_lits, coord.best_model, lit_sat);
+                forced_guard = std::make_unique<ScopedForcedPhases>(s, exact_rem_obj_lits, coord.best_model, wcnf.orig_vars);
             } else {
-                CaDiCaL::GlassBox::clear_forced_phases(s, wcnf.orig_vars);
+                CaDiCaL::GlassBox::clear_forced_phases(s);
             }
             int r = 0;
+            uint64_t chunk_confs = 0;
+            std::vector<int8_t> extracted_m;
             if (exact_rem_level0_committed) {
                 sync_exact_rem_bound(s, wcnf, coord, w_gcd);
-                if (use_torc) {
-                    ScopedTorcPhases torc(s, exact_rem_obj_lits);
-                    s.connect_terminator(term.get());
-                    s.limit("conflicts", std::max(500, conf_budget_total - used));
-                    r = s.solve();
-                    s.limit("conflicts", -1);
-                    s.disconnect_terminator();
-                } else {
-                    // Keep live CaDiCaL saved/target phases intact across stalled resumes!
-                    s.connect_terminator(term.get());
-                    s.limit("conflicts", std::max(500, conf_budget_total - used));
-                    r = s.solve();
-                    s.limit("conflicts", -1);
-                    s.disconnect_terminator();
+                std::unique_ptr<ScopedTorcPhases> torc;
+                if (use_torc) torc = std::make_unique<ScopedTorcPhases>(s, exact_rem_obj_lits);
+                s.connect_terminator(term.get());
+                s.limit("conflicts", std::clamp(conf_budget_total - used, 500, 16000));
+                uint64_t c0 = CaDiCaL::GlassBox::conflicts(s);
+                r = s.solve();
+                chunk_confs = CaDiCaL::GlassBox::conflicts(s) - c0;
+                s.limit("conflicts", -1);
+                s.disconnect_terminator();
+                if (r == 10) {
+                    extracted_m = extract_model(s);
+                    CaDiCaL::GlassBox::update_torc_cons_from_solver(s);
                 }
             } else {
                 int act = next_var++;
+                ActRetireGuard act_guard(s, act);
                 add_exact_rem_leq(s, act, K);
                 {
                     std::unique_ptr<ScopedTorcPhases> torc;
                     if (use_torc) torc = std::make_unique<ScopedTorcPhases>(s, exact_rem_obj_lits);
-                    
+
                     s.connect_terminator(term.get());
                     s.assume(act);
-                    s.limit("conflicts", std::max(500, conf_budget_total - used));
+                    s.limit("conflicts", std::clamp(conf_budget_total - used, 500, 16000));
+                    uint64_t c0 = CaDiCaL::GlassBox::conflicts(s);
                     r = s.solve();
+                    chunk_confs = CaDiCaL::GlassBox::conflicts(s) - c0;
                     s.limit("conflicts", -1);
                     s.disconnect_terminator();
+                    if (r == 10) {
+                        // Extract model & TORC state BEFORE retiring -act invalidates SATISFIED state!
+                        extracted_m = extract_model(s);
+                        CaDiCaL::GlassBox::update_torc_cons_from_solver(s);
+                    }
                 }
-                s.add(-act);
-                s.add(0);
+                act_guard.retire();
             }
+            if (forced_guard) forced_guard->release();
             ++sat_calls;
 
             if (r == 10) {
-                auto m = extract_model(s);
-                if (coord.try_model(std::move(m))) {
-                    CaDiCaL::GlassBox::update_torc_cons_from_solver(s);
+                if (coord.try_model(std::move(extracted_m))) {
                     sync_exact_rem_bound(s, wcnf, coord, w_gcd);
                     on_improve();
                     sync_exact_rem_bound(s, wcnf, coord, w_gcd);
                     CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
-                    exact_lsu_step = 0;  // Keep riding Torc downward momentum!
+                    exact_lsu_step = mode;  // Keep riding whichever mode broke through
                 } else {
                     break;
                 }
             } else if (r == 20) {
-                CaDiCaL::GlassBox::clear_forced_phases(s, wcnf.orig_vars);
-                s.set("stabilizeonly", 0);
+                CaDiCaL::GlassBox::clear_forced_phases(s);
                 return true;  // PROVEN GLOBAL OPTIMUM!
             } else {
-                break;
+                if (chunk_confs >= 8000ULL) exact_lsu_step = (mode + 1) % 3;  // Advance mode only after real conflict stall
+                int used_now = static_cast<int>(CaDiCaL::GlassBox::conflicts(s) - conf_start);
+                if (used_now >= conf_budget_total || elapsed_s(t0) + 0.05 >= safety_wall || stop_fn()) {
+                    break;
+                }
             }
         }
-        CaDiCaL::GlassBox::clear_forced_phases(s, wcnf.orig_vars);
-        s.set("stabilizeonly", 0);
+        CaDiCaL::GlassBox::clear_forced_phases(s);
         return coord.optimal_by_bounds();
     }
 
@@ -1299,6 +1464,7 @@ public:
         }
 
         int act = next_var++;
+        ActRetireGuard act_guard(s, act);
         uint64_t conf_start = CaDiCaL::GlassBox::conflicts(s);
         int non_imp_sats = 0;
 
@@ -1313,6 +1479,7 @@ public:
             auto term = make_term(rem);
 
             int r = 0;
+            std::vector<int8_t> extracted_m;
             {
                 ScopedTorcPhases torc(s, q_obj_lits);
                 s.connect_terminator(term.get());
@@ -1332,12 +1499,11 @@ public:
                 s.limit("conflicts", -1);
                 s.disconnect_terminator();
                 ++sat_calls;
+                if (r == 10) extracted_m = extract_model(s);
             }
 
             if (r == 10) {
-                auto m = extract_model(s);
-                uint64_t m_cost = 0;
-                if (wcnf.verify_and_eval(m, m_cost) && m_cost < coord.ub && coord.try_model(m)) {
+                if (coord.try_model(std::move(extracted_m))) {
                     ++drops;
                     non_imp_sats = 0;
                     on_improve();
@@ -1348,7 +1514,6 @@ public:
                     }
                     cur_q_cost = (new_q < cur_q_cost) ? new_q : (cur_q_cost - 1);
                 } else {
-                    // Approximate model didn't beat true UB -> tighten & refine resolution soon
                     if (++non_imp_sats >= 3) {
                         cluster_bits = std::min(14, cluster_bits + 2);
                         break;
@@ -1356,7 +1521,6 @@ public:
                     cur_q_cost -= 1;
                 }
             } else if (r == 20) {
-                // Current quantized resolution/band exhausted -> refine resolution & shift band next wave!
                 if (cluster_bits < 12) {
                     cluster_bits += 2;
                 } else {
@@ -1369,9 +1533,7 @@ public:
             }
         }
 
-        // Permanently deactivate gated clustered adder clauses!
-        s.add(-act);
-        s.add(0);
+        act_guard.retire();
         return drops;
     }
 
@@ -1399,6 +1561,7 @@ public:
 
         if (!coord.has_model || coord.optimal_by_bounds() || peeled_end >= init_obj.size()) return 0;
         if (init_obj.size() - peeled_end > 250000) return 0;
+        if (!glassmax::rss_budget_ok(32, 900)) return 0;
         auto t0 = std::chrono::steady_clock::now();
         std::mt19937_64 rng(0xA5A5A5A512345678ULL ^ seed_salt);
         uint64_t drops = 0;
@@ -1447,34 +1610,34 @@ public:
 
         uint64_t max_win_w = fals[0].first;
         if (var_adj_obj != nullptr && !var_adj_obj->empty()) {
-            // BFS-connected cluster growth (unlocks multi-hop swaps & 2-for-1 cross-weight trades!)
+            // Multi-seed simultaneous BFS cluster growth (unlocks multi-hop swaps & 2-for-1 cross-weight trades!)
             std::vector<std::pair<uint64_t, int>> seeds;
             seeds.reserve(16);
             for (size_t i = 0; i < core_fals.size() && seeds.size() < 4; ++i) seeds.push_back(core_fals[i]);
             for (size_t i = 0; i < fals.size() && seeds.size() < 12; ++i) seeds.push_back(fals[i]);
-            size_t q_head = 0;
             for (const auto& sd : seeds) {
                 if (win.size() >= 112) break;
                 if (in_win.insert(sd.second).second) {
                     win.push_back(sd);
                     if (sd.first > max_win_w) max_win_w = sd.first;
                 }
-                while (q_head < win.size() && win.size() < 112) {
-                    int v = std::abs(win[q_head++].second);
-                    if (v <= 0 || static_cast<size_t>(v) >= var_adj_obj->size()) continue;
-                    for (int nb : (*var_adj_obj)[v]) {
-                        if (win.size() >= 112) break;
-                        auto itf = fals_w_map.find(nb);
-                        if (itf != fals_w_map.end() && in_win.insert(nb).second) {
-                            win.push_back({itf->second, nb});
-                            if (itf->second > max_win_w) max_win_w = itf->second;
-                            continue;
-                        }
-                        auto itw = sat_w_map.find(nb);
-                        uint64_t allow_w = (max_win_w <= std::numeric_limits<uint64_t>::max() / 2ULL) ? (max_win_w * 2ULL) : max_win_w;
-                        if (itw != sat_w_map.end() && itw->second <= allow_w && in_win.insert(nb).second) {
-                            win.push_back({itw->second, nb});
-                        }
+            }
+            size_t q_head = 0;
+            while (q_head < win.size() && win.size() < 112) {
+                int v = std::abs(win[q_head++].second);
+                if (v <= 0 || static_cast<size_t>(v) >= var_adj_obj->size()) continue;
+                for (int nb : (*var_adj_obj)[v]) {
+                    if (win.size() >= 112) break;
+                    auto itf = fals_w_map.find(nb);
+                    if (itf != fals_w_map.end() && in_win.insert(nb).second) {
+                        win.push_back({itf->second, nb});
+                        if (itf->second > max_win_w) max_win_w = itf->second;
+                        continue;
+                    }
+                    auto itw = sat_w_map.find(nb);
+                    uint64_t allow_w = (max_win_w <= std::numeric_limits<uint64_t>::max() / 2ULL) ? (max_win_w * 2ULL) : max_win_w;
+                    if (itw != sat_w_map.end() && itw->second <= allow_w && in_win.insert(nb).second) {
+                        win.push_back({itw->second, nb});
                     }
                 }
             }
@@ -1512,11 +1675,18 @@ public:
                 }
             }
         }
-        // Fill remaining slots with satisfied softs with weight <= allow_w
-        std::vector<std::pair<uint64_t, int>> cand_sats;
+        // Fill remaining slots with stratified satisfied softs (lighter/cheaper trades + up to allow_w)
+        std::vector<std::pair<uint64_t, int>> cand_sats, cheap_sats;
         cand_sats.reserve(sats.size());
+        cheap_sats.reserve(std::min<size_t>(sats.size(), 4096));
         for (const auto& kv : sats) {
+            if (kv.first < max_win_w) cheap_sats.push_back(kv);
             if (kv.first <= allow_w) cand_sats.push_back(kv);
+        }
+        std::shuffle(cheap_sats.begin(), cheap_sats.end(), rng);
+        size_t cheap_target = std::min<size_t>(w_cap, win.size() + 24);
+        for (size_t i = 0; i < cheap_sats.size() && win.size() < cheap_target; ++i) {
+            if (in_win.insert(cheap_sats[i].second).second) win.push_back(cheap_sats[i]);
         }
         std::shuffle(cand_sats.begin(), cand_sats.end(), rng);
         for (size_t i = 0; i < cand_sats.size() && win.size() < w_cap; ++i) {
@@ -1547,19 +1717,25 @@ public:
         CompactWeightedAdder w_adder;
         if (!w_adder.build(s, next_var, win, 250000ULL, stop_fn)) return 0;
         int act = next_var++;
+        ActRetireGuard act_guard(s, act);
 
         uint64_t conf_start = CaDiCaL::GlassBox::conflicts(s);
-        while (!stop_fn() && !coord.optimal_by_bounds() && elapsed_s(t0) < safety_wall && cur_win_cost > 0) {
+        __uint128_t slack_unlock_scaled = 0;
+        bool relaxed_once = false;
+        while (!stop_fn() && !coord.optimal_by_bounds() && elapsed_s(t0) < safety_wall &&
+               cur_win_cost > slack_unlock_scaled) {
             int used = static_cast<int>(CaDiCaL::GlassBox::conflicts(s) - conf_start);
             if (used >= conf_budget_total) break;
 
-            w_adder.add_leq(s, act, cur_win_cost - 1);
+            w_adder.add_leq(s, act, cur_win_cost - 1 - slack_unlock_scaled);
 
             double rem = safety_wall - elapsed_s(t0);
             if (rem <= 0.03) break;
             auto term = make_term(rem);
 
             int r = 0;
+            std::vector<int8_t> extracted_m;
+            bool do_unlock_retry = false;
             {
                 ScopedTorcPhases torc(s, win_obj_lits);
                 s.connect_terminator(term.get());
@@ -1577,14 +1753,42 @@ public:
                 s.limit("conflicts", std::max(400, conf_budget_total - used));
                 r = s.solve();
                 s.limit("conflicts", -1);
-                s.disconnect_terminator();
                 ++sat_calls;
+                if (r == 10) {
+                    extracted_m = extract_model(s);
+                    CaDiCaL::GlassBox::update_torc_cons_from_solver(s);
+                } else if (r == 20 && !relaxed_once && !outside_locks.empty() &&
+                           cur_win_cost >= 2 && used + 400 < conf_budget_total) {
+                    std::vector<int> kept_locks;
+                    kept_locks.reserve(outside_locks.size());
+                    __uint128_t drop_w = 0;
+                    size_t drop_cnt = 0;
+                    for (int ol : outside_locks) {
+                        uint64_t ow = sat_w_map[ol];
+                        if (drop_cnt < 2 && (ow % wg) == 0ULL) {
+                            __uint128_t o_sc = static_cast<__uint128_t>(ow / wg);
+                            if (o_sc > 0 && drop_w + o_sc < cur_win_cost && s.failed(-ol)) {
+                                drop_w += o_sc;
+                                ++drop_cnt;
+                                continue;
+                            }
+                        }
+                        kept_locks.push_back(ol);
+                    }
+                    if (drop_cnt > 0) {
+                        outside_locks = std::move(kept_locks);
+                        slack_unlock_scaled += drop_w;
+                        relaxed_once = true;
+                        do_unlock_retry = true;
+                    }
+                }
+                s.disconnect_terminator();
             }
 
+            if (do_unlock_retry) continue;
+
             if (r == 10) {
-                auto m = extract_model(s);
-                if (coord.try_model(std::move(m))) {
-                    CaDiCaL::GlassBox::update_torc_cons_from_solver(s);
+                if (coord.try_model(std::move(extracted_m))) {
                     ++drops;
                     on_improve();
                     CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
@@ -1593,14 +1797,23 @@ public:
                 for (const auto& [w, b] : win) {
                     if (!lit_sat(b, coord.best_model)) nw += static_cast<__uint128_t>(w);
                 }
+                if (slack_unlock_scaled > 0) {
+                    outside_locks.clear();
+                    for (size_t i = peeled_end; i < init_obj.size(); ++i) {
+                        int b = init_obj[i].second;
+                        if (!in_win.count(b) && s.fixed(b) == 0 && lit_sat(b, coord.best_model)) {
+                            outside_locks.push_back(b);
+                        }
+                    }
+                    slack_unlock_scaled = 0;
+                }
                 cur_win_cost = (nw < cur_win_cost) ? nw : (cur_win_cost - 1);
             } else {
                 break;
             }
         }
 
-        s.add(-act);
-        s.add(0);
+        act_guard.retire();
         return drops;
     }
 };
