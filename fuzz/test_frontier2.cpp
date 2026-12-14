@@ -6,7 +6,7 @@
 // Test the actual encoding directly. On tiny inputs earlier search stages can
 // find the optimum before the two-class remainder engine is ever activated.
 struct Incumbent {
-    uint64_t ub;
+    __uint128_t ub;
     bool has_model = true;
     bool optimal_by_bounds() const { return false; }
 };
@@ -14,7 +14,7 @@ struct Incumbent {
 static bool check_frontier(uint64_t low, uint64_t scale) {
     using Engine = glassmax_v3::SingleWarmWeightedEngine;
     const uint64_t high = low + 1;
-    const std::vector<std::pair<uint64_t, int>> objective = {
+    const std::vector<std::pair<__uint128_t, int>> objective = {
         {high * scale, 1}, {high * scale, 2}, {low * scale, 3}, {low * scale, 4}
     };
     glassmax::WCNF formula;

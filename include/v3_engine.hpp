@@ -184,8 +184,8 @@ uint64_t run_warm_polosat(
     CaDiCaL::Solver& solver,
     const glassmax::WCNF& wcnf,
     CoordT& coord,
-    const std::vector<std::pair<uint64_t, int>>& init_obj,
-    const std::unordered_map<int, uint64_t>& init_w_map,
+    const std::vector<std::pair<__uint128_t, int>>& init_obj,
+    const std::unordered_map<int, __uint128_t>& init_w_map,
     bool all_init_unit,
     bool level0_bound_active,
     size_t& cursor,
@@ -239,8 +239,8 @@ uint64_t run_warm_polosat(
             std::stable_sort(falsified.begin(), falsified.end(), [&](int a, int b) {
                 auto ia = init_w_map.find(a);
                 auto ib = init_w_map.find(b);
-                uint64_t wa = (ia != init_w_map.end()) ? ia->second : 1ULL;
-                uint64_t wb = (ib != init_w_map.end()) ? ib->second : 1ULL;
+                __uint128_t wa = (ia != init_w_map.end()) ? ia->second : static_cast<__uint128_t>(1);
+                __uint128_t wb = (ib != init_w_map.end()) ? ib->second : static_cast<__uint128_t>(1);
                 return wa > wb;
             });
             std::shuffle(satisfied.begin(), satisfied.end(), rng);
@@ -411,7 +411,7 @@ uint64_t run_warm_polosat(
         int b = falsified[i];
         if (lit_sat(b, cur_m)) continue;
 
-        uint64_t wb = 1ULL;
+        __uint128_t wb = 1;
         if (!all_init_unit) {
             auto itw = init_w_map.find(b);
             if (itw != init_w_map.end()) wb = itw->second;
@@ -463,16 +463,16 @@ uint64_t run_warm_polosat(
                 if (!solver.failed(-b)) break;  // Never assert Level-0 unit when locks were present
                 std::vector<int> next_locks;
                 next_locks.reserve(locks.size());
-                uint64_t dropped_w = 0;
+                __uint128_t dropped_w = 0;
                 size_t dropped_n = 0;
                 for (int sl : locks) {
                     if (solver.failed(-sl)) {
                         ++dropped_n;
                         if (all_init_unit) {
-                            dropped_w += 1ULL;
+                            dropped_w += 1;
                         } else {
                             auto itw = init_w_map.find(sl);
-                            dropped_w += (itw != init_w_map.end()) ? itw->second : 1ULL;
+                            dropped_w += (itw != init_w_map.end()) ? itw->second : static_cast<__uint128_t>(1);
                         }
                     } else {
                         next_locks.push_back(sl);
@@ -538,7 +538,7 @@ uint64_t run_windowed_lns_totalizer(
     int& next_var,
     const glassmax::WCNF& wcnf,
     CoordT& coord,
-    const std::vector<std::pair<uint64_t, int>>& init_obj,
+    const std::vector<std::pair<__uint128_t, int>>& init_obj,
     const std::vector<std::vector<int>>& var_adj_obj,
     uint64_t& sat_calls,
     int conf_budget_total,
@@ -745,7 +745,7 @@ uint64_t run_ums_obv_bs(
     CaDiCaL::Solver& solver,
     const glassmax::WCNF& wcnf,
     CoordT& coord,
-    const std::vector<std::pair<uint64_t, int>>& init_obj,
+    const std::vector<std::pair<__uint128_t, int>>& init_obj,
     bool all_init_unit,
     uint64_t& sat_calls,
     int conf_budget_total,
@@ -762,7 +762,7 @@ uint64_t run_ums_obv_bs(
     std::mt19937_64 rng(0x517CC1B727220A95ULL ^ seed_salt);
     uint64_t drops = 0;
 
-    std::vector<std::pair<uint64_t, int>> target;
+    std::vector<std::pair<__uint128_t, int>> target;
     target.reserve(init_obj.size());
     for (const auto& [w, b] : init_obj) {
         if (solver.fixed(b) == 0) target.push_back({w, b});
@@ -804,7 +804,7 @@ uint64_t run_ums_obv_bs(
         if (idx >= M) break;
 
         // Provisional chunk [idx .. last_j] within the same weight tier (NO premature suffix locks!)
-        uint64_t tier_w = target[idx].first;
+        __uint128_t tier_w = target[idx].first;
         std::vector<int> chunk_assump;
         chunk_assump.reserve(step * 2 + 16);
         size_t fals_in_chunk = 0;

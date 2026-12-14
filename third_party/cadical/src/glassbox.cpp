@@ -254,39 +254,51 @@ void GlassBox::push_aperture_torc(Solver& s, const std::vector<int>& obj_lits,
     External* ext = s.external;
     Internal* in = s.internal;
     const int forced_sz = static_cast<int>(in->phases.forced.size());
-    std::vector<uint8_t> recorded(static_cast<size_t>(forced_sz), 0);
+    const int ext_lim = std::max(0, ext ? ext->max_var : 0);
+    std::vector<uint8_t> recorded(static_cast<size_t>(ext_lim) + 1ULL, 0);
     for (const auto& kv : snap.prev) {
-        if (kv.first > 0 && kv.first < forced_sz) recorded[static_cast<size_t>(kv.first)] = 1;
+        if (kv.first > 0 && kv.first <= ext_lim) recorded[static_cast<size_t>(kv.first)] = 1;
     }
-    auto set_forced = [&](int idx, signed char ph) {
+    auto set_forced_ext = [&](int ext_v, int pos_ilit, signed char new_int_ph) {
+        if (!pos_ilit || ext_v <= 0 || ext_v > ext_lim) return;
+        int idx = std::abs(pos_ilit);
         if (idx <= 0 || idx >= forced_sz) return;
-        if (!recorded[static_cast<size_t>(idx)]) {
-            recorded[static_cast<size_t>(idx)] = 1;
-            snap.prev.push_back({idx, in->phases.forced[idx]});
+        if (!recorded[static_cast<size_t>(ext_v)]) {
+            recorded[static_cast<size_t>(ext_v)] = 1;
+            signed char cur_int = in->phases.forced[idx];
+            signed char cur_ext = (pos_ilit > 0) ? cur_int : static_cast<signed char>(-cur_int);
+            snap.prev.push_back({ext_v, cur_ext});
         }
-        in->phases.forced[idx] = ph;
+        in->phases.forced[idx] = new_int_ph;
     };
     const int lim = std::min<int>(orig_vars, static_cast<int>(model.size()) - 1);
     for (int v = 1; v <= lim; ++v) {
-        int ilit = lookup_live_ilit(ext, in, v);
-        if (!ilit) continue;
+        int pos_ilit = lookup_live_ilit(ext, in, v);
+        if (!pos_ilit) continue;
         signed char want = (model[v] == 1) ? static_cast<signed char>(1) : static_cast<signed char>(-1);
-        set_forced(std::abs(ilit), (ilit > 0) ? want : static_cast<signed char>(-want));
+        set_forced_ext(v, pos_ilit, (pos_ilit > 0) ? want : static_cast<signed char>(-want));
     }
     for (int elit : obj_lits) {
-        int ilit = lookup_live_ilit(ext, in, elit);
-        if (!ilit) continue;
-        set_forced(std::abs(ilit), (ilit > 0) ? static_cast<signed char>(-1) : static_cast<signed char>(1));
+        int ext_v = std::abs(elit);
+        int pos_ilit = lookup_live_ilit(ext, in, ext_v);
+        if (!pos_ilit) continue;
+        int obj_ilit = (elit > 0) ? pos_ilit : -pos_ilit;
+        set_forced_ext(ext_v, pos_ilit, (obj_ilit > 0) ? static_cast<signed char>(-1) : static_cast<signed char>(1));
     }
 }
 
 void GlassBox::pop_forced_phases(Solver& s, ForcedPhaseSnapshot& snap) {
+    External* ext = s.external;
     Internal* in = s.internal;
     const int forced_sz = static_cast<int>(in->phases.forced.size());
     for (size_t i = snap.prev.size(); i-- > 0;) {
-        int idx = snap.prev[i].first;
-        if (idx > 0 && idx < forced_sz) {
-            in->phases.forced[idx] = snap.prev[i].second;
+        int ext_v = snap.prev[i].first;
+        signed char prev_ext = snap.prev[i].second;
+        int pos_ilit = lookup_live_ilit(ext, in, ext_v);
+        if (!pos_ilit) continue;
+        int cur_idx = std::abs(pos_ilit);
+        if (cur_idx > 0 && cur_idx < forced_sz) {
+            in->phases.forced[cur_idx] = (pos_ilit > 0) ? prev_ext : static_cast<signed char>(-prev_ext);
         }
     }
     snap.prev.clear();

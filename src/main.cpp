@@ -45,6 +45,12 @@ static inline double solver_work_units(const CaDiCaL::Solver& s) {
            static_cast<double>(CaDiCaL::GlassBox::propagations(s)) / 250.0;
 }
 
+static inline int u128_bit_width(__uint128_t x) {
+    uint64_t hi = static_cast<uint64_t>(x >> 64);
+    if (hi != 0) return 64 + static_cast<int>(std::bit_width(hi));
+    return static_cast<int>(std::bit_width(static_cast<uint64_t>(x)));
+}
+
 // Strict I5 range-checked Totalizer output wrapper
 static inline int checked_tot_output(Totalizer& tot, CaDiCaL::Solver& s, int& next_var, int k) {
     if (k < 1 || k > tot.size()) {
@@ -59,10 +65,36 @@ static std::atomic<CaDiCaL::Solver*> g_active_solver{nullptr};
 static bool g_has_global_deadline = false;
 static std::chrono::steady_clock::time_point g_global_deadline;
 static bool g_strict_mode = false;
+static bool g_test_inject_overshoot = false;
+static std::atomic<bool> g_terminal_overshoot{false};
+
+struct SnapSlot {
+    const char* o_ptr = nullptr;
+    size_t o_len = 0;
+    const char* sv_ptr = nullptr;
+    size_t sv_len = 0;
+    std::atomic<int> o_emitted{0};
+};
+
+enum class TestAbortStage {
+    NONE = 0,
+    PARSE,
+    AFTER_FIRST_O,
+    MID_PUBLISH,
+    IN_SOLVE,
+    HANG_IN_SOLVE
+};
 
 static std::string g_snap_buf[2];
+static std::string g_snap_obuf[2];
+static SnapSlot g_snap_view[2];
 static std::atomic<int> g_snap_active{-1};
 static std::atomic<int> g_stdout_exiting{0};
+static std::atomic<int> g_alarm_armed{0};
+static sigset_t g_stop_sigmask;
+static bool g_stop_sigmask_init = false;
+static TestAbortStage g_test_abort_stage = TestAbortStage::NONE;
+static std::atomic<int> g_test_abort_fired{0};
 static std::atomic<uint32_t> g_ram_tick{0};
 
 struct TelemetryStats {
@@ -112,54 +144,114 @@ struct TelemetryStats {
 };
 static TelemetryStats g_telemetry;
 
+static void write_all_stdout(const char* data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = ::write(STDOUT_FILENO, data + off, len - off);
+        if (n > 0) {
+            off += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
 static void handle_stop_signal(int) {
     g_stop_requested = 1;
-    if (auto* s = g_active_solver.load(std::memory_order_relaxed)) {
+    if (auto* s = g_active_solver.load(std::memory_order_acquire)) {
         s->terminate();
     }
-    ::alarm(2);
+    if (g_alarm_armed.exchange(1, std::memory_order_acq_rel) == 0) {
+        ::alarm(2);
+    }
 }
 
 static void handle_alarm_signal(int) {
     if (g_stdout_exiting.exchange(1, std::memory_order_acq_rel) != 0) return;
     int idx = g_snap_active.load(std::memory_order_acquire);
     if (idx == 0 || idx == 1) {
-        const char* p = g_snap_buf[idx].data();
-        size_t len = g_snap_buf[idx].size();
-        size_t off = 0;
-        while (off < len) {
-            ssize_t n = ::write(STDOUT_FILENO, p + off, len - off);
-            if (n > 0) off += static_cast<size_t>(n);
-            else if (n < 0 && errno == EINTR) continue;
-            else break;
+        const SnapSlot& slot = g_snap_view[idx];
+        if (slot.o_emitted.load(std::memory_order_acquire) == 0 && slot.o_ptr && slot.o_len > 0) {
+            write_all_stdout(slot.o_ptr, slot.o_len);
+        }
+        if (slot.sv_ptr && slot.sv_len > 0) {
+            write_all_stdout(slot.sv_ptr, slot.sv_len);
         }
     } else {
         static const char kUnknown[] = "s UNKNOWN\n";
-        size_t off = 0;
-        while (off < sizeof(kUnknown) - 1) {
-            ssize_t n = ::write(STDOUT_FILENO, kUnknown + off, (sizeof(kUnknown) - 1) - off);
-            if (n > 0) off += static_cast<size_t>(n);
-            else if (n < 0 && errno == EINTR) continue;
-            else break;
-        }
+        write_all_stdout(kUnknown, sizeof(kUnknown) - 1);
     }
     ::_exit(0);
 }
 
+[[noreturn]] static void emit_unknown_and_exit() {
+    if (g_stdout_exiting.exchange(1, std::memory_order_acq_rel) != 0) {
+        for (;;) ::pause();
+    }
+    ::alarm(0);
+    g_active_solver.store(nullptr, std::memory_order_release);
+    g_telemetry.dump();
+    static const char kUnknown[] = "s UNKNOWN\n";
+    std::fflush(stdout);
+    write_all_stdout(kUnknown, sizeof(kUnknown) - 1);
+    std::_Exit(0);
+}
+
+[[noreturn]] static void emit_unsat_and_exit() {
+    if (g_stdout_exiting.exchange(1, std::memory_order_acq_rel) != 0) {
+        for (;;) ::pause();
+    }
+    ::alarm(0);
+    g_active_solver.store(nullptr, std::memory_order_release);
+    g_telemetry.dump();
+    static const char kUnsat[] = "s UNSATISFIABLE\n";
+    std::fflush(stdout);
+    write_all_stdout(kUnsat, sizeof(kUnsat) - 1);
+    std::_Exit(0);
+}
+
 static inline bool should_stop() {
-    if (g_stop_requested) return true;
-    if (g_has_global_deadline && std::chrono::steady_clock::now() >= g_global_deadline) {
-        g_stop_requested = 1;
+    if (g_test_abort_stage == TestAbortStage::IN_SOLVE &&
+        g_snap_active.load(std::memory_order_relaxed) >= 0 &&
+        !g_test_abort_fired.exchange(1, std::memory_order_acq_rel)) {
+        std::raise(SIGTERM);
+    }
+    if (g_stop_requested || g_terminal_overshoot.load(std::memory_order_relaxed)) {
+        if (g_test_abort_stage == TestAbortStage::HANG_IN_SOLVE &&
+            g_snap_active.load(std::memory_order_relaxed) >= 0 &&
+            g_stop_requested) {
+            for (;;) ::pause();
+        }
         return true;
     }
-    if (g_snap_active.load(std::memory_order_relaxed) >= 0 &&
-        (g_ram_tick.fetch_add(1, std::memory_order_relaxed) & 2047U) == 0U) {
+    if (g_has_global_deadline && std::chrono::steady_clock::now() >= g_global_deadline) {
+        g_stop_requested = 1;
+        if (g_alarm_armed.exchange(1, std::memory_order_acq_rel) == 0) {
+            ::alarm(2);
+        }
+        return true;
+    }
+    if ((g_ram_tick.fetch_add(1, std::memory_order_relaxed) & 2047U) == 0U) {
         const size_t rss = glassmax::current_rss_mb();
-        if (rss >= 1024ULL) {
-            size_t total_mb = 0, avail_mb = 0;
-            glassmax::system_ram_mb(total_mb, avail_mb);
-            if ((avail_mb > 0 && avail_mb < 384ULL) ||
-                (total_mb > 0 && rss > (total_mb * 56ULL) / 100ULL)) {
+        size_t total_mb = 0, avail_mb = 0;
+        glassmax::system_ram_mb(total_mb, avail_mb);
+        if (g_snap_active.load(std::memory_order_relaxed) >= 0) {
+            const size_t min_av = (total_mb > 0 && total_mb < 6144ULL)
+                                      ? std::min<size_t>(384ULL, std::max<size_t>(32ULL, total_mb / 8ULL))
+                                      : 384ULL;
+            if ((total_mb > 0 && rss > (total_mb * 56ULL) / 100ULL) ||
+                ((avail_mb > 0 || total_mb > 0) && avail_mb < min_av)) {
+                g_stop_requested = 1;
+                return true;
+            }
+        } else if (rss >= 512ULL || (total_mb > 0 && total_mb <= 1024ULL && rss > 64ULL)) {
+            const size_t crit_av = (total_mb > 0 && total_mb < 6144ULL)
+                                       ? std::min<size_t>(160ULL, std::max<size_t>(24ULL, total_mb / 10ULL))
+                                       : 160ULL;
+            if ((total_mb > 0 && rss > (total_mb * 80ULL) / 100ULL) ||
+                ((avail_mb > 0 || total_mb > 0) && avail_mb < crit_av)) {
                 g_stop_requested = 1;
                 return true;
             }
@@ -176,11 +268,26 @@ public:
                         std::chrono::duration<double>(max_sec))) {}
 
     bool terminate() override {
-        if (g_stop_requested) return true;
+        if (g_test_abort_stage == TestAbortStage::IN_SOLVE &&
+            g_snap_active.load(std::memory_order_relaxed) >= 0 &&
+            !g_test_abort_fired.exchange(1, std::memory_order_acq_rel)) {
+            std::raise(SIGTERM);
+        }
+        if (g_stop_requested) {
+            if (g_test_abort_stage == TestAbortStage::HANG_IN_SOLVE &&
+                g_snap_active.load(std::memory_order_relaxed) >= 0) {
+                for (;;) ::pause();
+            }
+            return true;
+        }
         if ((++ticks_ & 31U) != 0) return false;
+        if ((ticks_ & 255U) == 0 && should_stop()) return true;
         auto now = std::chrono::steady_clock::now();
         if (g_has_global_deadline && now >= g_global_deadline) {
             g_stop_requested = 1;
+            if (g_alarm_armed.exchange(1, std::memory_order_acq_rel) == 0) {
+                ::alarm(2);
+            }
             return true;
         }
         return now >= deadline_;
@@ -194,7 +301,18 @@ private:
 class SignalTerminator : public CaDiCaL::Terminator {
 public:
     bool terminate() override {
-        if (g_stop_requested) return true;
+        if (g_test_abort_stage == TestAbortStage::IN_SOLVE &&
+            g_snap_active.load(std::memory_order_relaxed) >= 0 &&
+            !g_test_abort_fired.exchange(1, std::memory_order_acq_rel)) {
+            std::raise(SIGTERM);
+        }
+        if (g_stop_requested) {
+            if (g_test_abort_stage == TestAbortStage::HANG_IN_SOLVE &&
+                g_snap_active.load(std::memory_order_relaxed) >= 0) {
+                for (;;) ::pause();
+            }
+            return true;
+        }
         if ((++ticks_ & 31U) != 0) return false;
         return should_stop();
     }
@@ -205,8 +323,8 @@ private:
 struct ScopedActiveSolver {
     CaDiCaL::Solver* prev;
     explicit ScopedActiveSolver(CaDiCaL::Solver* cur)
-        : prev(g_active_solver.exchange(cur, std::memory_order_relaxed)) {}
-    ~ScopedActiveSolver() { g_active_solver.store(prev, std::memory_order_relaxed); }
+        : prev(g_active_solver.exchange(cur, std::memory_order_acq_rel)) {}
+    ~ScopedActiveSolver() { g_active_solver.store(prev, std::memory_order_release); }
 };
 
 struct ScopedTerminator {
@@ -218,20 +336,6 @@ struct ScopedTerminator {
         s.disconnect_terminator();
     }
 };
-
-static void write_all_stdout(const char* data, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = ::write(STDOUT_FILENO, data + off, len - off);
-        if (n > 0) {
-            off += static_cast<size_t>(n);
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            break;
-        }
-    }
-}
 
 static void print_status_and_model(const char* status_line, const std::vector<int8_t>& model, int orig_vars) {
     std::fflush(stdout);
@@ -251,7 +355,7 @@ static void print_status_and_model(const char* status_line, const std::vector<in
 // Trusted Fail-Closed Coordinator (Invariants I1, I3, I7, I9)
 struct DualCore {
     std::vector<int> lits;  // All in init_obj (U-valid cores!)
-    uint64_t y = 0;         // Dual multiplier y_j >= 0
+    __uint128_t y = 0;      // Dual multiplier y_j >= 0
 };
 
 struct Coordinator {
@@ -262,6 +366,7 @@ struct Coordinator {
     std::vector<int8_t> best_model;
     __uint128_t oll_lb_scaled = 0;       // Exact OLL reformulation offset (I4 only!)
     bool oll_lb_valid = true;            // Poisoned to false if I4 guard ever trips
+    bool terminal_overshoot = false;     // Halts search cleanly in release after emitting feasible incumbent
     __uint128_t dual_orig_lb_scaled = 0; // Independent dual-ascent lower bound (I7 only!)
     std::vector<DualCore> dual_cores;
     const WCNF* audit_wcnf = nullptr;
@@ -271,6 +376,8 @@ struct Coordinator {
         size_t cap = static_cast<size_t>(std::max(0, w.orig_vars)) + 32ULL;
         g_snap_buf[0].reserve(cap);
         g_snap_buf[1].reserve(cap);
+        g_snap_obuf[0].reserve(64);
+        g_snap_obuf[1].reserve(64);
     }
 
     __uint128_t best_lb_scaled() const {
@@ -308,11 +415,15 @@ struct Coordinator {
     }
 
     // Strict OLL-only gap for hardening and Loandra residual Totalizer (I4)
-    uint64_t oll_gap_scaled() const {
-        if (!has_model || !oll_lb_valid) return std::numeric_limits<uint64_t>::max();
+    __uint128_t oll_gap_scaled_128() const {
+        if (!has_model || !oll_lb_valid) return std::numeric_limits<__uint128_t>::max();
         __uint128_t o_lb128 = wcnf.base_cost + oll_lb_scaled * static_cast<__uint128_t>(w_gcd);
-        if (o_lb128 >= ub) return 0;
-        __uint128_t g = (ub - o_lb128) / static_cast<__uint128_t>(w_gcd);
+        if (ub <= o_lb128) return 0;
+        return (ub - o_lb128) / static_cast<__uint128_t>(w_gcd);
+    }
+
+    uint64_t oll_gap_scaled() const {
+        __uint128_t g = oll_gap_scaled_128();
         return (g > std::numeric_limits<uint64_t>::max())
                    ? std::numeric_limits<uint64_t>::max()
                    : static_cast<uint64_t>(g);
@@ -330,9 +441,17 @@ struct Coordinator {
         if (has_model && !best_model.empty()) {
             int idx = g_snap_active.load(std::memory_order_acquire);
             if (idx == 0 || idx == 1) {
-                write_all_stdout(g_snap_buf[idx].data(), g_snap_buf[idx].size());
+                const SnapSlot& slot = g_snap_view[idx];
+                if (slot.o_emitted.load(std::memory_order_acquire) == 0 && slot.o_ptr && slot.o_len > 0) {
+                    write_all_stdout(slot.o_ptr, slot.o_len);
+                }
+                if (slot.sv_ptr && slot.sv_len > 0) {
+                    write_all_stdout(slot.sv_ptr, slot.sv_len);
+                }
                 std::_Exit(0);
             }
+            std::string oline = "o " + glassmax::u128_to_str(ub) + "\n";
+            write_all_stdout(oline.data(), oline.size());
             print_status_and_model("s SATISFIABLE", best_model, wcnf.orig_vars);
             std::_Exit(0);
         }
@@ -381,7 +500,16 @@ struct Coordinator {
             ub = cost;
             best_model = std::forward<Vec>(m);
             has_model = true;
-            if (lb_overshoot()) {
+            if (g_test_inject_overshoot) {
+                g_test_inject_overshoot = false;
+                oll_lb_valid = true;
+                __uint128_t target_lb = (ub >= wcnf.base_cost)
+                                            ? ((ub - wcnf.base_cost) / static_cast<__uint128_t>(w_gcd) + 1)
+                                            : 1;
+                if (oll_lb_scaled <= target_lb) oll_lb_scaled = target_lb;
+            }
+            const bool overshoot_now = lb_overshoot();
+            if (overshoot_now) {
                 std::fprintf(stderr, "FATAL [I3]: LB overshoot detected in try_model (lb=%s > ub=%s)!\n",
                              glassmax::u128_to_str(real_lb_128()).c_str(),
                              glassmax::u128_to_str(ub).c_str());
@@ -389,10 +517,13 @@ struct Coordinator {
                 std::exit(2);
 #endif
                 if (g_strict_mode) std::exit(2);
+                terminal_overshoot = true;
+                g_terminal_overshoot.store(true, std::memory_order_release);
                 oll_lb_valid = false;
                 dual_orig_lb_scaled = 0;
             }
-            // Publish atomic emergency snapshot BEFORE writing o-line so alarm/SIGTERM never prints older model!
+            // Publish double-buffered snapshot + emit o-line atomically under signal mask
+            // so SIGALRM/SIGTERM never separates an o-line from its matching model!
             int next = (g_snap_active.load(std::memory_order_relaxed) == 0) ? 1 : 0;
             std::string& dst = g_snap_buf[next];
             dst.clear();
@@ -401,13 +532,46 @@ struct Coordinator {
                 dst.push_back((v < static_cast<int>(best_model.size()) && best_model[v] == 1) ? '1' : '0');
             }
             dst.push_back('\n');
-            std::atomic_signal_fence(std::memory_order_release);
-            g_snap_active.store(next, std::memory_order_release);
+            std::string& odst = g_snap_obuf[next];
+            odst = "o " + glassmax::u128_to_str(ub) + "\n";
+
+            SnapSlot& slot = g_snap_view[next];
+            slot.o_ptr = odst.data();
+            slot.o_len = odst.size();
+            slot.sv_ptr = dst.data();
+            slot.sv_len = dst.size();
+            slot.o_emitted.store(0, std::memory_order_relaxed);
+
+            sigset_t oldmask;
+            if (g_stop_sigmask_init) {
+                sigprocmask(SIG_BLOCK, &g_stop_sigmask, &oldmask);
+            }
             if (g_stdout_exiting.load(std::memory_order_acquire) != 0) {
+                if (g_stop_sigmask_init) sigprocmask(SIG_SETMASK, &oldmask, nullptr);
                 for (;;) ::pause();
             }
-            std::string oline = "o " + glassmax::u128_to_str(ub) + "\n";
-            write_all_stdout(oline.data(), oline.size());
+            std::atomic_signal_fence(std::memory_order_release);
+            g_snap_active.store(next, std::memory_order_release);
+
+            if (g_test_abort_stage == TestAbortStage::MID_PUBLISH &&
+                !g_test_abort_fired.exchange(1, std::memory_order_acq_rel)) {
+                if (g_stop_sigmask_init) sigprocmask(SIG_SETMASK, &oldmask, nullptr);
+                std::raise(SIGALRM);
+            }
+
+            std::fflush(stdout);
+            write_all_stdout(slot.o_ptr, slot.o_len);
+            slot.o_emitted.store(1, std::memory_order_release);
+            if (g_stop_sigmask_init) {
+                sigprocmask(SIG_SETMASK, &oldmask, nullptr);
+            }
+            if (overshoot_now) {
+                emit_anytime_and_exit();
+            }
+            if (g_test_abort_stage == TestAbortStage::AFTER_FIRST_O &&
+                !g_test_abort_fired.exchange(1, std::memory_order_acq_rel)) {
+                std::raise(SIGTERM);
+            }
             return true;
         }
         return false;
@@ -446,7 +610,7 @@ struct Coordinator {
             std::fprintf(stderr, "FATAL [I1]: Incumbent verification failed at claim_optimum!\n");
             std::exit(2);
         }
-        if (lb_overshoot()) {
+        if (terminal_overshoot || lb_overshoot()) {
             std::fprintf(stderr, "FATAL [I3]: LB overshoot at claim_optimum (lb=%s > ub=%s)!\n",
                          glassmax::u128_to_str(real_lb_128()).c_str(),
                          glassmax::u128_to_str(ub).c_str());
@@ -490,8 +654,8 @@ struct Coordinator {
 class NativeBoundPropagator : public CaDiCaL::ExternalPropagator {
 public:
     struct ObjEntry {
-        uint64_t w;
-        uint64_t res_w;
+        __uint128_t w;
+        __uint128_t res_w;
         int lit;
     };
 
@@ -501,7 +665,7 @@ public:
     std::vector<std::vector<uint32_t>> lit_cores;
 
     struct CoreState {
-        uint64_t y = 0;
+        __uint128_t y = 0;
         uint32_t true_cnt = 0;
     };
     std::vector<CoreState> cores;
@@ -532,7 +696,7 @@ public:
     size_t pending_cursor = 0;
     bool has_pending_clause = false;
 
-    void init(CaDiCaL::Solver& s, const std::vector<std::pair<uint64_t, int>>& init_obj_desc) {
+    void init(CaDiCaL::Solver& s, const std::vector<std::pair<__uint128_t, int>>& init_obj_desc) {
         // Disable chronological backtracking so trail levels stay strictly monotonic (reason_map safety!)
         CaDiCaL::GlassBox::set_chrono(s, false);
         int max_v = 0;
@@ -558,10 +722,9 @@ public:
         return (v > 0 && static_cast<size_t>(v) < var_idx.size()) ? var_idx[v] : -1;
     }
 
-    void tighten_budget(uint64_t new_K) {
-        __uint128_t nk = static_cast<__uint128_t>(new_K);
-        if (nk < budget) {
-            budget = nk;
+    void tighten_budget(__uint128_t new_K) {
+        if (new_K < budget) {
+            budget = new_K;
             has_pending_clause = false;
             pending_clause.clear();
             pending_cursor = 0;
@@ -579,7 +742,7 @@ public:
 
         for (const auto& dc : staged_dcores) {
             if (dc.y == 0 || dc.lits.empty()) continue;
-            uint64_t ok_y = dc.y;
+            __uint128_t ok_y = dc.y;
             std::vector<uint32_t> idxs;
             idxs.reserve(dc.lits.size());
             bool all_ok = true;
@@ -859,16 +1022,19 @@ public:
 // Exact Monotonic Binary Adder Tree (overflow-checked I9, ungated in primal_solver I6)
 struct WeightedAdder {
     std::vector<int> out_bits;
+    __uint128_t max_sum = 0;
     bool built = false;
 
-    static size_t estimate_clauses(const std::vector<std::pair<uint64_t, int>>& wlits,
+    static size_t estimate_clauses(const std::vector<std::pair<__uint128_t, int>>& wlits,
                                    bool& fits_63bit) {
         __uint128_t total_w = 0;
         size_t total_bits = 0;
         fits_63bit = true;
         for (const auto& [w, lit] : wlits) {
-            total_w += static_cast<__uint128_t>(w);
-            total_bits += static_cast<size_t>(std::popcount(w));
+            (void)lit;
+            total_w += w;
+            total_bits += static_cast<size_t>(std::popcount(static_cast<uint64_t>(w))) +
+                          static_cast<size_t>(std::popcount(static_cast<uint64_t>(w >> 64)));
             if (total_w >= (static_cast<__uint128_t>(1) << 63)) {
                 fits_63bit = false;
                 return std::numeric_limits<size_t>::max();
@@ -877,16 +1043,19 @@ struct WeightedAdder {
         return total_bits * 4ULL;  // ~3.5-4 clauses per input bit
     }
 
+    template <typename WType>
     void build(CaDiCaL::Solver& solver, int& next_var,
-               const std::vector<std::pair<uint64_t, int>>& wlits) {
+               const std::vector<std::pair<WType, int>>& wlits) {
         if (built) return;
         built = true;
+        max_sum = 0;
         std::vector<std::vector<int>> buckets;
         for (const auto& [w, lit] : wlits) {
-            uint64_t rem = w;
+            __uint128_t rem = static_cast<__uint128_t>(w);
+            max_sum += rem;
             int bit = 0;
             while (rem) {
-                if (rem & 1ULL) {
+                if ((rem & 1) != 0) {
                     if (static_cast<size_t>(bit) >= buckets.size()) buckets.resize(bit + 1);
                     buckets[bit].push_back(lit);
                 }
@@ -1111,6 +1280,23 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--test-v3-cblsu") == 0) force_v3_cblsu = true;
         else if (std::strcmp(argv[i], "--test-v3-bmo-w") == 0) force_v3_bmo_w = true;
         else if (std::strcmp(argv[i], "--strict") == 0) g_strict_mode = true;
+        else if (std::strcmp(argv[i], "--test-inject-overshoot") == 0) g_test_inject_overshoot = true;
+        else if (std::strcmp(argv[i], "--test-abort-stage") == 0) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --test-abort-stage\n");
+                return 1;
+            }
+            const char* stg = argv[++i];
+            if (std::strcmp(stg, "parse") == 0) g_test_abort_stage = TestAbortStage::PARSE;
+            else if (std::strcmp(stg, "after-first-o") == 0) g_test_abort_stage = TestAbortStage::AFTER_FIRST_O;
+            else if (std::strcmp(stg, "mid-publish") == 0) g_test_abort_stage = TestAbortStage::MID_PUBLISH;
+            else if (std::strcmp(stg, "in-solve") == 0) g_test_abort_stage = TestAbortStage::IN_SOLVE;
+            else if (std::strcmp(stg, "hang-in-solve") == 0) g_test_abort_stage = TestAbortStage::HANG_IN_SOLVE;
+            else {
+                std::fprintf(stderr, "Invalid --test-abort-stage: %s\n", stg);
+                return 1;
+            }
+        }
         else if (std::strcmp(argv[i], "--time-limit") == 0) {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --time-limit\n");
@@ -1152,15 +1338,24 @@ int main(int argc, char** argv) {
 
     // Install MSE Anytime SIGTERM / SIGINT / SIGALRM handlers so verified incumbent v-line always flushes on timeout!
     {
+        sigemptyset(&g_stop_sigmask);
+        sigaddset(&g_stop_sigmask, SIGTERM);
+        sigaddset(&g_stop_sigmask, SIGINT);
+        sigaddset(&g_stop_sigmask, SIGALRM);
+        g_stop_sigmask_init = true;
+
         struct sigaction sa;
         std::memset(&sa, 0, sizeof(sa));
         sa.sa_handler = handle_stop_signal;
+        sa.sa_mask = g_stop_sigmask;
         sigaction(SIGTERM, &sa, nullptr);
         sigaction(SIGINT, &sa, nullptr);
 
         struct sigaction sa_alrm;
         std::memset(&sa_alrm, 0, sizeof(sa_alrm));
         sa_alrm.sa_handler = handle_alarm_signal;
+        sa_alrm.sa_mask = g_stop_sigmask;
+        sa_alrm.sa_flags = SA_RESETHAND;
         sigaction(SIGALRM, &sa_alrm, nullptr);
     }
     if (time_limit_sec > 0.0) {
@@ -1177,21 +1372,19 @@ int main(int argc, char** argv) {
     WCNF wcnf;
     try {
         wcnf = parse_wcnf(wcnf_path, should_stop);
+        if (g_test_abort_stage == TestAbortStage::PARSE &&
+            !g_test_abort_fired.exchange(1, std::memory_order_acq_rel)) {
+            std::raise(SIGTERM);
+        }
     } catch (const glassmax::ParseStoppedException&) {
-        static const char kUnknown[] = "s UNKNOWN\n";
-        std::fflush(stdout);
-        write_all_stdout(kUnknown, sizeof(kUnknown) - 1);
-        std::_Exit(0);
+        emit_unknown_and_exit();
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "Input error: %s\n", ex.what());
         return 1;
     }
     g_telemetry.t_parse = elapsed_sec(t_start);
     if (should_stop()) {
-        static const char kUnknown[] = "s UNKNOWN\n";
-        std::fflush(stdout);
-        write_all_stdout(kUnknown, sizeof(kUnknown) - 1);
-        std::_Exit(0);
+        emit_unknown_and_exit();
     }
     std::unique_ptr<WCNF> audit_owner;
     glassmax_v3::PrepStats prep_st;
@@ -1220,8 +1413,7 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
 
     if (wcnf.unsat_hard) {
-        std::printf("s UNSATISFIABLE\n");
-        return 0;
+        emit_unsat_and_exit();
     }
 
     uint64_t w_gcd = 0;
@@ -1277,9 +1469,7 @@ int main(int argc, char** argv) {
     int dual_next_var = wcnf.orig_vars + 1;
     for (size_t i = 0; i < nh; ++i) {
         if ((i & 8191U) == 0 && should_stop()) {
-            std::printf("s UNKNOWN\n");
-            std::fflush(stdout);
-            std::_Exit(0);
+            emit_unknown_and_exit();
         }
         for (uint64_t idx = wcnf.hard_offsets[i]; idx < wcnf.hard_offsets[i + 1]; ++idx) {
             dual_solver.add(wcnf.hard_lits[idx]);
@@ -1287,17 +1477,17 @@ int main(int argc, char** argv) {
         dual_solver.add(0);
     }
 
-    std::unordered_map<int, uint64_t> active_w;
+    std::unordered_map<int, __uint128_t> active_w;
     const size_t max_active_keys = std::min<size_t>(ns_total, static_cast<size_t>(wcnf.orig_vars) * 2ULL + non_unit_softs);
     active_w.reserve(max_active_keys * 2ULL + 16ULL);
     std::vector<size_t> reif_soft_idx;
     reif_soft_idx.reserve(non_unit_softs);
 
-    auto add_obj_lit = [&](int b, uint64_t sw) {
+    auto add_obj_lit = [&](int b, __uint128_t sw) {
         if (sw == 0) return;
         auto opp = active_w.find(-b);
         if (opp != active_w.end()) {
-            uint64_t cancel = std::min<uint64_t>(sw, opp->second);
+            __uint128_t cancel = std::min<__uint128_t>(sw, opp->second);
             coord.oll_lb_scaled += cancel;
             sw -= cancel;
             opp->second -= cancel;
@@ -1308,11 +1498,9 @@ int main(int argc, char** argv) {
 
     for (size_t i = 0; i < ns_total; ++i) {
         if ((i & 8191U) == 0 && should_stop()) {
-            std::printf("s UNKNOWN\n");
-            std::fflush(stdout);
-            std::_Exit(0);
+            emit_unknown_and_exit();
         }
-        const uint64_t sw = wcnf.soft_weights[i] / w_gcd;
+        const __uint128_t sw = static_cast<__uint128_t>(wcnf.soft_weights[i] / w_gcd);
         const uint64_t sbeg = wcnf.soft_offsets[i], send = wcnf.soft_offsets[i + 1];
         if (send - sbeg == 1) {
             int b = -wcnf.soft_lits[sbeg];
@@ -1330,9 +1518,9 @@ int main(int argc, char** argv) {
     const int init_max_var = dual_next_var - 1;
     const __uint128_t init_lb_scaled = coord.oll_lb_scaled;
     coord.dual_orig_lb_scaled = init_lb_scaled;
-    std::vector<std::pair<uint64_t, int>> init_obj;
-    std::unordered_map<int, uint64_t> init_w_map;
-    std::unordered_map<int, uint64_t> orig_used_w;
+    std::vector<std::pair<__uint128_t, int>> init_obj;
+    std::unordered_map<int, __uint128_t> init_w_map;
+    std::unordered_map<int, __uint128_t> orig_used_w;
     __uint128_t dual_lb_orig = init_lb_scaled;
     bool all_init_unit = true;
 
@@ -1350,7 +1538,9 @@ int main(int argc, char** argv) {
 
     // Lightweight var -> init_obj incidence for relevance-neighbor Beaver & LNS (Rule 4!)
     std::vector<std::vector<int>> var_to_obj;
-    if (wcnf.orig_vars > 0 && wcnf.orig_vars <= 500000 && init_obj.size() <= 150000) {
+    const size_t est_v2o_mb = ((static_cast<size_t>(std::max(0, wcnf.orig_vars)) * 32ULL) >> 20) + 16ULL;
+    if (wcnf.orig_vars > 0 && wcnf.orig_vars <= 500000 && init_obj.size() <= 150000 &&
+        glassmax::rss_budget_ok(est_v2o_mb, 900)) {
         var_to_obj.resize(static_cast<size_t>(wcnf.orig_vars) + 1);
         for (const auto& [w, b] : init_obj) {
             if (std::abs(b) <= wcnf.orig_vars) {
@@ -1381,9 +1571,11 @@ int main(int argc, char** argv) {
         size_t lim = std::min<size_t>(30000, init_obj.size());
         std::vector<int> blits; blits.reserve(lim);
         std::vector<uint64_t> bwts; bwts.reserve(lim);
+        const __uint128_t max_u64 = std::numeric_limits<uint64_t>::max();
         for (size_t i = 0; i < lim; ++i) {
             blits.push_back(init_obj[i].second);
-            bwts.push_back(init_obj[i].first);
+            bwts.push_back((init_obj[i].first > max_u64) ? std::numeric_limits<uint64_t>::max()
+                                                        : static_cast<uint64_t>(init_obj[i].first));
         }
         CaDiCaL::GlassBox::bias_objective_variables(dual_solver, blits, bwts);
     }
@@ -1495,8 +1687,7 @@ int main(int argc, char** argv) {
         first_model_work = std::max(1.0, solver_work_units(dual_solver) - w0);
 
         if (init_res == 20) {
-            std::printf("s UNSATISFIABLE\n");
-            return 0;
+            emit_unsat_and_exit();
         } else if (init_res == 10 && !coord.has_model) {
             coord.try_model(extract_model_from(dual_solver));
         }
@@ -1537,7 +1728,8 @@ int main(int argc, char** argv) {
     bool primal_uses_tot = false;
     bool primal_uses_adder = false;
     bool primal_uses_native = false;
-    uint64_t primal_last_bound_K = std::numeric_limits<uint64_t>::max();
+    bool primal_has_installed_K = false;
+    __uint128_t primal_last_bound_K = 0;
     std::unordered_set<int> primal_fixed_obj;
     bool primal_allowed = (wcnf.hard_lits.size() <= 16000000ULL);
     size_t beaver_cursor = 0;
@@ -1548,33 +1740,75 @@ int main(int argc, char** argv) {
     const size_t live_clauses_est = std::max<size_t>(50000, nh + ns_total);
     bool adder_fits_63 = false;
     size_t est_adder_cl = WeightedAdder::estimate_clauses(init_obj, adder_fits_63);
-    const uint64_t init_max_w = init_obj.empty() ? 1ULL : init_obj[0].first;
+    const __uint128_t init_max_w = init_obj.empty() ? static_cast<__uint128_t>(1) : init_obj[0].first;
     bool admit_adder = !force_native_prop && !all_init_unit && adder_fits_63 &&
                        init_obj.size() >= 2 && init_obj.size() <= 3500 &&
                        est_adder_cl <= std::max<size_t>(180000, live_clauses_est);
 
-    auto sync_primal_bound = [&]() {
-        if (!primal_solver || !coord.has_model) return;
-        if (coord.ub <= wcnf.base_cost) return;
-        __uint128_t ub_scaled = (coord.ub - wcnf.base_cost) / static_cast<__uint128_t>(w_gcd);
-        if (ub_scaled <= init_lb_scaled) return;
-        __uint128_t K128 = ub_scaled - init_lb_scaled - 1U;
-        if (K128 > std::numeric_limits<uint64_t>::max()) return;
-        uint64_t K = static_cast<uint64_t>(K128);
-        if (K >= primal_last_bound_K) return;
+    enum class BoundStatus {
+        INSTALLED,
+        ALREADY_SUFFICIENT,
+        CLOSED_GAP,
+        WIDE_UNAVAILABLE,
+        NOT_CONFIGURED
+    };
 
+    auto bound_status_name = [](BoundStatus st) -> const char* {
+        switch (st) {
+            case BoundStatus::INSTALLED: return "INSTALLED";
+            case BoundStatus::ALREADY_SUFFICIENT: return "ALREADY_SUFFICIENT";
+            case BoundStatus::CLOSED_GAP: return "CLOSED_GAP";
+            case BoundStatus::WIDE_UNAVAILABLE: return "WIDE_UNAVAILABLE";
+            case BoundStatus::NOT_CONFIGURED: return "NOT_CONFIGURED";
+        }
+        return "UNKNOWN";
+    };
+
+    auto sync_primal_bound = [&]() -> BoundStatus {
+        if (!primal_solver || !coord.has_model) return BoundStatus::NOT_CONFIGURED;
+        if (!primal_uses_tot && !primal_uses_adder && !primal_uses_native) return BoundStatus::NOT_CONFIGURED;
+
+        const __uint128_t base_real_lb =
+            wcnf.base_cost + init_lb_scaled * static_cast<__uint128_t>(w_gcd);
+        if (coord.ub <= base_real_lb) return BoundStatus::CLOSED_GAP;
+
+        const __uint128_t rem_real = coord.ub - base_real_lb;
+        const __uint128_t K128 = (rem_real - 1) / static_cast<__uint128_t>(w_gcd);
+        if (primal_has_installed_K && K128 >= primal_last_bound_K) {
+            return BoundStatus::ALREADY_SUFFICIENT;
+        }
+
+        BoundStatus st = BoundStatus::WIDE_UNAVAILABLE;
         if (primal_uses_tot) {
-            if (K + 1 <= static_cast<uint64_t>(primal_tot->size())) {
-                int out_k = checked_tot_output(*primal_tot, *primal_solver, primal_next_var, static_cast<int>(K + 1));
+            if (K128 + 1 <= static_cast<__uint128_t>(primal_tot->size())) {
+                int out_k = checked_tot_output(*primal_tot, *primal_solver, primal_next_var, static_cast<int>(K128 + 1));
                 primal_solver->add(-out_k);
                 primal_solver->add(0);
+                primal_has_installed_K = true;
+                primal_last_bound_K = K128;
+                st = BoundStatus::INSTALLED;
             }
         } else if (primal_uses_adder) {
-            primal_adder.add_leq(*primal_solver, 0, K);
+            if (K128 <= static_cast<__uint128_t>(std::numeric_limits<uint64_t>::max()) &&
+                K128 < primal_adder.max_sum) {
+                primal_adder.add_leq(*primal_solver, 0, static_cast<uint64_t>(K128));
+                primal_has_installed_K = true;
+                primal_last_bound_K = K128;
+                st = BoundStatus::INSTALLED;
+            }
         } else if (primal_uses_native && native_prop) {
-            native_prop->tighten_budget(K);
+            native_prop->tighten_budget(K128);
+            primal_has_installed_K = true;
+            primal_last_bound_K = K128;
+            st = BoundStatus::INSTALLED;
         }
-        primal_last_bound_K = K;
+        if (trace) {
+            std::fprintf(stderr, "c bound_sync status=%s K=%s ub=%s\n",
+                         bound_status_name(st),
+                         glassmax::u128_to_str(K128).c_str(),
+                         glassmax::u128_to_str(coord.ub).c_str());
+        }
+        return st;
     };
 
     auto push_b_valid_orig_fixing = [&](int b) {
@@ -1653,22 +1887,31 @@ int main(int argc, char** argv) {
         size_t lim = std::min<size_t>(30000, init_obj.size());
         std::vector<int> blits; blits.reserve(lim);
         std::vector<uint64_t> bwts; bwts.reserve(lim);
+        const __uint128_t max_u64 = std::numeric_limits<uint64_t>::max();
         for (size_t i = 0; i < lim; ++i) {
             blits.push_back(init_obj[i].second);
-            bwts.push_back(init_obj[i].first);
+            bwts.push_back((init_obj[i].first > max_u64) ? std::numeric_limits<uint64_t>::max()
+                                                        : static_cast<uint64_t>(init_obj[i].first));
         }
         CaDiCaL::GlassBox::bias_objective_variables(*primal_solver, blits, bwts);
         return true;
     };
 
     // Stage 2: Initial Sprint Persistent NuWLS (progress-gated: fast futility exit on stall, extend modestly while descending)
-    if (!force_lsu && !force_native_prop && coord.has_model && !coord.optimal_by_bounds() && nuwls.eligible()) {
-        if (trace) std::fprintf(stderr, "[t=%.3f] enter Stage 2 NuWLS\n", elapsed_sec(t_start));
-        nuwls.ensure_built();
-        for (int u : shared_u_units) nuwls.import_fixed_lit(u);
-        uint64_t sprint_flips = (size_scale > 4.0) ? 2500000ULL : 10000000ULL;
-        double sprint_wall = (size_scale > 4.0) ? 2.20 : 4.50;
-        nuwls.search(coord, sprint_flips, sprint_wall, false, 1.50, 1.20, false);
+    if (!force_lsu && !force_native_prop && coord.has_model && !coord.optimal_by_bounds()) {
+        if (nuwls.eligible()) {
+            if (trace) std::fprintf(stderr, "[t=%.3f] enter Stage 2 NuWLS\n", elapsed_sec(t_start));
+            nuwls.ensure_built();
+            if (nuwls.build_state == NuWLSEngine::BuildState::REFUSED_BUDGET) {
+                ++g_telemetry.enc_refusals;
+            }
+            for (int u : shared_u_units) nuwls.import_fixed_lit(u);
+            uint64_t sprint_flips = (size_scale > 4.0) ? 2500000ULL : 10000000ULL;
+            double sprint_wall = (size_scale > 4.0) ? 2.20 : 4.50;
+            nuwls.search(coord, sprint_flips, sprint_wall, false, 1.50, 1.20);
+        } else if (ns_total > 0) {
+            ++g_telemetry.enc_refusals;
+        }
     }
 
     uint64_t sat_calls = 0;
@@ -1712,15 +1955,16 @@ int main(int argc, char** argv) {
         bool lifted = false;
         for (int pass = 0; pass < 2 && !coord.dual_cores.empty(); ++pass) {
             bool moved = false;
+            const __uint128_t MAX_U128 = std::numeric_limits<__uint128_t>::max();
             for (auto& dc : coord.dual_cores) {
-                uint64_t slack = std::numeric_limits<uint64_t>::max();
+                __uint128_t slack = MAX_U128;
                 for (int b : dc.lits) {
                     auto wit = init_w_map.find(b);
                     if (wit == init_w_map.end()) { slack = 0; break; }
-                    uint64_t used = orig_used_w.count(b) ? orig_used_w[b] : 0ULL;
-                    slack = std::min<uint64_t>(slack, (wit->second > used) ? (wit->second - used) : uint64_t{0});
+                    __uint128_t used = orig_used_w.count(b) ? orig_used_w[b] : static_cast<__uint128_t>(0);
+                    slack = std::min<__uint128_t>(slack, (wit->second > used) ? (wit->second - used) : static_cast<__uint128_t>(0));
                 }
-                if (slack > 0 && slack < std::numeric_limits<uint64_t>::max()) {
+                if (slack > 0 && slack < MAX_U128) {
                     dc.y += slack;
                     dual_lb_orig += slack;
                     for (int b : dc.lits) orig_used_w[b] += slack;
@@ -1740,18 +1984,15 @@ int main(int argc, char** argv) {
 
         __uint128_t base_orig_lb = wcnf.base_cost + dual_lb_orig * static_cast<__uint128_t>(w_gcd);
         if (base_orig_lb >= coord.ub) return;
-        __uint128_t gap128 = (coord.ub - base_orig_lb) / static_cast<__uint128_t>(w_gcd);
-        uint64_t orig_gap_scaled = (gap128 > std::numeric_limits<uint64_t>::max())
-                                       ? std::numeric_limits<uint64_t>::max()
-                                       : static_cast<uint64_t>(gap128);
+        __uint128_t orig_gap_scaled = (coord.ub - base_orig_lb) / static_cast<__uint128_t>(w_gcd);
 
         for (const auto& [w, b] : init_obj) {
             if (w < orig_gap_scaled) break;
             if (primal_fixed_obj.count(b)) continue;
-            uint64_t used = orig_used_w.count(b) ? orig_used_w[b] : 0ULL;
+            __uint128_t used = orig_used_w.count(b) ? orig_used_w[b] : static_cast<__uint128_t>(0);
             if (used > w) continue;
-            uint64_t rc = w - used;
-            if (base_orig_lb + static_cast<__uint128_t>(rc) * static_cast<__uint128_t>(w_gcd) >= coord.ub) {
+            __uint128_t rc = w - used;
+            if (base_orig_lb + rc * static_cast<__uint128_t>(w_gcd) >= coord.ub) {
                 push_b_valid_orig_fixing(b);
                 ++rc_fixed_units;
             }
@@ -1872,7 +2113,7 @@ int main(int argc, char** argv) {
                 else {
                     std::shuffle(order.begin(), order.end(), bv_rng);
                     std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-                        return std::bit_width(init_w_map[a]) > std::bit_width(init_w_map[b]);
+                        return u128_bit_width(init_w_map[a]) > u128_bit_width(init_w_map[b]);
                     });
                 }
             }
@@ -2093,7 +2334,11 @@ int main(int argc, char** argv) {
         if (!coord.has_model || coord.optimal_by_bounds()) return false;
         if (!ensure_primal_built()) return false;
         if (!primal_uses_tot && !primal_uses_adder && !primal_uses_native) return false;
-        sync_primal_bound();
+        BoundStatus init_bs = sync_primal_bound();
+        if (init_bs == BoundStatus::CLOSED_GAP) return true;
+        if (init_bs != BoundStatus::INSTALLED && init_bs != BoundStatus::ALREADY_SUFFICIENT) {
+            return false;
+        }
         if (primal_uses_native && native_prop) native_prop->sync_dual_cores(coord.dual_cores);
 
         auto t_lsu = std::chrono::steady_clock::now();
@@ -2123,9 +2368,12 @@ int main(int argc, char** argv) {
             int used = static_cast<int>(CaDiCaL::GlassBox::conflicts(*primal_solver) - conf_start);
             if (used >= conf_budget_total) break;
 
-            __uint128_t ub_scaled = (coord.ub >= wcnf.base_cost) ? ((coord.ub - wcnf.base_cost) / static_cast<__uint128_t>(w_gcd)) : 0;
-            if (ub_scaled <= init_lb_scaled) { proved_opt = true; break; }
-            sync_primal_bound();
+            BoundStatus step_bs = sync_primal_bound();
+            if (step_bs == BoundStatus::CLOSED_GAP) { proved_opt = true; break; }
+            if (step_bs != BoundStatus::INSTALLED && step_bs != BoundStatus::ALREADY_SUFFICIENT) {
+                break;
+            }
+            if (!primal_has_installed_K) break;
 
             double rem_sec = safety_wall - elapsed_sec(t_lsu);
             if (rem_sec <= 0.04) break;
@@ -2168,7 +2416,7 @@ int main(int argc, char** argv) {
     size_t polosat_cursor = 0;
 
     // Gated Quantized-Weight Tier LSU (closes weighted primal cliff on 10^15 and >3500-soft weighted formulas!)
-    uint64_t q_lsu_scale = std::max<uint64_t>(1ULL, init_max_w / 255ULL);
+    __uint128_t q_lsu_scale = std::max<__uint128_t>(static_cast<__uint128_t>(1), init_max_w / static_cast<__uint128_t>(255));
     uint64_t q_lsu_drops = 0;
     auto run_quantized_lsu = [&](int conf_budget_total, double safety_wall) -> uint64_t {
         if (all_init_unit || !coord.has_model || coord.optimal_by_bounds() || init_obj.empty()) return 0;
@@ -2188,16 +2436,16 @@ int main(int argc, char** argv) {
             cur_q_cost = 0;
             for (const auto& [w, b] : init_obj) {
                 if (primal_fixed_obj.count(b)) continue;
-                uint64_t qw = w / q_lsu_scale;
-                if (qw == 0) break;  // init_obj is sorted descending by w!
-                uint64_t qw_cap = std::min<uint64_t>(qw, 1023ULL);
+                __uint128_t qw128 = w / q_lsu_scale;
+                if (qw128 == 0) break;  // init_obj is sorted descending by w!
+                uint64_t qw_cap = static_cast<uint64_t>(std::min<__uint128_t>(qw128, static_cast<__uint128_t>(1023)));
                 q_wlits.push_back({qw_cap, b});
                 if (!lit_satisfied_in_model(b, coord.best_model)) cur_q_cost += qw_cap;
                 if (q_wlits.size() >= 2048) break;
             }
             if (cur_q_cost > 0 && q_wlits.size() >= 2) break;
-            if (q_lsu_scale <= 1ULL) return 0;
-            q_lsu_scale = std::max<uint64_t>(1ULL, q_lsu_scale / 4ULL);
+            if (q_lsu_scale <= 1) return 0;
+            q_lsu_scale = std::max<__uint128_t>(static_cast<__uint128_t>(1), q_lsu_scale / 4);
         }
         if (cur_q_cost == 0 || q_wlits.size() < 2) return 0;
 
@@ -2244,7 +2492,7 @@ int main(int argc, char** argv) {
                 cur_q_cost = (new_q < cur_q_cost) ? new_q : (cur_q_cost - 1);
             } else if (r == 20) {
                 // Current quantized tier exhausted -> zoom resolution 4x finer next wave!
-                q_lsu_scale = std::max<uint64_t>(1ULL, q_lsu_scale / 4ULL);
+                q_lsu_scale = std::max<__uint128_t>(static_cast<__uint128_t>(1), q_lsu_scale / 4);
                 break;
             } else {
                 break;
@@ -2268,23 +2516,25 @@ int main(int argc, char** argv) {
         }
     }
 
-    auto advance_if_totalizer = [&](int b, uint64_t delta) {
+    auto advance_if_totalizer = [&](int b, __uint128_t delta) -> bool {
         auto it = tot_owner.find(b);
-        if (it == tot_owner.end()) return;
+        if (it == tot_owner.end()) return true;
         size_t tid = it->second.tot_id;
         int next_bound = it->second.bound_1idx + 1;
         if (next_bound <= tots[tid].size()) {
             int next_lit = checked_tot_output(tots[tid], dual_solver, dual_next_var, next_bound);
+            if (tot_owner.find(next_lit) != tot_owner.end()) return false;
             active_w[next_lit] += delta;
             tot_owner[next_lit] = {tid, next_bound};
         }
+        return true;
     };
 
-    uint64_t last_harden_gap = std::numeric_limits<uint64_t>::max();
+    __uint128_t last_harden_gap = std::numeric_limits<__uint128_t>::max();
     auto harden_above_gap = [&]() {
         if (!coord.has_model || coord.optimal_by_bounds()) return;
         if (!coord.oll_lb_valid) { dual_ascent_and_rc_fix(); return; }
-        uint64_t g_scaled = coord.oll_gap_scaled();
+        __uint128_t g_scaled = coord.oll_gap_scaled_128();
         if (g_scaled < init_max_w && g_scaled < last_harden_gap) {
             last_harden_gap = g_scaled;
             std::vector<int> to_harden;
@@ -2312,7 +2562,7 @@ int main(int argc, char** argv) {
         probe_lits.reserve(active_w.size());
         for (const auto& kv : active_w) probe_lits.push_back(kv.first);
         std::sort(probe_lits.begin(), probe_lits.end(), [&](int a, int b) {
-            uint64_t wa = active_w[a], wb = active_w[b];
+            __uint128_t wa = active_w[a], wb = active_w[b];
             return (wa != wb) ? (wa > wb) : (a < b);
         });
 
@@ -2357,7 +2607,7 @@ int main(int argc, char** argv) {
             int sprop = dual_solver.propagate();
             if (sprop == 20) {
                 dual_solver.reset_assumptions();
-                uint64_t w = it->second;
+                __uint128_t w = it->second;
                 coord.oll_lb_scaled += w;
                 dual_lb_orig += w;
                 coord.dual_orig_lb_scaled = std::max<__uint128_t>(coord.dual_orig_lb_scaled, dual_lb_orig);
@@ -2393,8 +2643,8 @@ int main(int argc, char** argv) {
             std::sort(cands.begin(), cands.end(), [&](int a, int b) {
                 size_t da = conflict_adj[a].size(), db = conflict_adj[b].size();
                 if (da != db) return da > db;
-                uint64_t wa = active_w.count(a) ? active_w[a] : 0;
-                uint64_t wb = active_w.count(b) ? active_w[b] : 0;
+                __uint128_t wa = active_w.count(a) ? active_w[a] : static_cast<__uint128_t>(0);
+                __uint128_t wb = active_w.count(b) ? active_w[b] : static_cast<__uint128_t>(0);
                 return (wa != wb) ? (wa > wb) : (a < b);
             });
 
@@ -2412,11 +2662,11 @@ int main(int argc, char** argv) {
                 }
                 if (clique.size() < 2) continue;
 
-                uint64_t w_min = std::numeric_limits<uint64_t>::max();
-                for (int b : clique) w_min = std::min<uint64_t>(w_min, active_w[b]);
+                __uint128_t w_min = std::numeric_limits<__uint128_t>::max();
+                for (int b : clique) w_min = std::min<__uint128_t>(w_min, active_w[b]);
                 if (w_min == 0) continue;
 
-                coord.oll_lb_scaled += static_cast<__uint128_t>(clique.size() - 1) * static_cast<__uint128_t>(w_min);
+                coord.oll_lb_scaled += static_cast<__uint128_t>(clique.size() - 1) * w_min;
                 for (int b : clique) {
                     auto it = active_w.find(b);
                     it->second -= w_min;
@@ -2430,15 +2680,15 @@ int main(int argc, char** argv) {
                 ++lifted_cliques;
 
                 // Record clique edges as U-valid dual cores for dual ascent & NativeBoundPropagator!
-                uint64_t d_orig = w_min;
+                __uint128_t d_orig = w_min;
                 for (int b : clique) {
                     auto wit = init_w_map.find(b);
                     if (wit == init_w_map.end()) { d_orig = 0; break; }
-                    uint64_t used = orig_used_w.count(b) ? orig_used_w[b] : 0ULL;
-                    d_orig = std::min<uint64_t>(d_orig, (wit->second > used) ? (wit->second - used) : uint64_t{0});
+                    __uint128_t used = orig_used_w.count(b) ? orig_used_w[b] : static_cast<__uint128_t>(0);
+                    d_orig = std::min<__uint128_t>(d_orig, (wit->second > used) ? (wit->second - used) : static_cast<__uint128_t>(0));
                 }
                 if (d_orig > 0) {
-                    dual_lb_orig += static_cast<__uint128_t>(clique.size() - 1) * static_cast<__uint128_t>(d_orig);
+                    dual_lb_orig += static_cast<__uint128_t>(clique.size() - 1) * d_orig;
                     coord.dual_orig_lb_scaled = std::max<__uint128_t>(coord.dual_orig_lb_scaled, dual_lb_orig);
                     for (int b : clique) orig_used_w[b] += d_orig;
                     if (clique.size() == 2 && coord.dual_cores.size() < 512) {
@@ -2500,8 +2750,8 @@ int main(int argc, char** argv) {
         }
 
         std::sort(core.begin(), core.end(), [&](int a, int b) {
-            uint64_t wa = active_w.count(a) ? active_w[a] : 0;
-            uint64_t wb = active_w.count(b) ? active_w[b] : 0;
+            __uint128_t wa = active_w.count(a) ? active_w[a] : static_cast<__uint128_t>(0);
+            __uint128_t wb = active_w.count(b) ? active_w[b] : static_cast<__uint128_t>(0);
             return (wa != wb) ? (wa < wb) : (a < b);
         });
 
@@ -2558,8 +2808,8 @@ int main(int argc, char** argv) {
         std::sort(core.begin(), core.end());
     };
 
-    uint64_t strat_thresh = 1;
-    uint64_t max_active_w = 1;
+    __uint128_t strat_thresh = 1;
+    __uint128_t max_active_w = 1;
     for (const auto& kv : active_w) {
         if (kv.second > strat_thresh) strat_thresh = kv.second;
     }
@@ -2567,23 +2817,23 @@ int main(int argc, char** argv) {
 
     // Separable Lexicographic + Diversity-Aware Stratification (Fable Section 1 & 4)
     auto lower_strat = [&]() {
-        std::vector<uint64_t> wts;
+        std::vector<__uint128_t> wts;
         wts.reserve(active_w.size());
         for (const auto& kv : active_w) {
             if (kv.second < strat_thresh) wts.push_back(kv.second);
         }
         if (wts.empty()) { strat_thresh = 1; return; }
-        std::sort(wts.begin(), wts.end(), std::greater<>());
+        std::sort(wts.begin(), wts.end(), std::greater<__uint128_t>());
 
         __uint128_t total_below = 0;
-        for (uint64_t w : wts) total_below += w;
+        for (__uint128_t w : wts) total_below += w;
         __uint128_t prefix_sum = 0;
         for (size_t i = 0; i < wts.size(); ) {
-            uint64_t w = wts[i];
+            __uint128_t w = wts[i];
             size_t j = i;
             while (j < wts.size() && wts[j] == w) { prefix_sum += wts[j]; ++j; }
             __uint128_t suffix_sum = total_below - prefix_sum;
-            if (static_cast<__uint128_t>(w) > suffix_sum && j < wts.size()) {
+            if (w > suffix_sum && j < wts.size()) {
                 strat_thresh = w;  // Exact lexicographic tier!
                 return;
             }
@@ -2591,7 +2841,7 @@ int main(int argc, char** argv) {
         }
         // Diversity-aware lowering: include enough distinct weights per stratum
         size_t distinct_cnt = 1;
-        uint64_t cand = wts[0];
+        __uint128_t cand = wts[0];
         for (size_t i = 1; i < wts.size(); ++i) {
             if (wts[i] != wts[i - 1]) {
                 ++distinct_cnt;
@@ -2599,7 +2849,7 @@ int main(int argc, char** argv) {
                 if (distinct_cnt >= 3 && i >= wts.size() / 6) break;
             }
         }
-        strat_thresh = std::max<uint64_t>(1, std::min<uint64_t>(wts[0], std::max<uint64_t>(cand, strat_thresh / 2)));
+        strat_thresh = std::max<__uint128_t>(1, std::min<__uint128_t>(wts[0], std::max<__uint128_t>(cand, strat_thresh / 2)));
     };
 
     double exhaust_hit_rate = 0.5;
@@ -2611,7 +2861,7 @@ int main(int argc, char** argv) {
         if (!coord.oll_lb_valid || !oll_residual_complete) return false;
         bool all_unit = true;
         for (const auto& kv : active_w) if (kv.second != 1) { all_unit = false; break; }
-        uint64_t g_scaled = coord.oll_gap_scaled();
+        __uint128_t g_scaled = coord.oll_gap_scaled_128();
         if (!all_unit || g_scaled == 0 || g_scaled > 32) return false;
 
         int gap_init = static_cast<int>(g_scaled);
@@ -2713,7 +2963,7 @@ int main(int argc, char** argv) {
                     ScopedTerminator sg(dual_solver, &st);
                     int r0 = dual_solver.solve();
                     if (r0 == 10) coord.try_model(extract_model_from(dual_solver));
-                    else if (r0 == 20) { std::printf("s UNSATISFIABLE\n"); std::exit(0); }
+                    else if (r0 == 20) { emit_unsat_and_exit(); }
                     else return;
                 }
                 if (coord.optimal_by_bounds()) return;
@@ -2721,7 +2971,7 @@ int main(int argc, char** argv) {
                 return;
             }
 
-            if (coord.oll_lb_valid && cores_found >= 25 && tots.size() >= 15 && coord.oll_gap_scaled() <= 24) {
+            if (coord.oll_lb_valid && cores_found >= 25 && tots.size() >= 15 && coord.oll_gap_scaled_128() <= 24) {
                 if (try_reversible_loandra(std::max(3000, conf_budget / 2))) {
                     coord.claim_optimum("loandra_res_ub", true, format_stats("loandra_res_ub").c_str());
                 }
@@ -2740,7 +2990,7 @@ int main(int argc, char** argv) {
                 }
                 stratum.insert(stratum.end(), tot_lits_tmp.begin(), tot_lits_tmp.end());
             } else {
-                struct StratEntry { uint8_t is_tot; uint64_t w; int lit; };
+                struct StratEntry { uint8_t is_tot; __uint128_t w; int lit; };
                 std::vector<StratEntry> entries;
                 entries.reserve(active_w.size());
                 for (const auto& kv : active_w) {
@@ -2797,13 +3047,13 @@ int main(int argc, char** argv) {
                 uint64_t core_confs = CaDiCaL::GlassBox::conflicts(dual_solver) - call_c0;
 
                 if (trace) {
-                    std::fprintf(stderr, "[t=%.3f] call=%llu dt=%.3fs conf=%llu res=%d assump=%zu lb=%llu ub=%llu active=%zu tots=%zu strat=%llu\n",
+                    std::fprintf(stderr, "[t=%.3f] call=%llu dt=%.3fs conf=%llu res=%d assump=%zu lb=%s ub=%s active=%zu tots=%zu strat=%s\n",
                                  elapsed_sec(t_start), static_cast<unsigned long long>(sat_calls),
                                  elapsed_sec(t_start) - t_call, static_cast<unsigned long long>(core_confs),
                                  res, round_assump.size(),
-                                 static_cast<unsigned long long>(coord.real_lb_clamped()),
-                                 coord.has_model ? static_cast<unsigned long long>(coord.ub) : 0ULL,
-                                 active_w.size(), tots.size(), static_cast<unsigned long long>(strat_thresh));
+                                 glassmax::u128_to_str(coord.real_lb_128()).c_str(),
+                                 coord.has_model ? glassmax::u128_to_str(coord.ub).c_str() : "0",
+                                 active_w.size(), tots.size(), glassmax::u128_to_str(strat_thresh).c_str());
                 }
 
                 if (res == 0) {
@@ -2850,8 +3100,7 @@ int main(int argc, char** argv) {
                         if (coord.has_model) {
                             coord.claim_optimum("oll_b_unsat", true, format_stats("oll_b_unsat").c_str());
                         }
-                        std::printf("s UNSATISFIABLE\n");
-                        std::exit(0);
+                        emit_unsat_and_exit();
                     }
 
                     minimize_core(core, core_confs);
@@ -2859,16 +3108,16 @@ int main(int argc, char** argv) {
                         if (coord.has_model) {
                             coord.claim_optimum("oll_b_unsat", true, format_stats("oll_b_unsat").c_str());
                         }
-                        std::printf("s UNSATISFIABLE\n");
-                        std::exit(0);
+                        emit_unsat_and_exit();
                     }
 
-                    uint64_t w_min = std::numeric_limits<uint64_t>::max();
-                    for (int b : core) w_min = std::min<uint64_t>(w_min, active_w[b]);
+                    __uint128_t w_min = std::numeric_limits<__uint128_t>::max();
+                    for (int b : core) w_min = std::min<__uint128_t>(w_min, active_w[b]);
+                    if (w_min == 0) continue;
 
                     // Proportional core bumping: share = (w_min / |core|) / max_active_w (Fable Sec 1!)
                     double lb_share = (static_cast<double>(w_min) / static_cast<double>(core.size())) /
-                                      static_cast<double>(std::max<uint64_t>(1ULL, max_active_w));
+                                      std::max(1.0, static_cast<double>(max_active_w));
                     CaDiCaL::GlassBox::bump_core_literals_weighted(dual_solver, core, lb_share);
 
                     ++cores_found;
@@ -2881,20 +3130,20 @@ int main(int argc, char** argv) {
                     }
 
                     if (trace) {
-                        std::fprintf(stderr, "[t=%.3f]   core#%llu sz=%zu wmin=%llu\n",
+                        std::fprintf(stderr, "[t=%.3f]   core#%llu sz=%zu wmin=%s\n",
                                      elapsed_sec(t_start), static_cast<unsigned long long>(cores_found),
-                                     core.size(), static_cast<unsigned long long>(w_min));
+                                     core.size(), glassmax::u128_to_str(w_min).c_str());
                     }
 
                     // Record original-soft core for dual multipliers, dual ascent, and NativeBoundPropagator (I7)
                     {
                         bool all_orig = true;
-                        uint64_t d_orig = std::numeric_limits<uint64_t>::max();
+                        __uint128_t d_orig = std::numeric_limits<__uint128_t>::max();
                         for (int b : core) {
                             auto wit = init_w_map.find(b);
                             if (wit == init_w_map.end()) { all_orig = false; break; }
-                            uint64_t used = orig_used_w.count(b) ? orig_used_w[b] : 0ULL;
-                            d_orig = std::min<uint64_t>(d_orig, (wit->second > used) ? (wit->second - used) : uint64_t{0});
+                            __uint128_t used = orig_used_w.count(b) ? orig_used_w[b] : static_cast<__uint128_t>(0);
+                            d_orig = std::min<__uint128_t>(d_orig, (wit->second > used) ? (wit->second - used) : static_cast<__uint128_t>(0));
                         }
                         if (all_orig && core.size() >= 2 && core.size() <= 96 && coord.dual_cores.size() < 512) {
                             if (d_orig > 0) {
@@ -2906,12 +3155,14 @@ int main(int argc, char** argv) {
                         }
                     }
 
+                    bool prev_res_complete = oll_residual_complete;
+                    oll_residual_complete = false;
                     if (core.size() == 1) {
                         int b = core[0];
-                        uint64_t w = active_w[b];
+                        __uint128_t w = active_w[b];
                         coord.oll_lb_scaled += w;
                         active_w.erase(b);
-                        advance_if_totalizer(b, w);
+                        bool adv_ok = advance_if_totalizer(b, w);
                         dual_solver.add(b);
                         dual_solver.add(0);
                         if (init_w_map.count(b) && primal_solver) {
@@ -2919,39 +3170,48 @@ int main(int argc, char** argv) {
                             primal_solver->add(0);
                         }
                         if (std::abs(b) <= wcnf.orig_vars) nuwls.import_fixed_lit(b);
+                        oll_residual_complete = prev_res_complete && adv_ok;
                     } else {
                         const bool amo = is_amo_clique(core);
                         // Preflight RSS budget BEFORE mutating active_w or oll_lb_scaled!
                         if (!amo && cores_found >= 5 && !glassmax::rss_budget_ok(32, 900)) {
+                            oll_residual_complete = prev_res_complete;
                             dual_halted_safely = true;
                             return;
                         }
                         coord.oll_lb_scaled += w_min;
+                        bool adv_ok = true;
                         for (int b : core) {
                             auto it = active_w.find(b);
                             it->second -= w_min;
                             if (it->second == 0) active_w.erase(it);
-                            advance_if_totalizer(b, w_min);
+                            if (!advance_if_totalizer(b, w_min)) adv_ok = false;
                         }
 
                         if (amo) {
                             ++amo_cores;
                             for (int b : core) dual_solver.add(b);
                             dual_solver.add(0);
+                            oll_residual_complete = prev_res_complete && adv_ok;
                         } else {
                             size_t new_tid = tots.size();
                             tots.emplace_back(core);
 
                             // Core exhaustion proportional to actual core-finding conflicts & success rate!
-                                                        int bound = 2;
+                            int bound = 2;
                             int exhaust_budget = std::clamp(
                                 static_cast<int>((static_cast<double>(core_confs) * 0.25 + 12.0) * (0.3 + exhaust_hit_rate)),
                                 10, 400);
+                            bool tot_res_added = false;
                             while (bound <= tots[new_tid].size()) {
                                 int out_k = checked_tot_output(tots[new_tid], dual_solver, dual_next_var, bound);
                                 if (!use_exhaust) {
-                                    active_w[out_k] += w_min;
-                                    tot_owner[out_k] = {new_tid, bound};
+                                    if (tot_owner.find(out_k) == tot_owner.end() &&
+                                        active_w.find(out_k) == active_w.end()) {
+                                        active_w[out_k] += w_min;
+                                        tot_owner[out_k] = {new_tid, bound};
+                                        tot_res_added = true;
+                                    }
                                     break;
                                 }
 
@@ -2983,10 +3243,17 @@ int main(int argc, char** argv) {
                                             sync_primal_bound();
                                         }
                                     }
-                                    active_w[out_k] += w_min;
-                                    tot_owner[out_k] = {new_tid, bound};
+                                    if (tot_owner.find(out_k) == tot_owner.end() &&
+                                        active_w.find(out_k) == active_w.end()) {
+                                        active_w[out_k] += w_min;
+                                        tot_owner[out_k] = {new_tid, bound};
+                                        tot_res_added = true;
+                                    }
                                     break;
                                 }
+                            }
+                            if (adv_ok && (tot_res_added || bound > tots[new_tid].size())) {
+                                oll_residual_complete = prev_res_complete;
                             }
                         }
                     }
@@ -3078,7 +3345,9 @@ int main(int argc, char** argv) {
             }
         }
         // Multi-hop BFS over small hard clauses when objective literals sit behind XOR / Tseitin gates!
-        if (direct_edges < init_obj.size() && nh <= 1500000) {
+        const size_t est_hva_mb = ((static_cast<size_t>(std::max(0, wcnf.orig_vars)) * 40ULL) >> 20) + 16ULL;
+        if (direct_edges < init_obj.size() && nh <= 1500000 &&
+            glassmax::rss_budget_ok(est_hva_mb, 900)) {
             std::vector<std::vector<int>> hard_v_adj(static_cast<size_t>(wcnf.orig_vars) + 1);
             for (size_t i = 0; i < nh; ++i) {
                 if ((i & 16383U) == 0 && should_stop()) break;
@@ -3164,9 +3433,7 @@ int main(int argc, char** argv) {
         __uint128_t lb_base = wcnf.base_cost + warm_tot_base_lb * static_cast<__uint128_t>(w_gcd);
         if (coord.ub <= lb_base) return false;
         __uint128_t diff = coord.ub - lb_base;
-        __uint128_t gap_sc = diff / static_cast<__uint128_t>(w_gcd);
-        if (gap_sc == 0) return false;
-        __uint128_t k128 = gap_sc - 1U;
+        __uint128_t k128 = (diff - 1U) / static_cast<__uint128_t>(w_gcd);
         if (k128 > std::numeric_limits<uint64_t>::max()) return false;
         out_K = static_cast<uint64_t>(k128);
         return true;
@@ -3267,7 +3534,10 @@ int main(int argc, char** argv) {
             base_lb = coord.oll_lb_scaled;
             tot_lits.reserve(active_w.size() + 64);
             std::unordered_set<int> seen;
+            std::unordered_set<size_t> seen_tids;
             seen.reserve(active_w.size() * 2 + 64);
+            seen_tids.reserve(tots.size() + 16);
+            bool cb_dup_error = false;
             for (const auto& kv : active_w) {
                 if (should_stop()) return false;
                 int b = kv.first;
@@ -3276,9 +3546,11 @@ int main(int argc, char** argv) {
                     int fx = dual_solver.fixed(b);
                     if (fx == -1) continue;
                     if (fx == 1) { ++base_lb; continue; }
-                    if (seen.insert(b).second) tot_lits.push_back(b);
+                    if (!seen.insert(b).second) { cb_dup_error = true; break; }
+                    tot_lits.push_back(b);
                 } else {
                     size_t tid = it->second.tot_id;
+                    if (!seen_tids.insert(tid).second) { cb_dup_error = true; break; }
                     int sk = it->second.bound_1idx;
                     int ek = static_cast<int>(std::min<uint64_t>(
                         static_cast<uint64_t>(tots[tid].size()),
@@ -3289,19 +3561,34 @@ int main(int argc, char** argv) {
                         int fx = dual_solver.fixed(olit);
                         if (fx == -1) break;   // Monotonic unary outputs: once out[bk] is false, all higher are false!
                         if (fx == 1) { ++base_lb; continue; }
-                        if (seen.insert(olit).second) tot_lits.push_back(olit);
+                        if (!seen.insert(olit).second) { cb_dup_error = true; break; }
+                        tot_lits.push_back(olit);
                     }
+                    if (cb_dup_error) break;
                 }
             }
-            __uint128_t lb_now = wcnf.base_cost + base_lb * static_cast<__uint128_t>(w_gcd);
-            if (coord.ub <= lb_now) {
-                coord.claim_optimum("v3_cb_fixed_opt", true, format_stats("v3_cb_fixed").c_str());
+            if (cb_dup_error) {
+                oll_residual_complete = false;
+                use_cb = false;
+                tot_lits.clear();
+                base_lb = raw_fixed_lb;
+                tot_lits.reserve(raw_unfixed_n);
+                for (const auto& [w, b] : init_obj) {
+                    (void)w;
+                    if (dual_solver.fixed(b) == 0) tot_lits.push_back(b);
+                }
+                target_K = raw_K;
+            } else {
+                __uint128_t lb_now = wcnf.base_cost + base_lb * static_cast<__uint128_t>(w_gcd);
+                if (coord.ub <= lb_now) {
+                    coord.claim_optimum("v3_cb_fixed_opt", true, format_stats("v3_cb_fixed").c_str());
+                }
+                __uint128_t g_now128 = (coord.ub - lb_now) / static_cast<__uint128_t>(w_gcd);
+                uint64_t g_now = (g_now128 > std::numeric_limits<uint64_t>::max())
+                                     ? std::numeric_limits<uint64_t>::max()
+                                     : static_cast<uint64_t>(g_now128);
+                target_K = (g_now > 0) ? (g_now - 1ULL) : 0ULL;
             }
-            __uint128_t g_now128 = (coord.ub - lb_now) / static_cast<__uint128_t>(w_gcd);
-            uint64_t g_now = (g_now128 > std::numeric_limits<uint64_t>::max())
-                                 ? std::numeric_limits<uint64_t>::max()
-                                 : static_cast<uint64_t>(g_now128);
-            target_K = (g_now > 0) ? (g_now - 1ULL) : 0ULL;
         } else {
             base_lb = raw_fixed_lb;
             tot_lits.reserve(raw_unfixed_n);
@@ -3580,12 +3867,12 @@ int main(int argc, char** argv) {
         double s2_sls_pat = std::clamp(0.45 * s2_sls_wall, 1.5, 4.0);
         if (nuwls.eligible()) {
             export_units_to_nuwls();
-            nuwls.search(coord, s2_sls_flips, s2_sls_wall, false, s2_sls_fut, s2_sls_pat, true);
+            nuwls.search(coord, s2_sls_flips, s2_sls_wall, false, s2_sls_fut, s2_sls_pat);
             if (nuwls.has_near_feas && !should_stop() && !coord.optimal_by_bounds()) {
                 __uint128_t ub_pre = coord.ub;
                 CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, nuwls.near_feas_model, wcnf.orig_vars);
                 nuwls.has_near_feas = false;
-                nuwls.near_feas_cost = std::numeric_limits<uint64_t>::max();
+                nuwls.near_feas_cost = ~static_cast<__uint128_t>(0);
                 WallClockTerminator rt(0.60);
                 ScopedTerminator rg(dual_solver, &rt);
                 dual_solver.limit("conflicts", 600);
@@ -3596,10 +3883,12 @@ int main(int argc, char** argv) {
                     auto rm = extract_model_from(dual_solver);
                     if (coord.try_model(std::move(rm)) && coord.ub < ub_pre && !should_stop()) {
                         export_units_to_nuwls();
-                        nuwls.search(coord, 8000000ULL, std::min(4.0, s2_sls_wall), false, 1.2, 2.0, true);
+                        nuwls.search(coord, 8000000ULL, std::min(4.0, s2_sls_wall), false, 1.2, 2.0);
                     }
                 }
             }
+        } else if (ns_total > 0) {
+            ++g_telemetry.enc_refusals;
         }
         // Graph-connected Windowed LNS burst before Level-0 Totalizer/Adder commitment!
         if (init_obj.size() >= 600 && init_obj.size() <= 100000 && !should_stop() && !coord.optimal_by_bounds()) {
@@ -3749,7 +4038,7 @@ int main(int argc, char** argv) {
                                       : std::min(12.0, std::clamp(log_obj * 0.45, 2.0, 4.0) * std::sqrt(eff_m));
                 double sls_fut = lsu_stalled ? 2.2 : 1.2;
                 export_units_to_nuwls();
-                uint64_t actual_flips = nuwls.search(coord, flips_b, safety_w, false, sls_fut, 2.0, true);
+                uint64_t actual_flips = nuwls.search(coord, flips_b, safety_w, false, sls_fut, 2.0);
                 if (actual_flips == 0 && !nuwls.has_near_feas) arm_executed = false;
                 work_spent = std::max(1.0, static_cast<double>(actual_flips) / 25.0);
                 sync_warm_tot_bound();
@@ -3757,7 +4046,7 @@ int main(int argc, char** argv) {
                 if (nuwls.has_near_feas && !should_stop() && !coord.optimal_by_bounds()) {
                     CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, nuwls.near_feas_model, wcnf.orig_vars);
                     nuwls.has_near_feas = false;
-                    nuwls.near_feas_cost = std::numeric_limits<uint64_t>::max();
+                    nuwls.near_feas_cost = ~static_cast<__uint128_t>(0);
                     WallClockTerminator rt(0.35);
                     ScopedTerminator rg(dual_solver, &rt);
                     dual_solver.limit("conflicts", 250);
@@ -4001,7 +4290,7 @@ int main(int argc, char** argv) {
                 double sls_fut = (lsu_stalled && obj_density >= 0.60) ? 2.6 : 1.3;
                 double sls_pat = (!has_exact_w_enc && lsu_stalled && obj_density >= 0.60) ? 3.0 : 2.0;
                 export_units_to_nuwls();
-                uint64_t actual_flips = nuwls.search(coord, flips_b, safety_w, false, sls_fut, sls_pat, true);
+                uint64_t actual_flips = nuwls.search(coord, flips_b, safety_w, false, sls_fut, sls_pat);
                 work_spent = std::max(1.0, static_cast<double>(actual_flips) / 25.0);
                 w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
                 w_engine.sync_exact_rem_bound(dual_solver, wcnf, coord, w_gcd);
@@ -4009,7 +4298,7 @@ int main(int argc, char** argv) {
                 if (nuwls.has_near_feas && !should_stop() && !coord.optimal_by_bounds()) {
                     CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, nuwls.near_feas_model, wcnf.orig_vars);
                     nuwls.has_near_feas = false;
-                    nuwls.near_feas_cost = std::numeric_limits<uint64_t>::max();
+                    nuwls.near_feas_cost = ~static_cast<__uint128_t>(0);
                     WallClockTerminator rt(0.35);
                     ScopedTerminator rg(dual_solver, &rt);
                     dual_solver.limit("conflicts", 250);
@@ -4124,7 +4413,7 @@ int main(int argc, char** argv) {
             uint64_t flips_b = static_cast<uint64_t>(1200000.0 * mult);
             double safety_w = std::min(16.0, 3.0 * std::sqrt(mult));
             export_units_to_nuwls();
-                uint64_t actual_flips = nuwls.search(coord, flips_b, safety_w, false, 0.9, 1.5, true);
+                uint64_t actual_flips = nuwls.search(coord, flips_b, safety_w, false, 0.9, 1.5);
             work_spent = std::max(1.0, static_cast<double>(actual_flips) / 25.0);
             sync_primal_bound();
             harden_above_gap();

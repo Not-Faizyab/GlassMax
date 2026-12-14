@@ -30,7 +30,7 @@ struct TorcController {
     bool has_seeded = false;
     __uint128_t last_seeded_ub = 0;
 
-    void init(CaDiCaL::Solver& s, const std::vector<std::pair<uint64_t, int>>& init_obj, int orig_vars) {
+    void init(CaDiCaL::Solver& s, const std::vector<std::pair<__uint128_t, int>>& init_obj, int orig_vars) {
         std::vector<int> lits;
         lits.reserve(init_obj.size());
         for (const auto& [w, b] : init_obj) lits.push_back(b);
@@ -39,9 +39,9 @@ struct TorcController {
         initialized = true;
     }
 
-    template <typename SatLitFn>
+    template <typename SatLitFn, typename WType>
     void on_new_incumbent(CaDiCaL::Solver& s, __uint128_t cur_ub, int orig_vars,
-                          const std::vector<std::pair<uint64_t, int>>& obj,
+                          const std::vector<std::pair<WType, int>>& obj,
                           const std::vector<int8_t>& best_model, SatLitFn&& lit_sat) {
         if (!initialized || best_model.empty() || (has_seeded && cur_ub >= last_seeded_ub)) return;
         has_seeded = true;
@@ -50,13 +50,13 @@ struct TorcController {
 
         if (!initial_tsb_done) {
             initial_tsb_done = true;
-            std::vector<std::pair<uint64_t, int>> fals;
+            std::vector<std::pair<__uint128_t, int>> fals;
             fals.reserve(std::min<size_t>(obj.size(), 4096));
-            uint64_t min_w = std::numeric_limits<uint64_t>::max(), max_w = 0;
+            __uint128_t min_w = std::numeric_limits<__uint128_t>::max(), max_w = 0;
             for (size_t i = obj.size(); i-- > 0;) {
                 int b = obj[i].second;
                 if (!lit_sat(b, best_model)) {
-                    uint64_t w = obj[i].first;
+                    __uint128_t w = static_cast<__uint128_t>(obj[i].first);
                     fals.push_back({w, b});
                     if (w < min_w) min_w = w;
                     if (w > max_w) max_w = w;
@@ -96,6 +96,8 @@ public:
     CaDiCaL::Solver& s;
     CaDiCaL::ForcedPhaseSnapshot snap;
     bool active = false;
+    ScopedForcedPhases(const ScopedForcedPhases&) = delete;
+    ScopedForcedPhases& operator=(const ScopedForcedPhases&) = delete;
     ScopedForcedPhases(CaDiCaL::Solver& solver, const std::vector<int>& obj_lits,
                        const std::vector<int8_t>& model, int orig_vars)
         : s(solver), active(true) {
@@ -332,7 +334,7 @@ public:
             uint64_t wc = items[i].first;
             size_t j = i + 1;
             while (j < items.size() && items[j].first == wc) ++j;
-            uint64_t need_k = (cap_sum + wc - 1ULL) / wc;
+            uint64_t need_k = ((cap_sum - 1ULL) / wc) + 1ULL;
             size_t co = static_cast<size_t>(std::min<uint64_t>(j - i, std::max<uint64_t>(1ULL, need_k)));
             std::vector<int> clits;
             clits.reserve(j - i);
@@ -340,20 +342,6 @@ public:
             classes.push_back({wc, co, std::move(clits)});
             i = j;
         }
-
-        // Exact clause count of LazyTotalizer::build(m, co) without mutating solver
-        std::function<uint64_t(size_t, size_t)> sim_tot = [&](size_t m, size_t c) -> uint64_t {
-            if (m <= 1) return 0;
-            size_t m1 = m / 2, m2 = m - m1;
-            size_t l = std::min(m1, c), r = std::min(m2, c);
-            uint64_t cl = sim_tot(m1, c) + sim_tot(m2, c);
-            size_t co = std::min(c, l + r);
-            cl += (co > 1 ? co - 1 : 0) + std::min(l, co) + std::min(r, co);
-            for (size_t i = 0; i < l && i + 1 < co; ++i) {
-                cl += std::min(r, co - 1 - i);
-            }
-            return cl;
-        };
 
         // Phase 1: Dry-run Class-Totalizer + Order-Pruned GTE merge with ZERO solver mutation
         uint64_t sim_clauses = 0;
@@ -366,7 +354,8 @@ public:
             std::vector<uint64_t> wts;
             wts.reserve(cls.co);
             for (size_t k = 1; k <= cls.co; ++k) {
-                wts.push_back(std::min<uint64_t>(cap_sum, cls.w * static_cast<uint64_t>(k)));
+                __uint128_t prod = static_cast<__uint128_t>(cls.w) * static_cast<__uint128_t>(k);
+                wts.push_back(static_cast<uint64_t>(std::min<__uint128_t>(cap_sum, prod)));
             }
             q_sim.push_back(std::move(wts));
         }
@@ -376,7 +365,7 @@ public:
         uint32_t epoch = 0;
         if (use_direct_stamp) stamp.assign(static_cast<size_t>(cap_sum) + 1ULL, 0U);
 
-        auto push_dedup_sum = [&](std::vector<uint64_t>& dst, uint64_t s_val, size_t compact_thresh) {
+        auto push_dedup_sum = [&](std::vector<uint64_t>& dst, uint64_t s_val, size_t& compact_thresh) {
             if (use_direct_stamp) {
                 if (stamp[static_cast<size_t>(s_val)] != epoch) {
                     stamp[static_cast<size_t>(s_val)] = epoch;
@@ -387,6 +376,7 @@ public:
                 if (dst.size() >= compact_thresh) {
                     std::sort(dst.begin(), dst.end());
                     dst.erase(std::unique(dst.begin(), dst.end()), dst.end());
+                    compact_thresh = std::max(compact_thresh * 2ULL, dst.size() * 2ULL);
                 }
             }
         };
@@ -458,7 +448,8 @@ public:
                 clauses_added += tot.clauses_added;
                 node.reserve(tot.root_out.size());
                 for (size_t k = 0; k < tot.root_out.size(); ++k) {
-                    node.push_back({std::min<uint64_t>(cap_sum, cls.w * static_cast<uint64_t>(k + 1)), tot.root_out[k]});
+                    __uint128_t prod = static_cast<__uint128_t>(cls.w) * static_cast<__uint128_t>(k + 1);
+                    node.push_back({static_cast<uint64_t>(std::min<__uint128_t>(cap_sum, prod)), tot.root_out[k]});
                 }
             }
             q_emit.push_back(std::move(node));
@@ -590,7 +581,7 @@ public:
         bool active = false;
         size_t beg = 0;
         size_t end = 0;
-        uint64_t tier_gcd = 1;
+        __uint128_t tier_gcd = 1;
         bool uniform = false;
         bool is_last = false;
         __uint128_t fixed_lb_sc = 0;
@@ -609,14 +600,14 @@ public:
     CompactGTE exact_rem_gte;
     LazyTotalizer exact_rem_tot1;
     LazyTotalizer exact_rem_tot2;
-    uint64_t exact_w1 = 0, exact_w2 = 0;
+    __uint128_t exact_w1 = 0, exact_w2 = 0;
     size_t exact_frontier_cl = 0;
     bool exact_rem_active = false;
     bool exact_rem_level0_committed = false;
-    uint64_t exact_rem_gcd = 1;
+    __uint128_t exact_rem_gcd = 1;
     __uint128_t exact_rem_base_lb_sc = 0;
     __uint128_t exact_rem_committed_K = (~static_cast<__uint128_t>(0)) >> 2;
-    std::vector<std::pair<uint64_t, int>> exact_rem_lits;
+    std::vector<std::pair<__uint128_t, int>> exact_rem_lits;
     std::vector<int> exact_rem_obj_lits;
     int exact_lsu_step = 0;
     int bmo_lsu_step = 0;
@@ -641,7 +632,7 @@ public:
         CaDiCaL::Solver& s,
         const glassmax::WCNF& wcnf,
         const CoordT& coord,
-        const std::vector<std::pair<uint64_t, int>>& init_obj,
+        const std::vector<std::pair<__uint128_t, int>>& init_obj,
         __uint128_t init_lb_scaled,
         uint64_t w_gcd,
         bool& dual_halted_safely) {
@@ -651,18 +642,18 @@ public:
         __uint128_t fixed_lb_sc = init_lb_scaled + bmo_locked_lb_sc;
         for (size_t i = peeled_end; i < init_obj.size(); ++i) {
             if (s.fixed(init_obj[i].second) == 1) {
-                fixed_lb_sc += static_cast<__uint128_t>(init_obj[i].first);
+                fixed_lb_sc += init_obj[i].first;
             }
         }
-        __uint128_t lb_real = static_cast<__uint128_t>(wcnf.base_cost) +
+        __uint128_t lb_real = wcnf.base_cost +
                               fixed_lb_sc * static_cast<__uint128_t>(w_gcd);
-        if (static_cast<__uint128_t>(coord.ub) <= lb_real) return 0;
-        __uint128_t gap_sc = (static_cast<__uint128_t>(coord.ub) - lb_real) / static_cast<__uint128_t>(w_gcd);
+        if (coord.ub <= lb_real) return 0;
+        __uint128_t gap_sc = (coord.ub - lb_real) / static_cast<__uint128_t>(w_gcd);
 
         size_t newly = 0;
         // init_obj is sorted descending by weight -> break the instant w_sc <= gap_sc!
         for (size_t i = peeled_end; i < init_obj.size(); ++i) {
-            if (static_cast<__uint128_t>(init_obj[i].first) <= gap_sc) break;
+            if (init_obj[i].first <= gap_sc) break;
             int b = init_obj[i].second;
             if (s.fixed(b) == 0) {
                 s.add(-b);
@@ -682,7 +673,7 @@ public:
         CaDiCaL::Solver& s,
         int& next_var,
         const CoordT& coord,
-        const std::vector<std::pair<uint64_t, int>>& init_obj,
+        const std::vector<std::pair<__uint128_t, int>>& init_obj,
         uint64_t max_cl_budget,
         bool& dual_halted_safely,
         SatLitFn&& lit_sat,
@@ -697,7 +688,7 @@ public:
             while (peeled_end < init_obj.size()) {
                 int fx = s.fixed(init_obj[peeled_end].second);
                 if (fx == 0) break;
-                if (fx == 1) bmo_locked_lb_sc += static_cast<__uint128_t>(init_obj[peeled_end].first);
+                if (fx == 1) bmo_locked_lb_sc += init_obj[peeled_end].first;
                 ++peeled_end;
             }
             if (peeled_end >= init_obj.size()) {
@@ -711,26 +702,26 @@ public:
             for (size_t i = peeled_end; i < N; ++i) {
                 if ((i & 4095U) == 0 && stop_fn()) return false;
                 if (s.fixed(init_obj[i].second) == 0) {
-                    total_rem += static_cast<__uint128_t>(init_obj[i].first);
+                    total_rem += init_obj[i].first;
                 }
             }
 
             // Find minimal strict BMO prefix [peeled_end .. r] (preferring uniform-weight block first!)
             size_t found_end = 0;
-            uint64_t found_gcd = 0;
+            __uint128_t found_gcd = 0;
             bool found_uniform = true;
             __uint128_t pref_sum = 0;
-            uint64_t run_gcd = 0;
-            uint64_t first_w = init_obj[peeled_end].first;
+            __uint128_t run_gcd = 0;
+            __uint128_t first_w = init_obj[peeled_end].first;
             bool all_eq = true;
             size_t unfixed_in_tier = 0;
 
             for (size_t i = peeled_end; i < N; ++i) {
                 if ((i & 4095U) == 0 && stop_fn()) return false;
                 if (s.fixed(init_obj[i].second) == 0) {
-                    uint64_t wi = init_obj[i].first;
-                    pref_sum += static_cast<__uint128_t>(wi);
-                    run_gcd = (run_gcd == 0) ? wi : std::gcd(run_gcd, wi);
+                    __uint128_t wi = init_obj[i].first;
+                    pref_sum += wi;
+                    run_gcd = (run_gcd == 0) ? wi : glassmax::u128_gcd(run_gcd, wi);
                     if (wi != first_w) all_eq = false;
                     ++unfixed_in_tier;
                 }
@@ -738,7 +729,7 @@ public:
                 bool at_weight_boundary = (i + 1 == N) || (init_obj[i + 1].first < init_obj[i].first);
                 if (at_weight_boundary && run_gcd > 0) {
                     __uint128_t suf_sum = total_rem - pref_sum;
-                    if (static_cast<__uint128_t>(run_gcd) > suf_sum) {
+                    if (run_gcd > suf_sum) {
                         // Only peel as a BMO tier if either it's a strict proper prefix (suf_sum > 0)
                         // OR it's a uniform final tier! (Multi-weight final tier goes to ExactRemAdder.)
                         if (suf_sum > 0 || all_eq) {
@@ -767,11 +758,16 @@ public:
                 int b = init_obj[i].second;
                 int fx = s.fixed(b);
                 if (fx == 1) {
-                    tier_fixed_sc += static_cast<__uint128_t>(init_obj[i].first);
+                    tier_fixed_sc += init_obj[i].first;
                     continue;
                 }
                 if (fx == -1) continue;
-                uint64_t sw = init_obj[i].first / found_gcd;
+                __uint128_t sw128 = init_obj[i].first / found_gcd;
+                if (!found_uniform && sw128 > static_cast<__uint128_t>(std::numeric_limits<uint64_t>::max())) {
+                    bmo_exhausted = true;
+                    return false;
+                }
+                uint64_t sw = found_uniform ? 1ULL : static_cast<uint64_t>(sw128);
                 tlits.push_back({sw, b});
                 raw_lits.push_back(b);
                 if (!lit_sat(b, coord.best_model)) cur_t_cost += static_cast<__uint128_t>(sw);
@@ -864,7 +860,7 @@ public:
         int& next_var,
         const glassmax::WCNF& wcnf,
         CoordT& coord,
-        const std::vector<std::pair<uint64_t, int>>& init_obj,
+        const std::vector<std::pair<__uint128_t, int>>& init_obj,
         uint64_t max_cl_budget,
         bool& dual_halted_safely,
         uint64_t& sat_calls,
@@ -1004,7 +1000,7 @@ public:
                     break;
                 }
             } else if (r == 20) {
-                bmo_locked_lb_sc += cur_bmo.fixed_lb_sc + t_cost * static_cast<__uint128_t>(cur_bmo.tier_gcd);
+                bmo_locked_lb_sc += cur_bmo.fixed_lb_sc + t_cost * cur_bmo.tier_gcd;
                 peeled_end = cur_bmo.end;
                 ++bmo_tiers_peeled;
                 bmo_lsu_step = 0;
@@ -1033,7 +1029,7 @@ public:
         int& next_var,
         const glassmax::WCNF& wcnf,
         const CoordT& coord,
-        const std::vector<std::pair<uint64_t, int>>& init_obj,
+        const std::vector<std::pair<__uint128_t, int>>& init_obj,
         __uint128_t init_lb_scaled,
         uint64_t w_gcd,
         uint64_t max_cl_budget,
@@ -1048,23 +1044,23 @@ public:
         if (exact_rem_active) return true;
         if (cur_bmo.active || !coord.has_model || coord.optimal_by_bounds()) return false;
 
-        std::vector<std::pair<uint64_t, int>> rem;
+        std::vector<std::pair<__uint128_t, int>> rem;
         rem.reserve(init_obj.size() - peeled_end);
         __uint128_t base_sc = init_lb_scaled + bmo_locked_lb_sc;
-        uint64_t g = 0;
+        __uint128_t g = 0;
 
         for (size_t i = peeled_end; i < init_obj.size(); ++i) {
             int b = init_obj[i].second;
             int fx = s.fixed(b);
             if (fx == -1) continue;
-            if (fx == 1) { base_sc += static_cast<__uint128_t>(init_obj[i].first); continue; }
+            if (fx == 1) { base_sc += init_obj[i].first; continue; }
             rem.push_back(init_obj[i]);
-            g = (g == 0) ? init_obj[i].first : std::gcd(g, init_obj[i].first);
+            g = (g == 0) ? init_obj[i].first : glassmax::u128_gcd(g, init_obj[i].first);
         }
 
-        __uint128_t base_real = static_cast<__uint128_t>(wcnf.base_cost) +
+        __uint128_t base_real = wcnf.base_cost +
                                 base_sc * static_cast<__uint128_t>(w_gcd);
-        if (static_cast<__uint128_t>(coord.ub) <= base_real) {
+        if (coord.ub <= base_real) {
             out_proven_opt = true;
             return false;
         }
@@ -1080,12 +1076,12 @@ public:
         const __uint128_t initial_K = (coord.ub - base_real - 1) / step;
         // Each class needs its first forbidden count, even for very large weights.
         // Later bounds only tighten, so this also covers every subsequent frontier.
-        auto class_cap = [initial_K](size_t count, uint64_t weight) {
+        auto class_cap = [initial_K](size_t count, __uint128_t weight) {
             return static_cast<size_t>(std::min<__uint128_t>(count, initial_K / weight + 1));
         };
 
         // Inspect distinct weight structure for Wave 3 cardinality / GTE routing
-        std::vector<uint64_t> distinct_ws;
+        std::vector<__uint128_t> distinct_ws;
         distinct_ws.reserve(32);
         for (const auto& [w, b] : rem) {
             if (distinct_ws.size() <= 24) {
@@ -1094,7 +1090,7 @@ public:
                 }
             }
         }
-        std::sort(distinct_ws.begin(), distinct_ws.end(), std::greater<uint64_t>());
+        std::sort(distinct_ws.begin(), distinct_ws.end(), std::greater<__uint128_t>());
 
         exact_mode = EXACT_NONE;
         exact_frontier_cl = 0;
@@ -1102,7 +1098,7 @@ public:
 
         // 1) Uniform remainder -> exact LazyTotalizer
         if (distinct_ws.size() == 1) {
-            uint64_t w0 = distinct_ws[0];
+            __uint128_t w0 = distinct_ws[0];
             size_t tot_cap = class_cap(rem.size(), w0);
             uint64_t est_tot = LazyTotalizer::estimate_clauses(rem.size(), tot_cap);
             if (est_tot <= max_cl_budget) {
@@ -1116,7 +1112,7 @@ public:
         }
         // 2) Two distinct weights (e.g. near-uniform w=[4,5]) -> exact 2-class Totalizer Frontier (zero aux carry!)
         else if (distinct_ws.size() == 2) {
-            uint64_t w1 = distinct_ws[0], w2 = distinct_ws[1];
+            __uint128_t w1 = distinct_ws[0], w2 = distinct_ws[1];
             std::vector<int> l1, l2;
             l1.reserve(rem.size());
             l2.reserve(rem.size());
@@ -1143,24 +1139,37 @@ public:
         }
 
         // 3) Small distinct weights / small gap -> dry-run exact ClassTot + Order-Pruned GTE (solver clause headroom!)
-        const bool gte_eligible = distinct_ws.size() <= 24 && initial_K < 4096 && rem.size() <= 4000;
+        bool rem_fits_u64 = true;
+        for (const auto& [w, b] : rem) {
+            if (w > static_cast<__uint128_t>(std::numeric_limits<uint64_t>::max())) {
+                rem_fits_u64 = false;
+                break;
+            }
+        }
+        const bool gte_eligible = rem_fits_u64 && distinct_ws.size() <= 24 && initial_K < 4096 && rem.size() <= 4000;
+        std::vector<std::pair<uint64_t, int>> rem64;
+        if (rem_fits_u64 && exact_mode == EXACT_NONE) {
+            rem64.reserve(rem.size());
+            for (const auto& [w, b] : rem) rem64.emplace_back(static_cast<uint64_t>(w), b);
+        }
         if (exact_mode == EXACT_NONE && gte_eligible) {
             uint64_t formula_cl = static_cast<uint64_t>(wcnf.num_hard() + wcnf.num_soft());
             uint64_t headroom = (formula_cl < 1800000ULL) ? (1800000ULL - formula_cl) : 250000ULL;
             uint64_t gte_budget = allow_gte_full
                 ? std::max<uint64_t>(max_cl_budget, headroom)
                 : std::min<uint64_t>(max_cl_budget, std::max<uint64_t>(60000ULL, formula_cl * 2ULL));
-            if (exact_rem_gte.build(s, next_var, rem, static_cast<uint64_t>(initial_K + 1), gte_budget, stop_fn)) {
+            if (exact_rem_gte.build(s, next_var, rem64, static_cast<uint64_t>(initial_K + 1), gte_budget, stop_fn)) {
                 exact_mode = EXACT_GTE;
             }
         }
 
         // 4) General fallback -> balanced CompactWeightedAdder (never lock upfront when GTE-eligible!)
         if (exact_mode == EXACT_NONE) {
+            if (!rem_fits_u64) return false;
             if (!allow_adder_fallback && gte_eligible) return false;
-            uint64_t est = CompactWeightedAdder::estimate_clauses(rem);
+            uint64_t est = CompactWeightedAdder::estimate_clauses(rem64);
             if (est > max_cl_budget) return false;
-            if (!exact_rem_adder.build(s, next_var, rem, max_cl_budget, stop_fn)) return false;
+            if (!exact_rem_adder.build(s, next_var, rem64, max_cl_budget, stop_fn)) return false;
             exact_mode = EXACT_ADDER;
         }
         if (next_var > rem_aux_beg) {
@@ -1234,7 +1243,7 @@ public:
         __uint128_t base_real = static_cast<__uint128_t>(wcnf.base_cost) +
                                 exact_rem_base_lb_sc * static_cast<__uint128_t>(w_gcd);
         if (static_cast<__uint128_t>(coord.ub) <= base_real) return false;
-        __uint128_t step = static_cast<__uint128_t>(w_gcd) * static_cast<__uint128_t>(exact_rem_gcd);
+        __uint128_t step = static_cast<__uint128_t>(w_gcd) * exact_rem_gcd;
         // base_real + step * sum < ub, including gaps not divisible by step.
         out_K = (coord.ub - base_real - 1) / step;
         return true;
@@ -1386,7 +1395,7 @@ public:
         int& next_var,
         const glassmax::WCNF& wcnf,
         CoordT& coord,
-        const std::vector<std::pair<uint64_t, int>>& init_obj,
+        const std::vector<std::pair<__uint128_t, int>>& init_obj,
         uint64_t& sat_calls,
         int conf_budget_total,
         double safety_wall,
@@ -1402,22 +1411,22 @@ public:
         ++cluster_waves;
 
         // Gather unfixed remaining softs + max weights
-        uint64_t max_rem_w = 0;
-        uint64_t max_fals_w = 0;
+        __uint128_t max_rem_w = 0;
+        __uint128_t max_fals_w = 0;
         for (size_t i = peeled_end; i < init_obj.size(); ++i) {
             int b = init_obj[i].second;
             if (s.fixed(b) != 0) continue;
-            uint64_t w = init_obj[i].first;
+            __uint128_t w = init_obj[i].first;
             if (w > max_rem_w) max_rem_w = w;
             if (!lit_sat(b, coord.best_model) && w > max_fals_w) max_fals_w = w;
         }
         if (max_fals_w == 0 || max_rem_w == 0) return 0;
 
-        uint64_t R = (1ULL << std::clamp(cluster_bits, 4, 14)) - 1ULL;
+        __uint128_t R = (static_cast<__uint128_t>(1) << std::clamp(cluster_bits, 4, 14)) - 1;
         // Anchor top of quantized window to max_fals_w (shifted down if zooming into lower bands!)
-        uint64_t top_w = max_fals_w;
+        __uint128_t top_w = max_fals_w;
         for (int sh = 0; sh < cluster_band_shift && top_w > R; ++sh) top_w >>= 3;
-        uint64_t q_scale = std::max<uint64_t>(1ULL, (top_w + R - 1ULL) / R);
+        __uint128_t q_scale = std::max<__uint128_t>(1, ((top_w - 1) / R) + 1);
 
         // Soft-BMO lock: any currently SATISFIED soft with w > top_w is assumed -b during this wave
         // so zooming into a lower band NEVER breaks a 10^15 heavy soft!
@@ -1433,14 +1442,14 @@ public:
         for (size_t i = peeled_end; i < init_obj.size(); ++i) {
             int b = init_obj[i].second;
             if (s.fixed(b) != 0) continue;
-            uint64_t w = init_obj[i].first;
+            __uint128_t w = init_obj[i].first;
             bool sat_now = lit_sat(b, coord.best_model);
             if (w > top_w && sat_now) {
                 if (heavy_locks.size() < 200000) heavy_locks.push_back(b);
                 continue;
             }
             if (w < q_scale) break;  // init_obj is sorted descending!
-            uint64_t qw = std::min<uint64_t>(R, (w + q_scale / 2ULL) / q_scale);
+            uint64_t qw = static_cast<uint64_t>(std::min<__uint128_t>(R, (w + q_scale / 2) / q_scale));
             if (qw == 0) qw = 1ULL;
             if (q_wlits.size() < max_lits) {
                 q_wlits.push_back({qw, b});
@@ -1546,7 +1555,7 @@ public:
         int& next_var,
         const glassmax::WCNF& wcnf,
         CoordT& coord,
-        const std::vector<std::pair<uint64_t, int>>& init_obj,
+        const std::vector<std::pair<__uint128_t, int>>& init_obj,
         uint64_t& sat_calls,
         int conf_budget_total,
         double safety_wall,
@@ -1567,8 +1576,8 @@ public:
         uint64_t drops = 0;
         ++window_waves;
 
-        std::vector<std::pair<uint64_t, int>> fals, sats;
-        std::unordered_map<int, uint64_t> sat_w_map, fals_w_map;
+        std::vector<std::pair<__uint128_t, int>> fals, sats;
+        std::unordered_map<int, __uint128_t> sat_w_map, fals_w_map;
         fals.reserve(2048);
         sats.reserve(init_obj.size() - peeled_end);
         sat_w_map.reserve((init_obj.size() - peeled_end) * 2 + 16);
@@ -1595,7 +1604,7 @@ public:
             if (fals.size() > split) std::shuffle(fals.begin() + static_cast<ptrdiff_t>(split), fals.end(), rng);
         }
 
-        std::vector<std::pair<uint64_t, int>> core_fals;
+        std::vector<std::pair<__uint128_t, int>> core_fals;
         if (hot_core_lits && !hot_core_lits->empty()) {
             for (int hb : *hot_core_lits) {
                 auto itf = fals_w_map.find(hb);
@@ -1604,14 +1613,15 @@ public:
             std::shuffle(core_fals.begin(), core_fals.end(), rng);
         }
 
-        std::vector<std::pair<uint64_t, int>> win;
+        std::vector<std::pair<__uint128_t, int>> win;
         std::unordered_set<int> in_win;
         win.reserve(320);
 
-        uint64_t max_win_w = fals[0].first;
+        __uint128_t max_win_w = fals[0].first;
+        const __uint128_t MAX_U128 = ~static_cast<__uint128_t>(0);
         if (var_adj_obj != nullptr && !var_adj_obj->empty()) {
             // Multi-seed simultaneous BFS cluster growth (unlocks multi-hop swaps & 2-for-1 cross-weight trades!)
-            std::vector<std::pair<uint64_t, int>> seeds;
+            std::vector<std::pair<__uint128_t, int>> seeds;
             seeds.reserve(16);
             for (size_t i = 0; i < core_fals.size() && seeds.size() < 4; ++i) seeds.push_back(core_fals[i]);
             for (size_t i = 0; i < fals.size() && seeds.size() < 12; ++i) seeds.push_back(fals[i]);
@@ -1635,7 +1645,7 @@ public:
                         continue;
                     }
                     auto itw = sat_w_map.find(nb);
-                    uint64_t allow_w = (max_win_w <= std::numeric_limits<uint64_t>::max() / 2ULL) ? (max_win_w * 2ULL) : max_win_w;
+                    __uint128_t allow_w = (max_win_w <= MAX_U128 / 2) ? (max_win_w * 2) : max_win_w;
                     if (itw != sat_w_map.end() && itw->second <= allow_w && in_win.insert(nb).second) {
                         win.push_back({itw->second, nb});
                     }
@@ -1660,7 +1670,7 @@ public:
         }
 
         const size_t w_cap = 160;
-        uint64_t allow_w = (max_win_w <= std::numeric_limits<uint64_t>::max() / 2ULL) ? (max_win_w * 2ULL) : max_win_w;
+        __uint128_t allow_w = (max_win_w <= MAX_U128 / 2) ? (max_win_w * 2) : max_win_w;
         if (var_adj_obj != nullptr && !var_adj_obj->empty()) {
             for (size_t i = 0; i < win.size() && win.size() < w_cap; ++i) {
                 int v = std::abs(win[i].second);
@@ -1676,7 +1686,7 @@ public:
             }
         }
         // Fill remaining slots with stratified satisfied softs (lighter/cheaper trades + up to allow_w)
-        std::vector<std::pair<uint64_t, int>> cand_sats, cheap_sats;
+        std::vector<std::pair<__uint128_t, int>> cand_sats, cheap_sats;
         cand_sats.reserve(sats.size());
         cheap_sats.reserve(std::min<size_t>(sats.size(), 4096));
         for (const auto& kv : sats) {
@@ -1694,16 +1704,20 @@ public:
         }
         if (win.size() < 2) return 0;
 
-        uint64_t wg = 0;
-        for (const auto& [w, b] : win) wg = (wg == 0) ? w : std::gcd(wg, w);
+        __uint128_t wg = 0;
+        for (const auto& [w, b] : win) wg = (wg == 0) ? w : glassmax::u128_gcd(wg, w);
         if (wg == 0) wg = 1;
         __uint128_t cur_win_cost = 0;
+        std::vector<std::pair<uint64_t, int>> win64;
+        win64.reserve(win.size());
         std::vector<int> win_obj_lits;
         win_obj_lits.reserve(win.size());
         for (auto& [w, b] : win) {
             w /= wg;
+            if (w > static_cast<__uint128_t>(std::numeric_limits<uint64_t>::max())) return 0;
+            win64.emplace_back(static_cast<uint64_t>(w), b);
             win_obj_lits.push_back(b);
-            if (!lit_sat(b, coord.best_model)) cur_win_cost += static_cast<__uint128_t>(w);
+            if (!lit_sat(b, coord.best_model)) cur_win_cost += w;
         }
         if (cur_win_cost == 0) return 0;
 
@@ -1715,7 +1729,7 @@ public:
         }
 
         CompactWeightedAdder w_adder;
-        if (!w_adder.build(s, next_var, win, 250000ULL, stop_fn)) return 0;
+        if (!w_adder.build(s, next_var, win64, 250000ULL, stop_fn)) return 0;
         int act = next_var++;
         ActRetireGuard act_guard(s, act);
 
@@ -1764,9 +1778,9 @@ public:
                     __uint128_t drop_w = 0;
                     size_t drop_cnt = 0;
                     for (int ol : outside_locks) {
-                        uint64_t ow = sat_w_map[ol];
-                        if (drop_cnt < 2 && (ow % wg) == 0ULL) {
-                            __uint128_t o_sc = static_cast<__uint128_t>(ow / wg);
+                        __uint128_t ow = sat_w_map[ol];
+                        if (drop_cnt < 2 && (ow % wg) == 0) {
+                            __uint128_t o_sc = ow / wg;
                             if (o_sc > 0 && drop_w + o_sc < cur_win_cost && s.failed(-ol)) {
                                 drop_w += o_sc;
                                 ++drop_cnt;

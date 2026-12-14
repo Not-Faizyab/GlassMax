@@ -35,8 +35,16 @@ struct NuWLSEngine {
     size_t nh_raw = 0;
     size_t ns_raw = 0;
     bool is_weighted = false;
+    enum class BuildState {
+        UNBUILT = 0,
+        BUILT,
+        REFUSED_BUDGET,
+        REFUSED_EMPTY,
+        INTERRUPTED
+    };
     bool built = false;
     bool ready = false;
+    BuildState build_state = BuildState::UNBUILT;
     bool state_init = false;
 
     uint32_t nh = 0;
@@ -145,13 +153,35 @@ struct NuWLSEngine {
         if (elite_pool.size() > 6) elite_pool.pop_back();
     }
 
+    void reset_partial_build() {
+        ready = false;
+        std::vector<uint32_t>().swap(h_cl_off);
+        std::vector<uint32_t>().swap(s_cl_off);
+        std::vector<int32_t>().swap(h_cl_lits);
+        std::vector<int32_t>().swap(s_cl_lits);
+        std::vector<uint64_t>().swap(s_real_w);
+        std::vector<double>().swap(tuned_soft_w);
+        std::vector<int>().swap(soft_vars);
+        std::vector<uint32_t>().swap(h_pos_off);
+        std::vector<uint32_t>().swap(h_neg_off);
+        std::vector<uint32_t>().swap(s_pos_off);
+        std::vector<uint32_t>().swap(s_neg_off);
+        std::vector<uint32_t>().swap(h_pos_cl);
+        std::vector<uint32_t>().swap(h_neg_cl);
+        std::vector<uint32_t>().swap(s_pos_cl);
+        std::vector<uint32_t>().swap(s_neg_cl);
+        std::vector<int8_t>().swap(unit_fixed);
+    }
+
     void ensure_built() {
         if (built) return;
         if (!eligible()) {
             built = true;
+            build_state = (n <= 0 || ns_raw == 0) ? BuildState::REFUSED_EMPTY : BuildState::REFUSED_BUDGET;
             return;
         }
         built = true;
+        build_state = BuildState::BUILT;
 
         unit_fixed.assign(static_cast<size_t>(n) + 1, 0);
         std::vector<int8_t> seen(static_cast<size_t>(n) + 1, 0);
@@ -165,7 +195,11 @@ struct NuWLSEngine {
         h_cl_off.push_back(0);
 
         for (size_t i = 0; i < nh_raw; ++i) {
-            if ((i & 4095U) == 0 && stopped()) return;
+            if ((i & 4095U) == 0 && stopped()) {
+                build_state = BuildState::INTERRUPTED;
+                reset_partial_build();
+                return;
+            }
             bool taut = false;
             tmp.clear();
             uint64_t beg = wcnf.hard_offsets[i], end = wcnf.hard_offsets[i + 1];
@@ -203,7 +237,11 @@ struct NuWLSEngine {
         std::vector<uint8_t> in_sv(static_cast<size_t>(n) + 1, 0);
 
         for (size_t i = 0; i < ns_raw; ++i) {
-            if ((i & 4095U) == 0 && stopped()) return;
+            if ((i & 4095U) == 0 && stopped()) {
+                build_state = BuildState::INTERRUPTED;
+                reset_partial_build();
+                return;
+            }
             const uint64_t sw_orig = wcnf.soft_weights[i];
             if (sw_orig == 0) continue;
             bool taut = false;
@@ -234,7 +272,11 @@ struct NuWLSEngine {
             sum_sw += static_cast<long double>(sw);
         }
         ns = static_cast<uint32_t>(s_cl_off.size() - 1);
-        if (ns == 0) return;
+        if (ns == 0) {
+            build_state = BuildState::REFUSED_EMPTY;
+            reset_partial_build();
+            return;
+        }
         if (max_sw <= min_sw && max_sw <= 1) is_weighted = false;
 
         tuned_soft_w.resize(ns, 1.0);
@@ -257,7 +299,11 @@ struct NuWLSEngine {
 
         std::vector<uint32_t> hp_f = h_pos_off, hn_f = h_neg_off;
         for (uint32_t ci = 0; ci < nh; ++ci) {
-            if ((ci & 4095U) == 0 && stopped()) return;
+            if ((ci & 4095U) == 0 && stopped()) {
+                build_state = BuildState::INTERRUPTED;
+                reset_partial_build();
+                return;
+            }
             for (uint32_t idx = h_cl_off[ci]; idx < h_cl_off[ci + 1]; ++idx) {
                 int l = h_cl_lits[idx];
                 if (l > 0) h_pos_cl[hp_f[l]++] = ci;
@@ -266,7 +312,11 @@ struct NuWLSEngine {
         }
         std::vector<uint32_t> sp_f = s_pos_off, sn_f = s_neg_off;
         for (uint32_t ci = 0; ci < ns; ++ci) {
-            if ((ci & 4095U) == 0 && stopped()) return;
+            if ((ci & 4095U) == 0 && stopped()) {
+                build_state = BuildState::INTERRUPTED;
+                reset_partial_build();
+                return;
+            }
             for (uint32_t idx = s_cl_off[ci]; idx < s_cl_off[ci + 1]; ++idx) {
                 int l = s_cl_lits[idx];
                 if (l > 0) s_pos_cl[sp_f[l]++] = ci;
@@ -674,7 +724,7 @@ struct NuWLSEngine {
 
     template <typename CoordT>
     uint64_t search(CoordT& coord, uint64_t max_flips, double safety_wall_sec, bool polish_only,
-                    double futility_sec = 0.0, double patience_sec = 0.0, bool /*keep_traj*/ = false) {
+                    double futility_sec = 0.0, double patience_sec = 0.0) {
         ensure_built();
         if (!ready || stopped()) return 0;
 
@@ -1017,6 +1067,7 @@ struct NuWLSEngine {
                         }
                         if (flipvar <= 0 && len > 64U) {
                             for (uint32_t idx = beg; idx < end; ++idx) {
+                                if (((idx - beg) & 4095U) == 0 && stopped()) break;
                                 int v = std::abs(h_cl_lits[idx]);
                                 if (unit_fixed[v] == 0) { flipvar = v; break; }
                             }
@@ -1107,6 +1158,13 @@ struct NuWLSEngine {
                                     (std::abs(sv - best_sub) <= 1e-12 && last_flip[v] < best_age)) {
                                     flipvar = v; best_sc = sc; best_sub = sv; best_age = last_flip[v];
                                 }
+                            }
+                        }
+                        if (flipvar <= 0 && len > 64U) {
+                            for (uint32_t idx = beg; idx < end; ++idx) {
+                                if (((idx - beg) & 4095U) == 0 && stopped()) break;
+                                int v = std::abs(s_cl_lits[idx]);
+                                if (unit_fixed[v] == 0) { flipvar = v; break; }
                             }
                         }
                     }

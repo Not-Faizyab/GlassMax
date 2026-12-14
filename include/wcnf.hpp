@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <stdexcept>
 #include <string>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -32,6 +33,15 @@ inline std::string u128_to_str(__uint128_t x) {
     return std::string(buf + pos, 48 - pos);
 }
 
+inline __uint128_t u128_gcd(__uint128_t a, __uint128_t b) {
+    while (b != 0) {
+        __uint128_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
 inline size_t current_rss_mb() {
     FILE* fp = std::fopen("/proc/self/statm", "rb");
     if (!fp) return 0;
@@ -44,22 +54,114 @@ inline size_t current_rss_mb() {
     return static_cast<size_t>((static_cast<uint64_t>(res_pages) * static_cast<uint64_t>(page_sz)) >> 20);
 }
 
+inline bool read_cgroup_mem_mb(size_t& cg_limit_mb, size_t& cg_cur_mb) {
+    cg_limit_mb = 0;
+    cg_cur_mb = 0;
+    char cg_rel[512] = "";
+    if (FILE* fcg = std::fopen("/proc/self/cgroup", "rb")) {
+        char line[600];
+        while (std::fgets(line, sizeof(line), fcg)) {
+            if (std::strncmp(line, "0::", 3) == 0) {
+                size_t len = std::strlen(line + 3);
+                while (len > 0 && (line[3 + len - 1] == '\n' || line[3 + len - 1] == '\r')) --len;
+                size_t start = (len > 0 && line[3] == '/') ? 1 : 0;
+                if (len > start && len - start < sizeof(cg_rel)) {
+                    std::memcpy(cg_rel, line + 3 + start, len - start);
+                    cg_rel[len - start] = '\0';
+                }
+                break;
+            }
+        }
+        std::fclose(fcg);
+    }
+
+    auto read_u64_file = [](const char* path, uint64_t& out) -> bool {
+        FILE* fp = std::fopen(path, "rb");
+        if (!fp) return false;
+        char buf[64];
+        bool ok = false;
+        if (std::fgets(buf, sizeof(buf), fp)) {
+            char* endp = nullptr;
+            unsigned long long v = std::strtoull(buf, &endp, 10);
+            if (endp != buf) {
+                out = static_cast<uint64_t>(v);
+                ok = true;
+            }
+        }
+        std::fclose(fp);
+        return ok;
+    };
+
+    char dir[640];
+    if (cg_rel[0] != '\0') {
+        std::snprintf(dir, sizeof(dir), "/sys/fs/cgroup/%s", cg_rel);
+    } else {
+        std::snprintf(dir, sizeof(dir), "/sys/fs/cgroup");
+    }
+    bool found = false;
+    while (true) {
+        char pmax[700], pcur[700];
+        std::snprintf(pmax, sizeof(pmax), "%s/memory.max", dir);
+        std::snprintf(pcur, sizeof(pcur), "%s/memory.current", dir);
+        uint64_t lim_b = 0;
+        if (read_u64_file(pmax, lim_b) && lim_b > 0) {
+            size_t mb = static_cast<size_t>(lim_b >> 20);
+            if (cg_limit_mb == 0 || mb < cg_limit_mb) cg_limit_mb = mb;
+            found = true;
+        }
+        if (cg_cur_mb == 0) {
+            uint64_t cur_b = 0;
+            if (read_u64_file(pcur, cur_b)) {
+                cg_cur_mb = static_cast<size_t>(cur_b >> 20);
+                found = true;
+            }
+        }
+        if (std::strcmp(dir, "/sys/fs/cgroup") == 0 || std::strcmp(dir, "/") == 0) break;
+        char* slash = std::strrchr(dir, '/');
+        if (!slash || slash == dir) break;
+        *slash = '\0';
+    }
+    return found;
+}
+
 inline void system_ram_mb(size_t& total_mb, size_t& avail_mb) {
     total_mb = 0;
     avail_mb = 0;
     FILE* fp = std::fopen("/proc/meminfo", "rb");
-    if (!fp) return;
-    char buf[256];
-    while (std::fgets(buf, sizeof(buf), fp)) {
-        unsigned long kb = 0;
-        if (std::sscanf(buf, "MemTotal: %lu kB", &kb) == 1) {
-            total_mb = static_cast<size_t>(kb >> 10);
-        } else if (std::sscanf(buf, "MemAvailable: %lu kB", &kb) == 1) {
-            avail_mb = static_cast<size_t>(kb >> 10);
+    if (fp) {
+        char buf[256];
+        while (std::fgets(buf, sizeof(buf), fp)) {
+            unsigned long kb = 0;
+            if (std::sscanf(buf, "MemTotal: %lu kB", &kb) == 1) {
+                total_mb = static_cast<size_t>(kb >> 10);
+            } else if (std::sscanf(buf, "MemAvailable: %lu kB", &kb) == 1) {
+                avail_mb = static_cast<size_t>(kb >> 10);
+            }
+            if (total_mb > 0 && avail_mb > 0) break;
         }
-        if (total_mb > 0 && avail_mb > 0) break;
+        std::fclose(fp);
     }
-    std::fclose(fp);
+
+    const size_t rss = current_rss_mb();
+    size_t cg_lim_mb = 0, cg_cur_mb = 0;
+    if (read_cgroup_mem_mb(cg_lim_mb, cg_cur_mb) && cg_lim_mb > 0) {
+        if (total_mb == 0 || cg_lim_mb < total_mb) total_mb = cg_lim_mb;
+        size_t cg_avail = (cg_lim_mb > cg_cur_mb) ? (cg_lim_mb - cg_cur_mb) : 0;
+        size_t proc_avail = (cg_lim_mb > rss) ? (cg_lim_mb - rss) : 0;
+        size_t tight_cg_avail = std::min(cg_avail, proc_avail);
+        if (avail_mb == 0 || tight_cg_avail < avail_mb) avail_mb = tight_cg_avail;
+    }
+
+    if (const char* env_lim = std::getenv("GLASSMAX_TEST_MEM_LIMIT_MB")) {
+        char* endp = nullptr;
+        unsigned long test_mb = std::strtoul(env_lim, &endp, 10);
+        if (endp != env_lim && test_mb > 0) {
+            size_t tmb = static_cast<size_t>(test_mb);
+            if (total_mb == 0 || tmb < total_mb) total_mb = tmb;
+            size_t test_avail = (tmb > rss) ? (tmb - rss) : 0;
+            if (avail_mb == 0 || test_avail < avail_mb) avail_mb = test_avail;
+        }
+    }
 }
 
 inline bool rss_budget_ok(size_t est_extra_mb, size_t min_headroom_mb = 1024) {
@@ -67,10 +169,16 @@ inline bool rss_budget_ok(size_t est_extra_mb, size_t min_headroom_mb = 1024) {
     size_t total_mb = 0, avail_mb = 0;
     system_ram_mb(total_mb, avail_mb);
     if (total_mb > 0) {
-        const size_t proc_cap = std::max<size_t>(2048, (total_mb * 38ULL) / 100ULL);
+        const size_t pct_cap = (total_mb * 38ULL) / 100ULL;
+        const size_t flex_floor = std::min<size_t>(2048ULL, total_mb / 2ULL);
+        const size_t max_safe = (total_mb > 512ULL) ? (total_mb - 256ULL) : ((total_mb * 85ULL) / 100ULL);
+        const size_t proc_cap = std::min<size_t>(max_safe, std::max<size_t>(flex_floor, pct_cap));
         if (rss + est_extra_mb > proc_cap) return false;
     }
-    if (avail_mb > 0 && avail_mb < est_extra_mb + min_headroom_mb) return false;
+    const size_t eff_headroom = (total_mb > 0 && total_mb < 6144ULL)
+                                    ? std::min<size_t>(min_headroom_mb, std::max<size_t>(32ULL, total_mb / 6ULL))
+                                    : min_headroom_mb;
+    if (avail_mb < est_extra_mb + eff_headroom && (avail_mb > 0 || total_mb > 0)) return false;
     return true;
 }
 

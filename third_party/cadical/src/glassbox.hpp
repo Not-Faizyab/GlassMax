@@ -14,12 +14,16 @@ enum class GlassPhase {
 };
 
 struct ForcedPhaseSnapshot {
+    // Stores (external variable id > 0, previous external-sign forced phase) so
+    // pop_forced_phases stays identity-safe across CaDiCaL compact/elim/restore.
     std::vector<std::pair<int, signed char>> prev;
 };
 
 struct GlassBox {
     static void configure_maxsat(Solver& s, bool allow_init_elim);
     static void set_phase(Solver& s, GlassPhase phase);
+    // Note: set_stabilize_only(s, true) immediately enables stable mode & swaps averages if initialized.
+    // set_stabilize_only(s, false) clears opts.stabilizeonly; internal->stable returns to unstable at next init_solve().
     static void set_stabilize_only(Solver& s, bool on);
     static bool is_stable(const Solver& s);
     static void set_chrono(Solver& s, bool on);

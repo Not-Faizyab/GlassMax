@@ -349,13 +349,13 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
     const size_t ns3 = wcnf.num_soft();
     if (ns3 > 0 && ns3 <= 2500000ULL && !stop_fn() &&
         glassmax::rss_budget_ok(((wcnf.soft_lits.size() * 16ULL + ns3 * 96ULL) >> 20) + 16ULL)) {
-        std::unordered_map<int, uint64_t> unit_soft_w;
+        std::unordered_map<int, __uint128_t> unit_soft_w;
         unit_soft_w.reserve(ns3);
         std::unordered_map<std::vector<int>, size_t, VecIntHash> multi_idx;
         multi_idx.reserve(ns3 / 2 + 16);
         std::vector<int32_t> m_slits;
         std::vector<uint64_t> m_soff{0};
-        std::vector<uint64_t> m_sw;
+        std::vector<__uint128_t> m_sw;
         m_slits.reserve(wcnf.soft_lits.size());
         m_soff.reserve(ns3 / 2 + 16);
         m_sw.reserve(ns3 / 2 + 16);
@@ -365,15 +365,15 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
         cl_buf.reserve(32);
 
         for (size_t si = 0; si < ns3; ++si) {
-            uint64_t w = wcnf.soft_weights[si];
+            __uint128_t w = static_cast<__uint128_t>(wcnf.soft_weights[si]);
             if (w == 0) continue;
             uint64_t sbeg = wcnf.soft_offsets[si], send = wcnf.soft_offsets[si + 1];
             if (send - sbeg == 1) {
                 int l = wcnf.soft_lits[sbeg];
                 auto opp = unit_soft_w.find(-l);
                 if (opp != unit_soft_w.end() && opp->second > 0) {
-                    uint64_t c = std::min(w, opp->second);
-                    wcnf.base_cost += static_cast<__uint128_t>(c);
+                    __uint128_t c = std::min(w, opp->second);
+                    wcnf.base_cost += c;
                     w -= c;
                     opp->second -= c;
                     ++st.unit_pairs_canceled;
@@ -382,14 +382,8 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
                 if (w > 0) {
                     auto it = unit_soft_w.find(l);
                     if (it != unit_soft_w.end()) {
-                        if (w <= MAX_U64 - it->second) {
-                            it->second += w;
-                            ++st.soft_merged;
-                        } else {
-                            m_slits.push_back(l);
-                            m_soff.push_back(static_cast<uint64_t>(m_slits.size()));
-                            m_sw.push_back(w);
-                        }
+                        it->second += w;
+                        ++st.soft_merged;
                     } else {
                         unit_soft_w.emplace(l, w);
                     }
@@ -398,11 +392,11 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
                 cl_buf.assign(wcnf.soft_lits.begin() + sbeg, wcnf.soft_lits.begin() + send);
                 std::sort(cl_buf.begin(), cl_buf.end());
                 auto it = multi_idx.find(cl_buf);
-                if (it != multi_idx.end() && w <= MAX_U64 - m_sw[it->second]) {
+                if (it != multi_idx.end()) {
                     m_sw[it->second] += w;
                     ++st.soft_merged;
                 } else {
-                    if (it == multi_idx.end()) multi_idx.emplace(cl_buf, m_sw.size());
+                    multi_idx.emplace(cl_buf, m_sw.size());
                     m_slits.insert(m_slits.end(), cl_buf.begin(), cl_buf.end());
                     m_soff.push_back(static_cast<uint64_t>(m_slits.size()));
                     m_sw.push_back(w);
@@ -410,8 +404,8 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
             }
         }
 
-        // Rebuild deterministic sorted soft CSR
-        std::vector<std::pair<int, uint64_t>> units_vec(unit_soft_w.begin(), unit_soft_w.end());
+        // Rebuild deterministic sorted soft CSR; split > MAX_U64 sums cleanly after all merging/cancellation.
+        std::vector<std::pair<int, __uint128_t>> units_vec(unit_soft_w.begin(), unit_soft_w.end());
         std::sort(units_vec.begin(), units_vec.end());
 
         std::vector<int32_t> final_slits;
@@ -421,19 +415,27 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
         final_soff.reserve(units_vec.size() + m_sw.size() + 1);
         final_sw.reserve(units_vec.size() + m_sw.size());
         final_soff.push_back(0);
+        auto emit_soft_chunks = [&](const int32_t* lits_ptr, size_t len, __uint128_t w128) {
+            while (w128 > 0) {
+                uint64_t chunk = (w128 > static_cast<__uint128_t>(MAX_U64))
+                                     ? MAX_U64
+                                     : static_cast<uint64_t>(w128);
+                final_slits.insert(final_slits.end(), lits_ptr, lits_ptr + len);
+                final_soff.push_back(static_cast<uint64_t>(final_slits.size()));
+                final_sw.push_back(chunk);
+                w128 -= static_cast<__uint128_t>(chunk);
+            }
+        };
         for (const auto& [l, w] : units_vec) {
             if (w > 0) {
-                final_slits.push_back(l);
-                final_soff.push_back(static_cast<uint64_t>(final_slits.size()));
-                final_sw.push_back(w);
+                int32_t ulit = l;
+                emit_soft_chunks(&ulit, 1, w);
             }
         }
         for (size_t mi = 0; mi < m_sw.size(); ++mi) {
             if (m_sw[mi] > 0) {
                 uint64_t b = m_soff[mi], e = m_soff[mi + 1];
-                final_slits.insert(final_slits.end(), m_slits.begin() + b, m_slits.begin() + e);
-                final_soff.push_back(static_cast<uint64_t>(final_slits.size()));
-                final_sw.push_back(m_sw[mi]);
+                emit_soft_chunks(m_slits.data() + b, static_cast<size_t>(e - b), m_sw[mi]);
             }
         }
         wcnf.soft_lits.swap(final_slits);
