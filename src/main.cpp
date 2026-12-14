@@ -27,14 +27,10 @@
 #include "v3_weighted.hpp"
 #include "v3_prep.hpp"
 #include "v3_nuwls.hpp"
+#include "v3_oll_prop.hpp"
 #include "wcnf.hpp"
 
 using namespace glassmax;
-
-struct TotRef {
-    size_t tot_id;
-    int bound_1idx;
-};
 
 static double elapsed_sec(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -49,15 +45,6 @@ static inline int u128_bit_width(__uint128_t x) {
     uint64_t hi = static_cast<uint64_t>(x >> 64);
     if (hi != 0) return 64 + static_cast<int>(std::bit_width(hi));
     return static_cast<int>(std::bit_width(static_cast<uint64_t>(x)));
-}
-
-// Strict I5 range-checked Totalizer output wrapper
-static inline int checked_tot_output(Totalizer& tot, CaDiCaL::Solver& s, int& next_var, int k) {
-    if (k < 1 || k > tot.size()) {
-        std::fprintf(stderr, "FATAL [I5]: Totalizer out-of-range output request k=%d size=%d\n", k, tot.size());
-        std::exit(2);
-    }
-    return tot.get_output(s, next_var, k);
 }
 
 static volatile sig_atomic_t g_stop_requested = 0;
@@ -353,11 +340,6 @@ static void print_status_and_model(const char* status_line, const std::vector<in
 }
 
 // Trusted Fail-Closed Coordinator (Invariants I1, I3, I7, I9)
-struct DualCore {
-    std::vector<int> lits;  // All in init_obj (U-valid cores!)
-    __uint128_t y = 0;      // Dual multiplier y_j >= 0
-};
-
 struct Coordinator {
     const WCNF& wcnf;
     uint64_t w_gcd = 1;
@@ -647,375 +629,6 @@ struct Coordinator {
         out.push_back('\n');
         write_all_stdout(out.data(), out.size());
         std::_Exit(0);
-    }
-};
-
-// Core-Boosted, Multi-Reason-Safe, O(1)-Incremental Native Bound Propagator for primal_solver (Fable Rule 3 + Sec 4!)
-class NativeBoundPropagator : public CaDiCaL::ExternalPropagator {
-public:
-    struct ObjEntry {
-        __uint128_t w;
-        __uint128_t res_w;
-        int lit;
-    };
-
-    std::vector<ObjEntry> obj;        // Sorted descending by original weight w
-    std::vector<int32_t> var_idx;     // Flat O(1) lookup: abs(lit) -> index in obj (-1 if unobserved)
-    std::vector<int8_t> val_state;    // 0=unassigned, +1=penalty true, -1=penalty false
-    std::vector<std::vector<uint32_t>> lit_cores;
-
-    struct CoreState {
-        __uint128_t y = 0;
-        uint32_t true_cnt = 0;
-    };
-    std::vector<CoreState> cores;
-    std::vector<uint32_t> tmp_core_cnt;
-    std::vector<uint32_t> tmp_core_gen;
-    uint32_t cur_gen = 1;
-
-    std::vector<DualCore> staged_dcores;
-    bool has_staged_dcores = false;
-    uint64_t core_sync_count = 0;
-
-    __uint128_t dual_lb_sum = 0;
-    __uint128_t raw_trail_cost = 0;
-    __uint128_t res_trail_cost = 0;
-    __uint128_t core_extra_lb = 0;
-    __uint128_t budget = (~static_cast<__uint128_t>(0)) >> 2;
-
-    std::vector<std::pair<uint32_t, int8_t>> trail;
-    std::vector<size_t> level_starts;
-
-    std::unordered_map<int, std::vector<int>> reason_map;
-    std::unordered_map<int, size_t> reason_cursor;
-    std::vector<int> in_flight_props;
-    int props_this_level = 0;
-    size_t scan_cursor = 0;
-
-    std::vector<int> pending_clause;
-    size_t pending_cursor = 0;
-    bool has_pending_clause = false;
-
-    void init(CaDiCaL::Solver& s, const std::vector<std::pair<__uint128_t, int>>& init_obj_desc) {
-        // Disable chronological backtracking so trail levels stay strictly monotonic (reason_map safety!)
-        CaDiCaL::GlassBox::set_chrono(s, false);
-        int max_v = 0;
-        obj.reserve(init_obj_desc.size());
-        for (const auto& [w, lit] : init_obj_desc) {
-            obj.push_back({w, w, lit});
-            max_v = std::max(max_v, std::abs(lit));
-        }
-        var_idx.assign(static_cast<size_t>(max_v) + 1, -1);
-        for (uint32_t i = 0; i < obj.size(); ++i) {
-            var_idx[std::abs(obj[i].lit)] = static_cast<int32_t>(i);
-        }
-        val_state.assign(obj.size(), 0);
-        lit_cores.assign(obj.size(), {});
-        s.connect_external_propagator(this);
-        for (const auto& e : obj) {
-            s.add_observed_var(std::abs(e.lit));
-        }
-    }
-
-    inline int32_t lookup_idx(int lit) const {
-        int v = std::abs(lit);
-        return (v > 0 && static_cast<size_t>(v) < var_idx.size()) ? var_idx[v] : -1;
-    }
-
-    void tighten_budget(__uint128_t new_K) {
-        if (new_K < budget) {
-            budget = new_K;
-            has_pending_clause = false;
-            pending_clause.clear();
-            pending_cursor = 0;
-        }
-    }
-
-    void apply_staged_cores() {
-        if (!has_staged_dcores || !level_starts.empty()) return;
-        has_staged_dcores = false;
-        ++core_sync_count;
-        cores.clear();
-        for (auto& lc : lit_cores) lc.clear();
-        for (auto& e : obj) e.res_w = e.w;
-        dual_lb_sum = 0;
-
-        for (const auto& dc : staged_dcores) {
-            if (dc.y == 0 || dc.lits.empty()) continue;
-            __uint128_t ok_y = dc.y;
-            std::vector<uint32_t> idxs;
-            idxs.reserve(dc.lits.size());
-            bool all_ok = true;
-            for (int b : dc.lits) {
-                int32_t idx = lookup_idx(b);
-                if (idx < 0 || obj[idx].lit != b) { all_ok = false; break; }
-                if (obj[idx].res_w < ok_y) ok_y = obj[idx].res_w;
-                idxs.push_back(static_cast<uint32_t>(idx));
-            }
-            if (!all_ok || ok_y == 0) continue;
-            uint32_t cid = static_cast<uint32_t>(cores.size());
-            cores.push_back({ok_y, 0U});
-            dual_lb_sum += static_cast<__uint128_t>(ok_y);
-            for (uint32_t idx : idxs) {
-                obj[idx].res_w -= ok_y;
-                lit_cores[idx].push_back(cid);
-            }
-        }
-        tmp_core_cnt.assign(cores.size(), 0U);
-        tmp_core_gen.assign(cores.size(), 0U);
-
-        raw_trail_cost = 0;
-        res_trail_cost = 0;
-        core_extra_lb = 0;
-        for (const auto& [idx, sgn] : trail) {
-            if (sgn == 1) {
-                raw_trail_cost += obj[idx].w;
-                res_trail_cost += obj[idx].res_w;
-                for (uint32_t cid : lit_cores[idx]) {
-                    if (++cores[cid].true_cnt >= 2U) core_extra_lb += cores[cid].y;
-                }
-            }
-        }
-    }
-
-    // Stage dual cores; apply immediately if at level 0, else automatically on next notify_backtrack(0)!
-    void sync_dual_cores(const std::vector<DualCore>& dcores) {
-        staged_dcores = dcores;
-        has_staged_dcores = true;
-        if (level_starts.empty()) apply_staged_cores();
-    }
-
-    inline __uint128_t current_lb() const {
-        return dual_lb_sum + res_trail_cost + core_extra_lb;
-    }
-
-    void assign_one(int lit) {
-        int32_t idx = lookup_idx(lit);
-        if (idx < 0 || val_state[idx] != 0) return;
-        int8_t sgn = (lit == obj[idx].lit) ? 1 : -1;
-        val_state[idx] = sgn;
-        trail.push_back({static_cast<uint32_t>(idx), sgn});
-        if (sgn == 1) {
-            raw_trail_cost += obj[idx].w;
-            res_trail_cost += obj[idx].res_w;
-            for (uint32_t cid : lit_cores[idx]) {
-                if (++cores[cid].true_cnt >= 2U) core_extra_lb += cores[cid].y;
-            }
-        }
-    }
-
-#if CADICAL_PROP_V2
-    void notify_assignment(const std::vector<int>& lits) override {
-        for (int lit : lits) assign_one(lit);
-    }
-#else
-    void notify_assignment(int lit, bool /*is_fixed*/) override {
-        assign_one(lit);
-    }
-#endif
-
-    void notify_new_decision_level() override {
-        level_starts.push_back(trail.size());
-        props_this_level = 0;
-    }
-
-    void notify_backtrack(size_t new_level) override {
-        if (new_level < level_starts.size()) {
-            size_t target = level_starts[new_level];
-            level_starts.resize(new_level);
-            while (trail.size() > target) {
-                auto [idx, sgn] = trail.back();
-                trail.pop_back();
-                val_state[idx] = 0;
-                if (sgn == 1) {
-                    raw_trail_cost -= obj[idx].w;
-                    res_trail_cost -= obj[idx].res_w;
-                    for (uint32_t cid : lit_cores[idx]) {
-                        if (cores[cid].true_cnt >= 2U) core_extra_lb -= cores[cid].y;
-                        --cores[cid].true_cnt;
-                    }
-                } else {
-                    int plit = -obj[idx].lit;
-                    reason_map.erase(plit);
-                    reason_cursor.erase(plit);
-                }
-            }
-        }
-        for (int plit : in_flight_props) {
-            int32_t idx = lookup_idx(plit);
-            if (idx < 0 || val_state[idx] == 0) {
-                reason_map.erase(plit);
-                reason_cursor.erase(plit);
-            }
-        }
-        in_flight_props.clear();
-        props_this_level = 0;
-        has_pending_clause = false;
-        pending_clause.clear();
-        pending_cursor = 0;
-        if (new_level == 0 && has_staged_dcores) {
-            apply_staged_cores();
-        }
-    }
-
-    // Build minimal sound subset S of true trail literals (plus optional seed_idx) whose LB exceeds budget!
-    void fill_minimal_explanation(int32_t seed_idx, std::vector<int>& out_lits) {
-        out_lits.clear();
-        if (seed_idx >= 0) out_lits.push_back(-obj[seed_idx].lit);
-
-        std::vector<uint32_t> trues;
-        trues.reserve(trail.size());
-        for (const auto& [tidx, sgn] : trail) {
-            if (sgn == 1) trues.push_back(tidx);
-        }
-        // Sort ascending by idx == descending by original weight w (obj is sorted descending by w!)
-        std::sort(trues.begin(), trues.end());
-
-        if (cores.empty()) {
-            __uint128_t acc = (seed_idx >= 0) ? static_cast<__uint128_t>(obj[seed_idx].w) : 0;
-            for (uint32_t tidx : trues) {
-                out_lits.push_back(-obj[tidx].lit);
-                acc += obj[tidx].w;
-                if (acc > budget) break;
-            }
-            return;
-        }
-
-        if (++cur_gen == 0) {
-            std::fill(tmp_core_gen.begin(), tmp_core_gen.end(), 0U);
-            cur_gen = 1;
-        }
-        __uint128_t acc = dual_lb_sum;
-        auto add_idx = [&](uint32_t idx) {
-            acc += obj[idx].res_w;
-            for (uint32_t cid : lit_cores[idx]) {
-                if (tmp_core_gen[cid] != cur_gen) {
-                    tmp_core_gen[cid] = cur_gen;
-                    tmp_core_cnt[cid] = 1U;
-                } else {
-                    if (++tmp_core_cnt[cid] >= 2U) acc += cores[cid].y;
-                }
-            }
-        };
-        if (seed_idx >= 0) add_idx(static_cast<uint32_t>(seed_idx));
-        for (uint32_t tidx : trues) {
-            out_lits.push_back(-obj[tidx].lit);
-            add_idx(tidx);
-            if (acc > budget) break;
-        }
-    }
-
-    bool cb_check_found_model(const std::vector<int>& model) override {
-        __uint128_t cost = 0;
-        std::vector<uint32_t> true_idxs;
-        for (int lit : model) {
-            int32_t idx = lookup_idx(lit);
-            if (idx >= 0 && lit == obj[idx].lit) {
-                cost += obj[idx].w;
-                true_idxs.push_back(static_cast<uint32_t>(idx));
-            }
-        }
-        if (cost <= budget) return true;
-        // Minimal B(ub)-valid blocking clause over highest-weight true objective literals (I6)
-        std::sort(true_idxs.begin(), true_idxs.end());
-        pending_clause.clear();
-        __uint128_t acc = 0;
-        for (uint32_t idx : true_idxs) {
-            pending_clause.push_back(-obj[idx].lit);
-            acc += obj[idx].w;
-            if (acc > budget) break;
-        }
-        pending_cursor = 0;
-        has_pending_clause = true;
-        return false;
-    }
-
-#if CADICAL_PROP_V2
-    bool cb_has_external_clause(bool& is_forgettable) override {
-        is_forgettable = false;
-        if (!has_pending_clause && current_lb() > budget) {
-            build_trail_conflict();
-        }
-        return has_pending_clause;
-    }
-#else
-    bool cb_has_external_clause() override {
-        if (!has_pending_clause && current_lb() > budget) {
-            build_trail_conflict();
-        }
-        return has_pending_clause;
-    }
-#endif
-
-    void build_trail_conflict() {
-        fill_minimal_explanation(-1, pending_clause);
-        pending_cursor = 0;
-        has_pending_clause = true;
-    }
-
-    int cb_add_external_clause_lit() override {
-        if (!has_pending_clause || pending_cursor >= pending_clause.size()) {
-            has_pending_clause = false;
-            pending_cursor = 0;
-            return 0;
-        }
-        return pending_clause[pending_cursor++];
-    }
-
-    int cb_propagate() override {
-        __uint128_t lb = current_lb();
-        if (lb > budget) {
-            if (!has_pending_clause) build_trail_conflict();
-            return 0;
-        }
-        if (props_this_level >= 192 || obj.empty()) return 0;
-
-        __uint128_t slack = budget - lb;
-        if (static_cast<__uint128_t>(obj[0].w) <= slack) return 0;
-
-        const size_t N = obj.size();
-        const size_t max_scan = std::min<size_t>(N, 2048);
-        size_t start = (slack == 0 && N > 2048) ? (scan_cursor % N) : 0;
-
-        for (size_t step = 0; step < max_scan; ++step) {
-            size_t i = (start + step < N) ? (start + step) : (start + step - N);
-            if (static_cast<__uint128_t>(obj[i].w) <= slack) {
-                if (start == 0) break;
-                continue;
-            }
-            if (val_state[i] != 0) continue;
-
-            __uint128_t delta = obj[i].res_w;
-            for (uint32_t cid : lit_cores[i]) {
-                if (cores[cid].true_cnt >= 1U) delta += cores[cid].y;
-            }
-            if (delta > slack) {
-                int prop_lit = -obj[i].lit;
-                if (reason_map.count(prop_lit)) continue;
-                auto& rvec = reason_map[prop_lit];
-                fill_minimal_explanation(static_cast<int32_t>(i), rvec);
-                reason_cursor[prop_lit] = 0;
-                in_flight_props.push_back(prop_lit);
-                ++props_this_level;
-                scan_cursor = (i + 1) % N;
-                return prop_lit;
-            }
-        }
-        return 0;
-    }
-
-    int cb_add_reason_clause_lit(int propagated_lit) override {
-        auto it = reason_map.find(propagated_lit);
-        if (it == reason_map.end()) {
-            std::fprintf(stderr, "FATAL [NativeProp]: missing reason clause for lit=%d\n", propagated_lit);
-            std::exit(2);
-        }
-        size_t& cur = reason_cursor[propagated_lit];
-        if (cur >= it->second.size()) {
-            cur = 0;
-            return 0;
-        }
-        return it->second[cur++];
     }
 };
 
@@ -1926,6 +1539,7 @@ int main(int argc, char** argv) {
     uint64_t exhausted_steps = 0;
     std::vector<Totalizer> tots;
     std::unordered_map<int, TotRef> tot_owner;
+    std::unordered_set<int> hardened_lits;
 
     auto format_stats = [&](const char* mode) -> std::string {
         char buf[352];
@@ -2516,24 +2130,33 @@ int main(int argc, char** argv) {
         }
     }
 
+    auto preflight_tot_advance = [&](int b, std::unordered_set<int>* batch_dests = nullptr) -> bool {
+        return OllResidualBook::preflight_tot_advance(
+            b, dual_solver, dual_next_var, tots, tot_owner, active_w,
+            hardened_lits, primal_fixed_obj, batch_dests);
+    };
+
     auto advance_if_totalizer = [&](int b, __uint128_t delta) -> bool {
-        auto it = tot_owner.find(b);
-        if (it == tot_owner.end()) return true;
-        size_t tid = it->second.tot_id;
-        int next_bound = it->second.bound_1idx + 1;
-        if (next_bound <= tots[tid].size()) {
-            int next_lit = checked_tot_output(tots[tid], dual_solver, dual_next_var, next_bound);
-            if (tot_owner.find(next_lit) != tot_owner.end()) return false;
-            active_w[next_lit] += delta;
-            tot_owner[next_lit] = {tid, next_bound};
-        }
-        return true;
+        return OllResidualBook::advance_if_totalizer(
+            b, delta, dual_solver, dual_next_var, tots, tot_owner, active_w,
+            hardened_lits, primal_fixed_obj);
     };
 
     __uint128_t last_harden_gap = std::numeric_limits<__uint128_t>::max();
+    bool dual_halted_safely = false;
+    bool oll_residual_complete = true;
+    auto abandon_oll_residual = [&](const char* reason) {
+        oll_residual_complete = false;
+        dual_halted_safely = true;
+        coord.oll_lb_valid = false;
+        if (trace) std::fprintf(stderr, "c OLL residual disabled (%s)\n", reason);
+    };
     auto harden_above_gap = [&]() {
         if (!coord.has_model || coord.optimal_by_bounds()) return;
-        if (!coord.oll_lb_valid) { dual_ascent_and_rc_fix(); return; }
+        if (!coord.oll_lb_valid || !oll_residual_complete || dual_halted_safely) {
+            dual_ascent_and_rc_fix();
+            return;
+        }
         __uint128_t g_scaled = coord.oll_gap_scaled_128();
         if (g_scaled < init_max_w && g_scaled < last_harden_gap) {
             last_harden_gap = g_scaled;
@@ -2545,6 +2168,7 @@ int main(int argc, char** argv) {
                 auto it = active_w.find(b);
                 if (it == active_w.end()) continue;
                 active_w.erase(it);
+                hardened_lits.insert(b);
                 dual_solver.add(-b);
                 dual_solver.add(0);
                 if (init_w_map.count(b)) push_b_valid_orig_fixing(b);
@@ -2853,11 +2477,10 @@ int main(int argc, char** argv) {
     };
 
     double exhaust_hit_rate = 0.5;
-    bool oll_residual_complete = true;
 
     // Reversible Gated Loandra Residual Switch (admitted by predicted clause size, Rule 3!)
     auto try_reversible_loandra = [&](int conf_budget) -> bool {
-        if (!coord.has_model || coord.optimal_by_bounds()) return false;
+        if (dual_halted_safely || !coord.has_model || coord.optimal_by_bounds()) return false;
         if (!coord.oll_lb_valid || !oll_residual_complete) return false;
         bool all_unit = true;
         for (const auto& kv : active_w) if (kv.second != 1) { all_unit = false; break; }
@@ -2934,12 +2557,11 @@ int main(int argc, char** argv) {
 
     // Single Work-Budgeted OLL Dual Slice (real conflict tracking + native CaDiCaL probe/vivify)
     bool dual_inproc_enabled = false;
-    bool dual_halted_safely = false;
     std::vector<int> hot_core_lits;
     std::unordered_set<int> hot_core_seen;
 
     auto run_dual_oll_slice = [&](int conf_budget, double safety_wall) -> void {
-        if (dual_halted_safely || !oll_residual_complete || coord.optimal_by_bounds()) return;
+        if (dual_halted_safely || !oll_residual_complete || !coord.oll_lb_valid || coord.optimal_by_bounds()) return;
 
         // Restore CaDiCaL's effort-proportional probe & vivify during deep dual search (Fable Sec 4)
         if (!dual_inproc_enabled && cores_found >= 4 && nh <= 3000000) {
@@ -2950,7 +2572,8 @@ int main(int argc, char** argv) {
         auto t_slice = std::chrono::steady_clock::now();
         uint64_t conf_start = CaDiCaL::GlassBox::conflicts(dual_solver);
 
-        while (!should_stop() && !coord.optimal_by_bounds() && elapsed_sec(t_slice) < safety_wall) {
+        while (!should_stop() && !dual_halted_safely && oll_residual_complete && coord.oll_lb_valid &&
+               !coord.optimal_by_bounds() && elapsed_sec(t_slice) < safety_wall) {
             int used_conf = static_cast<int>(CaDiCaL::GlassBox::conflicts(dual_solver) - conf_start);
             if (used_conf >= conf_budget) return;
 
@@ -3011,7 +2634,8 @@ int main(int argc, char** argv) {
             std::unordered_set<int> excluded;
             bool extracted_any_core = false;
 
-            while (elapsed_sec(t_slice) < safety_wall && !coord.optimal_by_bounds()) {
+            while (!should_stop() && !dual_halted_safely && oll_residual_complete && coord.oll_lb_valid &&
+                   elapsed_sec(t_slice) < safety_wall && !coord.optimal_by_bounds()) {
                 int rem_conf = conf_budget - static_cast<int>(CaDiCaL::GlassBox::conflicts(dual_solver) - conf_start);
                 if (rem_conf <= 0) return;
 
@@ -3082,8 +2706,7 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, "WARN [I3/I4]: OLL SAT at strat=1 with lb=%s < ub=%s; invalidating OLL bound & halting dual.\n",
                                          glassmax::u128_to_str(coord.real_lb_128()).c_str(),
                                          glassmax::u128_to_str(coord.ub).c_str());
-                            coord.oll_lb_valid = false;
-                            dual_halted_safely = true;
+                            abandon_oll_residual("inconsistent bound");
                             if (g_strict_mode) std::exit(2);
                             return;
                         }
@@ -3111,9 +2734,40 @@ int main(int argc, char** argv) {
                         emit_unsat_and_exit();
                     }
 
+                    std::sort(core.begin(), core.end());
+                    core.erase(std::unique(core.begin(), core.end()), core.end());
                     __uint128_t w_min = std::numeric_limits<__uint128_t>::max();
-                    for (int b : core) w_min = std::min<__uint128_t>(w_min, active_w[b]);
-                    if (w_min == 0) continue;
+                    bool core_valid = true;
+                    for (int b : core) {
+                        auto itw = active_w.find(b);
+                        if (itw == active_w.end() || itw->second == 0) { core_valid = false; break; }
+                        w_min = std::min<__uint128_t>(w_min, itw->second);
+                    }
+                    if (should_stop()) return;
+                    if (!core_valid || w_min == 0) {
+                        abandon_oll_residual("invalid core");
+                        return;
+                    }
+
+                    {
+                        std::unordered_set<int> batch_dests;
+                        batch_dests.reserve(core.size() * 2 + 4);
+                        bool pre_ok = true;
+                        for (int b : core) {
+                            if (!preflight_tot_advance(b, &batch_dests)) { pre_ok = false; break; }
+                        }
+                        if (!pre_ok) {
+                            abandon_oll_residual("totalizer preflight");
+                            return;
+                        }
+                    }
+
+                    const bool amo = (core.size() > 1) && is_amo_clique(core);
+                    if (core.size() > 1 && !amo && (cores_found >= 5 || core.size() > 512) &&
+                        !glassmax::rss_budget_ok(32, 900)) {
+                        dual_halted_safely = true;
+                        return;
+                    }
 
                     // Proportional core bumping: share = (w_min / |core|) / max_active_w (Fable Sec 1!)
                     double lb_share = (static_cast<double>(w_min) / static_cast<double>(core.size())) /
@@ -3160,9 +2814,9 @@ int main(int argc, char** argv) {
                     if (core.size() == 1) {
                         int b = core[0];
                         __uint128_t w = active_w[b];
-                        coord.oll_lb_scaled += w;
                         active_w.erase(b);
                         bool adv_ok = advance_if_totalizer(b, w);
+                        coord.oll_lb_scaled += w;
                         dual_solver.add(b);
                         dual_solver.add(0);
                         if (init_w_map.count(b) && primal_solver) {
@@ -3170,16 +2824,12 @@ int main(int argc, char** argv) {
                             primal_solver->add(0);
                         }
                         if (std::abs(b) <= wcnf.orig_vars) nuwls.import_fixed_lit(b);
-                        oll_residual_complete = prev_res_complete && adv_ok;
-                    } else {
-                        const bool amo = is_amo_clique(core);
-                        // Preflight RSS budget BEFORE mutating active_w or oll_lb_scaled!
-                        if (!amo && cores_found >= 5 && !glassmax::rss_budget_ok(32, 900)) {
-                            oll_residual_complete = prev_res_complete;
-                            dual_halted_safely = true;
+                        if (!adv_ok) {
+                            abandon_oll_residual("totalizer advance");
                             return;
                         }
-                        coord.oll_lb_scaled += w_min;
+                        oll_residual_complete = prev_res_complete;
+                    } else {
                         bool adv_ok = true;
                         for (int b : core) {
                             auto it = active_w.find(b);
@@ -3187,12 +2837,17 @@ int main(int argc, char** argv) {
                             if (it->second == 0) active_w.erase(it);
                             if (!advance_if_totalizer(b, w_min)) adv_ok = false;
                         }
+                        coord.oll_lb_scaled += w_min;
+                        if (!adv_ok) {
+                            abandon_oll_residual("totalizer advance");
+                            return;
+                        }
 
                         if (amo) {
                             ++amo_cores;
                             for (int b : core) dual_solver.add(b);
                             dual_solver.add(0);
-                            oll_residual_complete = prev_res_complete && adv_ok;
+                            oll_residual_complete = prev_res_complete;
                         } else {
                             size_t new_tid = tots.size();
                             tots.emplace_back(core);
@@ -3206,7 +2861,9 @@ int main(int argc, char** argv) {
                             while (bound <= tots[new_tid].size()) {
                                 int out_k = checked_tot_output(tots[new_tid], dual_solver, dual_next_var, bound);
                                 if (!use_exhaust) {
-                                    if (tot_owner.find(out_k) == tot_owner.end() &&
+                                    if (!hardened_lits.count(out_k) && !primal_fixed_obj.count(out_k) &&
+                                        dual_solver.fixed(out_k) != -1 &&
+                                        tot_owner.find(out_k) == tot_owner.end() &&
                                         active_w.find(out_k) == active_w.end()) {
                                         active_w[out_k] += w_min;
                                         tot_owner[out_k] = {new_tid, bound};
@@ -3243,7 +2900,9 @@ int main(int argc, char** argv) {
                                             sync_primal_bound();
                                         }
                                     }
-                                    if (tot_owner.find(out_k) == tot_owner.end() &&
+                                    if (!hardened_lits.count(out_k) && !primal_fixed_obj.count(out_k) &&
+                                        dual_solver.fixed(out_k) != -1 &&
+                                        tot_owner.find(out_k) == tot_owner.end() &&
                                         active_w.find(out_k) == active_w.end()) {
                                         active_w[out_k] += w_min;
                                         tot_owner[out_k] = {new_tid, bound};
@@ -3252,12 +2911,20 @@ int main(int argc, char** argv) {
                                     break;
                                 }
                             }
-                            if (adv_ok && (tot_res_added || bound > tots[new_tid].size())) {
+                            if (tot_res_added || bound > tots[new_tid].size()) {
                                 oll_residual_complete = prev_res_complete;
+                            } else {
+                                if (!coord.optimal_by_bounds()) abandon_oll_residual("missing output");
+                                else dual_halted_safely = true;
+                                return;
                             }
                         }
                     }
 
+                    if (!oll_residual_complete || dual_halted_safely) {
+                        dual_halted_safely = true;
+                        return;
+                    }
                     harden_above_gap();
                     if (coord.optimal_by_bounds()) return;
                 } else {
@@ -3462,7 +3129,8 @@ int main(int argc, char** argv) {
             : std::min<uint64_t>(3500000ULL, std::max<uint64_t>(600000ULL, static_cast<uint64_t>(live_clauses_est) * 2ULL));
 
         // 1. Check if True Core-Boosted OLL residual space is valid & exact
-        bool can_cb = (coord.oll_lb_valid && oll_residual_complete && cores_found > 0 && hardened_units == 0 && !active_w.empty());
+        bool can_cb = (coord.oll_lb_valid && oll_residual_complete && !dual_halted_safely &&
+                       cores_found > 0 && hardened_units == 0 && !active_w.empty());
         if (can_cb) {
             for (const auto& kv : active_w) {
                 if (kv.second != 1ULL) { can_cb = false; break; }
@@ -3472,11 +3140,14 @@ int main(int argc, char** argv) {
         uint64_t cb_est_cl = std::numeric_limits<uint64_t>::max();
         uint64_t cb_K = 0;
         if (can_cb) {
-            uint64_t g_oll = coord.oll_gap_scaled();
-            if (g_oll == 0) {
+            __uint128_t o_lb128 = wcnf.base_cost + coord.oll_lb_scaled * static_cast<__uint128_t>(w_gcd);
+            if (coord.ub <= o_lb128) {
                 coord.claim_optimum("v3_cb_bound_opt", true, format_stats("v3_cb_bound").c_str());
             }
-            cb_K = g_oll - 1ULL;
+            __uint128_t cb_k128 = (coord.ub - o_lb128 - 1) / static_cast<__uint128_t>(w_gcd);
+            cb_K = (cb_k128 > std::numeric_limits<uint64_t>::max())
+                       ? std::numeric_limits<uint64_t>::max()
+                       : static_cast<uint64_t>(cb_k128);
             // Pre-estimate exact residual size BEFORE expanding any OLL Totalizer outputs!
             size_t est_res_n = 0;
             for (const auto& kv : active_w) {
@@ -3486,13 +3157,13 @@ int main(int argc, char** argv) {
                 } else {
                     size_t tid = it->second.tot_id;
                     int sk = it->second.bound_1idx;
-                    int ek = static_cast<int>(std::min<uint64_t>(
+                    int ek = static_cast<int>(std::min<__uint128_t>(
                         static_cast<uint64_t>(tots[tid].size()),
-                        static_cast<uint64_t>(sk) + cb_K));
+                        static_cast<__uint128_t>(sk) + cb_K));
                     if (ek >= sk) est_res_n += static_cast<size_t>(ek - sk + 1);
                 }
             }
-            size_t cb_cap = static_cast<size_t>(std::min<uint64_t>(est_res_n, cb_K + 1ULL));
+            size_t cb_cap = static_cast<size_t>(std::min<__uint128_t>(est_res_n, static_cast<__uint128_t>(cb_K) + 1));
             cb_est_cl = glassmax_v3::LazyTotalizer::estimate_clauses(est_res_n, cb_cap);
         }
 
@@ -3508,18 +3179,18 @@ int main(int argc, char** argv) {
         if (coord.ub <= raw_lb128) {
             coord.claim_optimum("v3_fixed_opt", true, format_stats("v3_fixed_opt").c_str());
         }
-        __uint128_t raw_gap128 = (coord.ub - raw_lb128) / static_cast<__uint128_t>(w_gcd);
-        uint64_t raw_gap = (raw_gap128 > std::numeric_limits<uint64_t>::max())
-                               ? std::numeric_limits<uint64_t>::max()
-                               : static_cast<uint64_t>(raw_gap128);
-        uint64_t raw_K = (raw_gap > 0) ? (raw_gap - 1ULL) : 0ULL;
-        size_t raw_cap = static_cast<size_t>(std::min<uint64_t>(raw_unfixed_n, raw_K + 1ULL));
+        __uint128_t raw_k128 = (coord.ub - raw_lb128 - 1) / static_cast<__uint128_t>(w_gcd);
+        uint64_t raw_K = (raw_k128 > std::numeric_limits<uint64_t>::max())
+                             ? std::numeric_limits<uint64_t>::max()
+                             : static_cast<uint64_t>(raw_k128);
+        size_t raw_cap = static_cast<size_t>(std::min<__uint128_t>(raw_unfixed_n, static_cast<__uint128_t>(raw_K) + 1));
         uint64_t raw_est_cl = glassmax_v3::LazyTotalizer::estimate_clauses(raw_unfixed_n, raw_cap);
 
         // Pick Core-Boosted residual only when meaningfully smaller (avoid 2-level Totalizer indirection when marginal)
         bool use_cb = can_cb && (force_v3_cblsu || cb_est_cl <= (raw_est_cl * 85ULL) / 100ULL);
         uint64_t chosen_est_cl = use_cb ? cb_est_cl : raw_est_cl;
-        if (!force_v3_cblsu && chosen_est_cl > max_cl_budget) {
+        const size_t est_chosen_mb = ((chosen_est_cl * 64ULL) >> 20) + 16ULL;
+        if (!force_v3_cblsu && (chosen_est_cl > max_cl_budget || !glassmax::rss_budget_ok(est_chosen_mb))) {
             ++g_telemetry.enc_refusals;
             return false;
         }
@@ -3550,11 +3221,11 @@ int main(int argc, char** argv) {
                     tot_lits.push_back(b);
                 } else {
                     size_t tid = it->second.tot_id;
-                    if (!seen_tids.insert(tid).second) { cb_dup_error = true; break; }
+                    if (tid >= tots.size() || !seen_tids.insert(tid).second) { cb_dup_error = true; break; }
                     int sk = it->second.bound_1idx;
-                    int ek = static_cast<int>(std::min<uint64_t>(
+                    int ek = static_cast<int>(std::min<__uint128_t>(
                         static_cast<uint64_t>(tots[tid].size()),
-                        static_cast<uint64_t>(sk) + cb_K));
+                        static_cast<__uint128_t>(sk) + cb_K));
                     for (int bk = sk; bk <= ek; ++bk) {
                         if ((bk & 63) == 0 && should_stop()) return false;
                         int olit = checked_tot_output(tots[tid], dual_solver, dual_next_var, bk);
@@ -3568,8 +3239,13 @@ int main(int argc, char** argv) {
                 }
             }
             if (cb_dup_error) {
-                oll_residual_complete = false;
+                abandon_oll_residual("invalid residual ownership");
                 use_cb = false;
+                const size_t est_raw_mb = ((raw_est_cl * 64ULL) >> 20) + 16ULL;
+                if (raw_est_cl > max_cl_budget || !glassmax::rss_budget_ok(est_raw_mb)) {
+                    ++g_telemetry.enc_refusals;
+                    return false;
+                }
                 tot_lits.clear();
                 base_lb = raw_fixed_lb;
                 tot_lits.reserve(raw_unfixed_n);
@@ -3583,11 +3259,10 @@ int main(int argc, char** argv) {
                 if (coord.ub <= lb_now) {
                     coord.claim_optimum("v3_cb_fixed_opt", true, format_stats("v3_cb_fixed").c_str());
                 }
-                __uint128_t g_now128 = (coord.ub - lb_now) / static_cast<__uint128_t>(w_gcd);
-                uint64_t g_now = (g_now128 > std::numeric_limits<uint64_t>::max())
-                                     ? std::numeric_limits<uint64_t>::max()
-                                     : static_cast<uint64_t>(g_now128);
-                target_K = (g_now > 0) ? (g_now - 1ULL) : 0ULL;
+                __uint128_t k_now128 = (coord.ub - lb_now - 1) / static_cast<__uint128_t>(w_gcd);
+                target_K = (k_now128 > std::numeric_limits<uint64_t>::max())
+                               ? std::numeric_limits<uint64_t>::max()
+                               : static_cast<uint64_t>(k_now128);
             }
         } else {
             base_lb = raw_fixed_lb;
@@ -3599,7 +3274,7 @@ int main(int argc, char** argv) {
         }
 
         if (tot_lits.empty()) return false;
-        size_t need_cap = static_cast<size_t>(std::min<uint64_t>(tot_lits.size(), target_K + 1ULL));
+        size_t need_cap = static_cast<size_t>(std::min<__uint128_t>(tot_lits.size(), static_cast<__uint128_t>(target_K) + 1));
         if (!warm_tot.build(dual_solver, dual_next_var, tot_lits, need_cap, stop_cb)) return false;
         if (dual_next_var > uw_aux_beg) {
             CaDiCaL::GlassBox::set_optimistic_aux_phases(dual_solver, uw_aux_beg, dual_next_var - 1, false);
@@ -3789,16 +3464,19 @@ int main(int argc, char** argv) {
         }
     }
     if (force_dual_split && coord.has_model && !coord.optimal_by_bounds()) {
-        ensure_primal_built();
         glassmax_v3::run_warm_polosat(
             dual_solver, wcnf, coord, init_obj, init_w_map, all_init_unit, false,
             polosat_cursor, sat_calls, 4000, 0.5, 55ULL,
             extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_primal_bound(); });
-        run_beaver_wave(*primal_solver, true, 4000, 0.5, 111ULL);
-        run_primal_lns(4000, 0.5, 222ULL);
-        if (!all_init_unit) run_quantized_lsu(4000, 0.5);
-        nuwls.search(coord, 50000ULL, 0.2, false);
-        if (run_primal_lsu(50000, 2.0)) {
+        if (!should_stop() && !coord.optimal_by_bounds() && ensure_primal_built()) {
+            run_beaver_wave(*primal_solver, true, 4000, 0.5, 111ULL);
+            run_primal_lns(4000, 0.5, 222ULL);
+            if (!all_init_unit && !should_stop()) run_quantized_lsu(4000, 0.5);
+        }
+        if (nuwls.eligible() && !should_stop() && !coord.optimal_by_bounds()) {
+            nuwls.search(coord, 50000ULL, 0.2, false);
+        }
+        if (!should_stop() && !coord.optimal_by_bounds() && ensure_primal_built() && run_primal_lsu(50000, 2.0)) {
             coord.claim_optimum("dual_split_lsu", true, format_stats("dual_split_lsu").c_str());
         }
     }
@@ -4370,6 +4048,7 @@ int main(int argc, char** argv) {
     int arm_pulls[NUM_ARMS] = {0, 0, 0, 0, 0};
     double arm_work_scale[NUM_ARMS] = {1.0, 1.0, 1.0, 1.0, 1.0};
 
+    bool warm_tot_refused = false;
     int epoch = 0;
     while (!coord.optimal_by_bounds()) {
         if (should_stop()) coord.emit_anytime_and_exit();
@@ -4379,17 +4058,18 @@ int main(int argc, char** argv) {
                                arm_empty_streak[ARM_POLOSAT] >= 3 &&
                                arm_empty_streak[ARM_BEAVER_LNS] >= 2 &&
                                arm_empty_streak[ARM_LSU] >= 2);
-        bool allow_dual_now = !dual_halted_safely && (exact_track || primal_stalled || !coord.has_model);
+        bool allow_dual_now = !dual_halted_safely && oll_residual_complete && coord.oll_lb_valid &&
+                              (exact_track || primal_stalled || !coord.has_model);
 
         bool avail[NUM_ARMS] = {
             nuwls.eligible() && coord.has_model,
             coord.has_model && !init_obj.empty(),
             use_beaver && coord.has_model && primal_allowed && !init_obj.empty(),
-            coord.has_model && primal_allowed && !init_obj.empty(),
+            coord.has_model && (primal_allowed || (exact_track && all_init_unit && !warm_tot_refused)) && !init_obj.empty(),
             allow_dual_now
         };
 
-        int chosen = ARM_DUAL;
+        int chosen = -1;
         double best_score = -1.0;
         for (int a = 0; a < NUM_ARMS; ++a) {
             if (!avail[a]) continue;
@@ -4400,6 +4080,7 @@ int main(int argc, char** argv) {
             double sc = arm_yield[a] + explore + dual_bonus;
             if (sc > best_score) { best_score = sc; chosen = a; }
         }
+        if (chosen < 0) coord.emit_anytime_and_exit();
 
         uint64_t gap_before = std::max<uint64_t>(1ULL, coord.gap_real());
         __uint128_t ub_before = coord.ub;
@@ -4445,6 +4126,8 @@ int main(int argc, char** argv) {
                 }
                 work_spent = std::max(1.0, solver_work_units(*primal_solver) - w0);
                 harden_above_gap();
+            } else if (exact_track && all_init_unit) {
+                warm_tot_refused = true;
             }
         } else if (chosen == ARM_LSU) {
             if (exact_track && all_init_unit && try_activate_warm_tot()) {
@@ -4470,6 +4153,8 @@ int main(int argc, char** argv) {
                 }
                 work_spent = std::max(1.0, solver_work_units(*primal_solver) - w0);
                 harden_above_gap();
+            } else if (exact_track && all_init_unit) {
+                warm_tot_refused = true;
             }
         } else {
             double w0 = solver_work_units(dual_solver);
@@ -4497,5 +4182,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    coord.claim_optimum("oll", false, format_stats("oll").c_str());
+    if (coord.optimal_by_bounds()) {
+        coord.claim_optimum("oll", false, format_stats("oll").c_str());
+    }
+    coord.emit_anytime_and_exit();
 }

@@ -82,8 +82,17 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
     }
 
     if (!unit_q.empty() && !stop_fn()) {
-        const size_t est_occ_mb = ((wcnf.hard_lits.size() * 8ULL + nh * 8ULL) >> 20) + 16ULL;
-        if (wcnf.hard_lits.size() <= 25000000ULL && glassmax::rss_budget_ok(est_occ_mb)) {
+        const __uint128_t hl128 = static_cast<__uint128_t>(wcnf.hard_lits.size());
+        const __uint128_t nh128 = static_cast<__uint128_t>(nh);
+        const __uint128_t n128 = static_cast<__uint128_t>(std::max(0, n));
+        const __uint128_t est_occ_bytes = 48ULL * n128 + 64ULL + 4ULL * hl128 + 5ULL * nh128;
+        const __uint128_t est_occ_mb128 = ((est_occ_bytes + ((1ULL << 20) - 1ULL)) >> 20) + 16ULL;
+        const size_t est_occ_mb = (est_occ_mb128 > static_cast<__uint128_t>(std::numeric_limits<size_t>::max()))
+                                      ? std::numeric_limits<size_t>::max()
+                                      : static_cast<size_t>(est_occ_mb128);
+        if (wcnf.hard_lits.size() <= 25000000ULL &&
+            nh <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()) &&
+            glassmax::rss_budget_ok(est_occ_mb)) {
             // Fast O(touched) occurrence-list UP to exact fixpoint
             std::vector<uint64_t> occ_cnt(static_cast<size_t>(n) * 2ULL + 2ULL, 0);
             auto lidx = [](int l) -> size_t {
@@ -347,8 +356,14 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
     // Pass 3: Exact Soft Clause Deduplication + Complementary Unit Cancellation
     // ------------------------------------------------------------------------
     const size_t ns3 = wcnf.num_soft();
+    const __uint128_t pass3_bytes = static_cast<__uint128_t>(wcnf.soft_lits.size()) * 16ULL +
+                                    static_cast<__uint128_t>(ns3) * 96ULL;
+    const __uint128_t pass3_mb128 = ((pass3_bytes + ((1ULL << 20) - 1ULL)) >> 20) + 16ULL;
+    const size_t est_pass3_mb = (pass3_mb128 > static_cast<__uint128_t>(std::numeric_limits<size_t>::max()))
+                                    ? std::numeric_limits<size_t>::max()
+                                    : static_cast<size_t>(pass3_mb128);
     if (ns3 > 0 && ns3 <= 2500000ULL && !stop_fn() &&
-        glassmax::rss_budget_ok(((wcnf.soft_lits.size() * 16ULL + ns3 * 96ULL) >> 20) + 16ULL)) {
+        glassmax::rss_budget_ok(est_pass3_mb)) {
         std::unordered_map<int, __uint128_t> unit_soft_w;
         unit_soft_w.reserve(ns3);
         std::unordered_map<std::vector<int>, size_t, VecIntHash> multi_idx;

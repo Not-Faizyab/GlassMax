@@ -16,6 +16,19 @@ public:
 
     int size() const { return total_size_; }
 
+    bool has_output(int bound_1idx) const {
+        if (root_ < 0 || bound_1idx < 1 || bound_1idx > total_size_) return false;
+        const Node& r = nodes_[static_cast<size_t>(root_)];
+        return bound_1idx <= r.encoded &&
+               static_cast<size_t>(bound_1idx - 1) < r.out.size() &&
+               r.out[static_cast<size_t>(bound_1idx - 1)] > 0;
+    }
+
+    int peek_output(int bound_1idx) const {
+        if (!has_output(bound_1idx)) return 0;
+        return nodes_[static_cast<size_t>(root_)].out[static_cast<size_t>(bound_1idx - 1)];
+    }
+
     // Lazily encodes sum(lits) >= bound_1idx and returns the corresponding output literal.
     int get_output(CaDiCaL::Solver& solver, int& next_var, int bound_1idx) {
         if (bound_1idx < 1) bound_1idx = 1;

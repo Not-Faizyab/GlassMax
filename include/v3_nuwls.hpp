@@ -119,16 +119,31 @@ struct NuWLSEngine {
         return stop_fn != nullptr && stop_fn();
     }
 
-    bool eligible() const {
+    bool can_build() const {
         if (n <= 0 || ns_raw == 0) return false;
-        if (built) return ns > 0;
         const size_t hl = wcnf.hard_lits.size();
         const size_t sl = wcnf.soft_lits.size();
         if (hl + sl > 45000000ULL) return false;
-        const size_t est_mb = ((hl * 16ULL + sl * 16ULL +
-                                (nh_raw + ns_raw) * 32ULL +
-                                static_cast<size_t>(n) * 96ULL) >> 20) + 16ULL;
+        const __uint128_t est_bytes =
+            static_cast<__uint128_t>(hl) * 16ULL +
+            static_cast<__uint128_t>(sl) * 16ULL +
+            static_cast<__uint128_t>(nh_raw + ns_raw) * 32ULL +
+            static_cast<__uint128_t>(n) * 96ULL;
+        const __uint128_t est_mb128 = ((est_bytes + ((1ULL << 20) - 1ULL)) >> 20) + 16ULL;
+        const size_t est_mb = (est_mb128 > static_cast<__uint128_t>(std::numeric_limits<size_t>::max()))
+                                  ? std::numeric_limits<size_t>::max()
+                                  : static_cast<size_t>(est_mb128);
         return glassmax::rss_budget_ok(est_mb);
+    }
+
+    bool is_ready() const {
+        return built && build_state == BuildState::BUILT && ready && ns > 0;
+    }
+
+    bool eligible() const {
+        if (n <= 0 || ns_raw == 0) return false;
+        if (built) return is_ready();
+        return can_build();
     }
 
     inline double tot_score(int v) const {
@@ -155,6 +170,8 @@ struct NuWLSEngine {
 
     void reset_partial_build() {
         ready = false;
+        nh = 0;
+        ns = 0;
         std::vector<uint32_t>().swap(h_cl_off);
         std::vector<uint32_t>().swap(s_cl_off);
         std::vector<int32_t>().swap(h_cl_lits);
@@ -175,13 +192,14 @@ struct NuWLSEngine {
 
     void ensure_built() {
         if (built) return;
-        if (!eligible()) {
+        ready = false;
+        if (!can_build()) {
             built = true;
             build_state = (n <= 0 || ns_raw == 0) ? BuildState::REFUSED_EMPTY : BuildState::REFUSED_BUDGET;
             return;
         }
         built = true;
-        build_state = BuildState::BUILT;
+        build_state = BuildState::UNBUILT;
 
         unit_fixed.assign(static_cast<size_t>(n) + 1, 0);
         std::vector<int8_t> seen(static_cast<size_t>(n) + 1, 0);
@@ -347,6 +365,7 @@ struct NuWLSEngine {
         pos_good.assign(static_cast<size_t>(n) + 1, -1);
         cl_score.assign(ns, 1.0);
         cl_sel_times.assign(ns, 0);
+        build_state = BuildState::BUILT;
         ready = true;
     }
 

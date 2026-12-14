@@ -124,7 +124,7 @@ inline bool read_cgroup_mem_mb(size_t& cg_limit_mb, size_t& cg_cur_mb) {
     return found;
 }
 
-inline void system_ram_mb(size_t& total_mb, size_t& avail_mb) {
+inline void system_ram_mb(size_t& total_mb, size_t& avail_mb, size_t rss = current_rss_mb()) {
     total_mb = 0;
     avail_mb = 0;
     FILE* fp = std::fopen("/proc/meminfo", "rb");
@@ -142,7 +142,6 @@ inline void system_ram_mb(size_t& total_mb, size_t& avail_mb) {
         std::fclose(fp);
     }
 
-    const size_t rss = current_rss_mb();
     size_t cg_lim_mb = 0, cg_cur_mb = 0;
     if (read_cgroup_mem_mb(cg_lim_mb, cg_cur_mb) && cg_lim_mb > 0) {
         if (total_mb == 0 || cg_lim_mb < total_mb) total_mb = cg_lim_mb;
@@ -167,18 +166,19 @@ inline void system_ram_mb(size_t& total_mb, size_t& avail_mb) {
 inline bool rss_budget_ok(size_t est_extra_mb, size_t min_headroom_mb = 1024) {
     const size_t rss = current_rss_mb();
     size_t total_mb = 0, avail_mb = 0;
-    system_ram_mb(total_mb, avail_mb);
+    system_ram_mb(total_mb, avail_mb, rss);
     if (total_mb > 0) {
         const size_t pct_cap = (total_mb * 38ULL) / 100ULL;
         const size_t flex_floor = std::min<size_t>(2048ULL, total_mb / 2ULL);
         const size_t max_safe = (total_mb > 512ULL) ? (total_mb - 256ULL) : ((total_mb * 85ULL) / 100ULL);
         const size_t proc_cap = std::min<size_t>(max_safe, std::max<size_t>(flex_floor, pct_cap));
-        if (rss + est_extra_mb > proc_cap) return false;
+        if (rss > proc_cap || est_extra_mb > proc_cap - rss) return false;
     }
     const size_t eff_headroom = (total_mb > 0 && total_mb < 6144ULL)
                                     ? std::min<size_t>(min_headroom_mb, std::max<size_t>(32ULL, total_mb / 6ULL))
                                     : min_headroom_mb;
-    if (avail_mb < est_extra_mb + eff_headroom && (avail_mb > 0 || total_mb > 0)) return false;
+    if ((avail_mb > 0 || total_mb > 0) &&
+        (avail_mb < eff_headroom || est_extra_mb > avail_mb - eff_headroom)) return false;
     return true;
 }
 
