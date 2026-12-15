@@ -812,15 +812,15 @@ uint64_t run_windowed_lns_totalizer(
 
         if (r == 10) {
             auto m = extract_model(solver);
-            if (coord.try_model(std::move(m))) {
-                if (stats) {
-                    ++stats->improvements;
-                    stats->retry_improvements += slack_unlock > 0;
-                }
-                ++drops;
-                on_improve();
-                CaDiCaL::GlassBox::set_saved_model_phases(solver, coord.best_model, wcnf.orig_vars);
+            // Repeating this query would reuse the same incumbent, bound and locks.
+            if (!coord.try_model(std::move(m))) break;
+            if (stats) {
+                ++stats->improvements;
+                stats->retry_improvements += slack_unlock > 0;
             }
+            ++drops;
+            on_improve();
+            CaDiCaL::GlassBox::set_saved_model_phases(solver, coord.best_model, wcnf.orig_vars);
             uint64_t new_f = 0;
             for (int wb : window) {
                 if (!lit_sat(wb, coord.best_model)) ++new_f;

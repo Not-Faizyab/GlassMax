@@ -374,6 +374,28 @@ void test_expanded_window_bound() {
     std::printf("PASS test_expanded_window_bound\n");
 }
 
+void test_window_ends_when_witness_is_rejected() {
+    glassmax::WCNF w;
+    w.orig_vars = 4;
+    for (int v = 1; v <= 4; ++v) w.add_soft(1, {-v});
+    MockCoord coord(w);
+    assert(coord.try_model(std::vector<int8_t>(5, 1)));
+    CaDiCaL::Solver solver;
+    solver.declare_more_variables(4);
+    int next_var = 5;
+    uint64_t queries = 0;
+    std::vector<std::pair<__uint128_t, int>> objective{{1, 1}, {1, 2}, {1, 3}, {1, 4}};
+    struct DummyTerm : CaDiCaL::Terminator { bool terminate() override { return false; } };
+    const uint64_t gains = glassmax_v3::run_windowed_lns_totalizer(
+        solver, next_var, w, coord, objective, {}, queries, 4000, 1.0, 42,
+        [&](CaDiCaL::Solver&) { return coord.best_model; },
+        blocker_clause_sat, [] { return false; },
+        [](double) { return std::make_unique<DummyTerm>(); }, [] {});
+    assert(gains == 0 && queries == 1 && coord.ub == 4);
+    assert(solver.solve() == 10);
+    std::printf("PASS test_window_ends_when_witness_is_rejected\n");
+}
+
 }  // namespace
 
 int main() {
@@ -381,6 +403,7 @@ int main() {
     test_compact_gte_distinct_sums_and_high_u128_cap();
     test_lns_local_unsat_slack_invariants();
     test_expanded_window_bound();
+    test_window_ends_when_witness_is_rejected();
     std::printf("ALL ENCODINGS INVARIANTS PASSED\n");
     return 0;
 }
