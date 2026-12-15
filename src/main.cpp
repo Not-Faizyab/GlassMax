@@ -87,6 +87,7 @@ static std::atomic<uint32_t> g_ram_tick{0};
 struct TelemetryStats {
     bool enabled = false;
     glassmax_v3::NuWLSEngine::DiversificationStats diversification;
+    glassmax_v3::WindowLnsStats cardinality_windows, weighted_windows;
     double t_parse = 0.0;
     double t_prep = 0.0;
     double t_init_sat = 0.0;
@@ -142,6 +143,23 @@ struct TelemetryStats {
             static_cast<unsigned long long>(d.restart_sampled), static_cast<unsigned long long>(d.incumbent_changed),
             static_cast<unsigned long long>(d.incumbent_sampled), static_cast<unsigned long long>(d.incumbent_pairs),
             static_cast<unsigned long long>(d.repeated_soft_samples), d.later_seconds, d.restart_seconds, d.repair_seconds);
+        auto dump_windows = [](const char* kind, const glassmax_v3::WindowLnsStats& w) {
+            std::fprintf(stderr,
+                "c lns_%s windows=%llu definition_clauses=%llu queries=%llu unsat=%llu unknown=%llu "
+                "unsat_with_locks=%llu failed_lock_queries=%llu failed_locks_sampled=%llu small_cost=%llu "
+                "incompatible_gcd=%llu with_retry_budget=%llu retried=%llu unlocked=%llu "
+                "improvements=%llu retry_improvements=%llu\n",
+                kind, static_cast<unsigned long long>(w.windows), static_cast<unsigned long long>(w.definition_clauses),
+                static_cast<unsigned long long>(w.queries), static_cast<unsigned long long>(w.unsat),
+                static_cast<unsigned long long>(w.unknown), static_cast<unsigned long long>(w.unsat_with_locks),
+                static_cast<unsigned long long>(w.failed_lock_queries), static_cast<unsigned long long>(w.failed_locks_sampled),
+                static_cast<unsigned long long>(w.failed_below_cost_cutoff), static_cast<unsigned long long>(w.failed_incompatible_gcd),
+                static_cast<unsigned long long>(w.with_retry_budget), static_cast<unsigned long long>(w.retried),
+                static_cast<unsigned long long>(w.unlocked), static_cast<unsigned long long>(w.improvements),
+                static_cast<unsigned long long>(w.retry_improvements));
+        };
+        dump_windows("cardinality", cardinality_windows);
+        dump_windows("weighted", weighted_windows);
     }
 };
 static TelemetryStats g_telemetry;
@@ -3479,7 +3497,8 @@ int main(int argc, char** argv) {
                                         extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {});
             w_engine.run_heavy_window_lns(dual_solver, dual_next_var, wcnf, coord, init_obj,
                                           sat_calls, 3000, 0.5, 99ULL,
-                                          extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {});
+                                          extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {}, nullptr, nullptr,
+                                          g_telemetry.enabled ? &g_telemetry.weighted_windows : nullptr);
         }
         bool p_opt = false;
         if (!coord.optimal_by_bounds() &&
@@ -3632,12 +3651,14 @@ int main(int argc, char** argv) {
                     ld = glassmax_v3::run_windowed_lns_totalizer(
                         dual_solver, dual_next_var, wcnf, coord, init_obj, var_adj_obj,
                         sat_calls, 4500, 1.8, static_cast<uint64_t>(++win_lns_builds) * 131ULL,
-                        extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {}, &hot_core_lits);
+                        extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {}, &hot_core_lits,
+                        g_telemetry.enabled ? &g_telemetry.cardinality_windows : nullptr);
                 } else {
                     ld = w_engine.run_heavy_window_lns(
                         dual_solver, dual_next_var, wcnf, coord, init_obj,
                         sat_calls, 4500, 1.8, static_cast<uint64_t>(++win_lns_builds) * 131ULL,
-                        extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {}, &var_adj_obj, &hot_core_lits);
+                        extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {}, &var_adj_obj, &hot_core_lits,
+                        g_telemetry.enabled ? &g_telemetry.weighted_windows : nullptr);
                 }
                 if (ld == 0) break;
             }
@@ -3809,7 +3830,8 @@ int main(int argc, char** argv) {
                 uint64_t win_d = glassmax_v3::run_windowed_lns_totalizer(
                     dual_solver, dual_next_var, wcnf, coord, init_obj, var_adj_obj,
                     sat_calls, std::min(conf_b, 8000), safety_w, static_cast<uint64_t>(++win_lns_builds) * 997ULL,
-                    extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_warm_tot_bound(); }, &hot_core_lits);
+                    extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_warm_tot_bound(); }, &hot_core_lits,
+                    g_telemetry.enabled ? &g_telemetry.cardinality_windows : nullptr);
                 if (sat_calls == calls0) arm_executed = false;
                 if (win_d > 0 && nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
                     nuwls.search(coord, 150000ULL, 0.25, true);
@@ -4058,7 +4080,7 @@ int main(int argc, char** argv) {
                         sat_calls, std::min(conf_b, 8000), safety_w, static_cast<uint64_t>(win_lns_builds) * 997ULL,
                         extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
                             w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
-                        }, &var_adj_obj, &hot_core_lits);
+                        }, &var_adj_obj, &hot_core_lits, g_telemetry.enabled ? &g_telemetry.weighted_windows : nullptr);
                 } else {
                     win_d = glassmax_v3::run_ums_obv_bs(
                         dual_solver, wcnf, coord, init_obj, false,

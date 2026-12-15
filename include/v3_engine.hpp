@@ -21,6 +21,19 @@ inline double elapsed_s(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
+struct WindowLnsStats {
+    uint64_t windows = 0, definition_clauses = 0, queries = 0, unsat = 0, unknown = 0;
+    uint64_t unsat_with_locks = 0, failed_lock_queries = 0, failed_locks_sampled = 0;
+    uint64_t failed_below_cost_cutoff = 0, failed_incompatible_gcd = 0;
+    uint64_t with_retry_budget = 0, retried = 0, unlocked = 0, improvements = 0, retry_improvements = 0;
+
+    void record_query(int result) {
+        ++queries;
+        unsat += result == 20;
+        unknown += result == 0;
+    }
+};
+
 // ============================================================================
 // 1. LazyTotalizer: Exact, SIGTERM-safe, Order-Chained Incremental Totalizer
 //    Definitional implications only -> 100% satisfiability-preserving on any
@@ -549,7 +562,8 @@ uint64_t run_windowed_lns_totalizer(
     StopFn&& stop_fn,
     TermFactory&& make_term,
     OnImproveFn&& on_improve,
-    const std::vector<int>* hot_core_lits = nullptr) {
+    const std::vector<int>* hot_core_lits = nullptr,
+    WindowLnsStats* stats = nullptr) {
 
     // Only safe to lock all remaining satisfied softs when N is manageable for assumptions
     if (!coord.has_model || init_obj.size() < 4 || init_obj.size() > 500000 || coord.optimal_by_bounds()) return 0;
@@ -643,7 +657,10 @@ uint64_t run_windowed_lns_totalizer(
 
     // Build tiny exact LazyTotalizer over window (max_cap = f_count <= 96 -> < 15k clauses!)
     LazyTotalizer win_tot;
-    if (!win_tot.build(solver, next_var, window, f_count, stop_fn)) return 0;
+    const bool built = win_tot.build(solver, next_var, window, f_count, stop_fn);
+    if (stats) stats->definition_clauses += win_tot.clauses_added;
+    if (!built) return 0;
+    if (stats) ++stats->windows;
 
     // Collect all satisfied softs OUTSIDE window to lock via assumptions
     std::vector<int> outside_locks;
@@ -677,6 +694,24 @@ uint64_t run_windowed_lns_totalizer(
         }
         solver.limit("conflicts", std::max(300, conf_budget_total - used));
         int r = solver.solve();
+        if (stats) stats->record_query(r);
+        if (stats && r == 20 && !relaxed_once && !outside_locks.empty()) {
+            ++stats->unsat_with_locks;
+            unsigned failed = 0;
+            for (int ol : outside_locks) {
+                if (stop_fn()) break;
+                if (solver.failed(-ol) && ++failed == 2) break;
+            }
+            if (failed > 0) {
+                ++stats->failed_lock_queries;
+                stats->failed_locks_sampled += failed;
+                stats->failed_below_cost_cutoff += cur_win_k < 3;
+                const uint64_t spent = CaDiCaL::GlassBox::conflicts(solver) - conf_start;
+                const bool budget = spent < static_cast<uint64_t>(conf_budget_total) &&
+                                    safety_wall - elapsed_s(t0) > 0.03;
+                stats->with_retry_budget += budget;
+            }
+        }
         solver.limit("conflicts", -1);
         if (r == 20 && !relaxed_once && !outside_locks.empty() && cur_win_k >= 3) {
             // Capture conflicting outside locks via failed() BEFORE disconnecting/mutating!
@@ -693,6 +728,7 @@ uint64_t run_windowed_lns_totalizer(
             solver.disconnect_terminator();
             ++sat_calls;
             if (dropped > 0 && cur_win_k > dropped && used + 300 < conf_budget_total) {
+                if (stats) { ++stats->retried; stats->unlocked += dropped; }
                 outside_locks = std::move(kept_locks);
                 slack_unlock += dropped;
                 relaxed_once = true;
@@ -706,6 +742,10 @@ uint64_t run_windowed_lns_totalizer(
         if (r == 10) {
             auto m = extract_model(solver);
             if (coord.try_model(std::move(m))) {
+                if (stats) {
+                    ++stats->improvements;
+                    stats->retry_improvements += slack_unlock > 0;
+                }
                 ++drops;
                 on_improve();
                 CaDiCaL::GlassBox::set_saved_model_phases(solver, coord.best_model, wcnf.orig_vars);

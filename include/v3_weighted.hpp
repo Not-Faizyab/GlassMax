@@ -1566,7 +1566,8 @@ public:
         TermFactory&& make_term,
         OnImproveFn&& on_improve,
         const std::vector<std::vector<int>>* var_adj_obj = nullptr,
-        const std::vector<int>* hot_core_lits = nullptr) {
+        const std::vector<int>* hot_core_lits = nullptr,
+        WindowLnsStats* stats = nullptr) {
 
         if (!coord.has_model || coord.optimal_by_bounds() || peeled_end >= init_obj.size()) return 0;
         if (init_obj.size() - peeled_end > 250000) return 0;
@@ -1729,7 +1730,10 @@ public:
         }
 
         CompactWeightedAdder w_adder;
-        if (!w_adder.build(s, next_var, win64, 250000ULL, stop_fn)) return 0;
+        const bool built = w_adder.build(s, next_var, win64, 250000ULL, stop_fn);
+        if (stats) stats->definition_clauses += w_adder.clauses_added;
+        if (!built) return 0;
+        if (stats) ++stats->windows;
         int act = next_var++;
         ActRetireGuard act_guard(s, act);
 
@@ -1766,6 +1770,28 @@ public:
                 }
                 s.limit("conflicts", std::max(400, conf_budget_total - used));
                 r = s.solve();
+                if (stats) stats->record_query(r);
+                if (stats && r == 20 && !relaxed_once && !outside_locks.empty()) {
+                    ++stats->unsat_with_locks;
+                    unsigned failed = 0;
+                    bool incompatible_gcd = false;
+                    for (int ol : outside_locks) {
+                        if (stop_fn()) break;
+                        if (s.failed(-ol)) {
+                            incompatible_gcd |= (sat_w_map.at(ol) % wg) != 0;
+                            if (++failed == 2) break;
+                        }
+                    }
+                    if (failed > 0) {
+                        ++stats->failed_lock_queries;
+                        stats->failed_locks_sampled += failed;
+                        stats->failed_below_cost_cutoff += cur_win_cost < 2;
+                        stats->failed_incompatible_gcd += incompatible_gcd;
+                        const uint64_t spent = CaDiCaL::GlassBox::conflicts(s) - conf_start;
+                        stats->with_retry_budget += spent < static_cast<uint64_t>(conf_budget_total) &&
+                                                    safety_wall - elapsed_s(t0) > 0.03;
+                    }
+                }
                 s.limit("conflicts", -1);
                 ++sat_calls;
                 if (r == 10) {
@@ -1790,6 +1816,7 @@ public:
                         kept_locks.push_back(ol);
                     }
                     if (drop_cnt > 0) {
+                        if (stats) { ++stats->retried; stats->unlocked += drop_cnt; }
                         outside_locks = std::move(kept_locks);
                         slack_unlock_scaled += drop_w;
                         relaxed_once = true;
@@ -1803,6 +1830,10 @@ public:
 
             if (r == 10) {
                 if (coord.try_model(std::move(extracted_m))) {
+                    if (stats) {
+                        ++stats->improvements;
+                        stats->retry_improvements += slack_unlock_scaled > 0;
+                    }
                     ++drops;
                     on_improve();
                     CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
