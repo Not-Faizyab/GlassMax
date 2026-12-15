@@ -148,7 +148,7 @@ struct TelemetryStats {
                 "c lns_%s windows=%llu definition_clauses=%llu queries=%llu unsat=%llu unknown=%llu "
                 "unsat_with_locks=%llu failed_lock_queries=%llu failed_locks_sampled=%llu small_cost=%llu "
                 "incompatible_gcd=%llu with_retry_budget=%llu retried=%llu unlocked=%llu "
-                "improvements=%llu retry_improvements=%llu\n",
+                "improvements=%llu retry_improvements=%llu exact_retries=%llu exact_improvements=%llu\n",
                 kind, static_cast<unsigned long long>(w.windows), static_cast<unsigned long long>(w.definition_clauses),
                 static_cast<unsigned long long>(w.queries), static_cast<unsigned long long>(w.unsat),
                 static_cast<unsigned long long>(w.unknown), static_cast<unsigned long long>(w.unsat_with_locks),
@@ -156,7 +156,8 @@ struct TelemetryStats {
                 static_cast<unsigned long long>(w.failed_below_cost_cutoff), static_cast<unsigned long long>(w.failed_incompatible_gcd),
                 static_cast<unsigned long long>(w.with_retry_budget), static_cast<unsigned long long>(w.retried),
                 static_cast<unsigned long long>(w.unlocked), static_cast<unsigned long long>(w.improvements),
-                static_cast<unsigned long long>(w.retry_improvements));
+                static_cast<unsigned long long>(w.retry_improvements), static_cast<unsigned long long>(w.exact_retries),
+                static_cast<unsigned long long>(w.exact_improvements));
         };
         dump_windows("cardinality", cardinality_windows);
         dump_windows("weighted", weighted_windows);
@@ -907,6 +908,7 @@ int main(int argc, char** argv) {
     bool force_lsu = false;
     bool nuwls_incumbent_first = false;
     bool nuwls_soft_improvement_target = false;
+    bool exact_window_unlock = false;
     bool force_native_prop = false;
     bool force_dual_split = false;
     bool force_bnb = false;
@@ -974,6 +976,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--telemetry") == 0) g_telemetry.enabled = true;
         else if (std::strcmp(argv[i], "--nuwls-incumbent-first") == 0) nuwls_incumbent_first = true;
         else if (std::strcmp(argv[i], "--nuwls-soft-improvement-target") == 0) nuwls_soft_improvement_target = true;
+        else if (std::strcmp(argv[i], "--exact-window-unlock") == 0) exact_window_unlock = true;
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
             return 1;
@@ -3652,7 +3655,7 @@ int main(int argc, char** argv) {
                         dual_solver, dual_next_var, wcnf, coord, init_obj, var_adj_obj,
                         sat_calls, 4500, 1.8, static_cast<uint64_t>(++win_lns_builds) * 131ULL,
                         extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {}, &hot_core_lits,
-                        g_telemetry.enabled ? &g_telemetry.cardinality_windows : nullptr);
+                        g_telemetry.enabled ? &g_telemetry.cardinality_windows : nullptr, exact_window_unlock);
                 } else {
                     ld = w_engine.run_heavy_window_lns(
                         dual_solver, dual_next_var, wcnf, coord, init_obj,
@@ -3831,7 +3834,7 @@ int main(int argc, char** argv) {
                     dual_solver, dual_next_var, wcnf, coord, init_obj, var_adj_obj,
                     sat_calls, std::min(conf_b, 8000), safety_w, static_cast<uint64_t>(++win_lns_builds) * 997ULL,
                     extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_warm_tot_bound(); }, &hot_core_lits,
-                    g_telemetry.enabled ? &g_telemetry.cardinality_windows : nullptr);
+                    g_telemetry.enabled ? &g_telemetry.cardinality_windows : nullptr, exact_window_unlock);
                 if (sat_calls == calls0) arm_executed = false;
                 if (win_d > 0 && nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
                     nuwls.search(coord, 150000ULL, 0.25, true);

@@ -26,6 +26,7 @@ struct WindowLnsStats {
     uint64_t unsat_with_locks = 0, failed_lock_queries = 0, failed_locks_sampled = 0;
     uint64_t failed_below_cost_cutoff = 0, failed_incompatible_gcd = 0;
     uint64_t with_retry_budget = 0, retried = 0, unlocked = 0, improvements = 0, retry_improvements = 0;
+    uint64_t exact_retries = 0, exact_improvements = 0;
 
     void record_query(int result) {
         ++queries;
@@ -183,6 +184,25 @@ public:
         return true;
     }
 };
+
+// Under act, every true released blocker consumes a unit of the k-1 bound.
+// The caller also assumes the ordinary k-1 window bound. Requires 3 <= k
+// and one or two distinct released blockers outside the original window.
+inline void add_released_lock_bound(CaDiCaL::Solver& solver, const LazyTotalizer& totalizer,
+                                    uint64_t k, int act, int first, int second) {
+    auto add_cut = [&](uint64_t limit, int a, int b) {
+        solver.add(-act);
+        solver.add(-a);
+        if (b) solver.add(-b);
+        solver.add(totalizer.at_most_lit(limit));
+        solver.add(0);
+    };
+    add_cut(k - 2, first, 0);
+    if (second) {
+        add_cut(k - 2, second, 0);
+        add_cut(k - 3, first, second);
+    }
+}
 
 // ============================================================================
 // 2. WarmPolosat + Failed-Core Soft-Locking (Nadel 2022 + MrsBeaver-Core)
@@ -563,7 +583,8 @@ uint64_t run_windowed_lns_totalizer(
     TermFactory&& make_term,
     OnImproveFn&& on_improve,
     const std::vector<int>* hot_core_lits = nullptr,
-    WindowLnsStats* stats = nullptr) {
+    WindowLnsStats* stats = nullptr,
+    bool exact_unlock_retry = false) {
 
     // Only safe to lock all remaining satisfied softs when N is manageable for assumptions
     if (!coord.has_model || init_obj.size() < 4 || init_obj.size() > 500000 || coord.optimal_by_bounds()) return 0;
@@ -718,9 +739,10 @@ uint64_t run_windowed_lns_totalizer(
             std::vector<int> kept_locks;
             kept_locks.reserve(outside_locks.size());
             size_t dropped = 0;
+            int released[2] = {};
             for (int ol : outside_locks) {
                 if (dropped < 2 && solver.failed(-ol)) {
-                    ++dropped;
+                    released[dropped++] = ol;
                 } else {
                     kept_locks.push_back(ol);
                 }
@@ -728,6 +750,55 @@ uint64_t run_windowed_lns_totalizer(
             solver.disconnect_terminator();
             ++sat_calls;
             if (dropped > 0 && cur_win_k > dropped && used + 300 < conf_budget_total) {
+                if (exact_unlock_retry) {
+                    const uint64_t spent = CaDiCaL::GlassBox::conflicts(solver) - conf_start;
+                    const double left = safety_wall - elapsed_s(t0);
+                    if (stop_fn() || spent >= static_cast<uint64_t>(conf_budget_total) || left <= 0.03) break;
+                    const int act = next_var++;
+                    add_released_lock_bound(solver, win_tot, cur_win_k, act, released[0], released[1]);
+                    solver.assume(act);
+                    solver.assume(win_tot.at_most_lit(cur_win_k - 1));
+                    bool aborted = false;
+                    for (size_t i = 0; i < kept_locks.size(); ++i) {
+                        if ((i & 8191U) == 0 && stop_fn()) { aborted = true; break; }
+                        solver.assume(-kept_locks[i]);
+                    }
+                    const double retry_wall = safety_wall - elapsed_s(t0);
+                    if (aborted || stop_fn() || retry_wall <= 0.03) {
+                        solver.reset_assumptions();
+                        solver.add(-act);
+                        solver.add(0);
+                        break;
+                    }
+                    auto retry_term = make_term(retry_wall);
+                    solver.connect_terminator(retry_term.get());
+                    solver.limit("conflicts", conf_budget_total - static_cast<int>(spent));
+                    const int retry_result = solver.solve();
+                    if (stats) { stats->record_query(retry_result); ++stats->exact_retries; }
+                    ++sat_calls;
+                    solver.limit("conflicts", -1);
+                    auto model = retry_result == 10 ? extract_model(solver) : std::vector<int8_t>{};
+                    solver.disconnect_terminator();
+                    solver.add(-act);
+                    solver.add(0);
+                    if (retry_result != 10 || !coord.try_model(std::move(model))) break;
+                    ++drops;
+                    if (stats) { ++stats->improvements; ++stats->exact_improvements; }
+                    on_improve();
+                    CaDiCaL::GlassBox::set_saved_model_phases(solver, coord.best_model, wcnf.orig_vars);
+
+                    // Any previously released term can now have positive cost.
+                    // Restore the original window and rebuild its locks from
+                    // the verified incumbent before trying another tightening.
+                    outside_locks.clear();
+                    for (const auto& [w, b] : init_obj) {
+                        if (!in_win.count(b) && lit_sat(b, coord.best_model)) outside_locks.push_back(b);
+                    }
+                    cur_win_k = 0;
+                    for (int b : window) cur_win_k += !lit_sat(b, coord.best_model);
+                    relaxed_once = true;
+                    continue;
+                }
                 if (stats) { ++stats->retried; stats->unlocked += dropped; }
                 outside_locks = std::move(kept_locks);
                 slack_unlock += dropped;
