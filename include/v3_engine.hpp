@@ -689,6 +689,12 @@ uint64_t run_windowed_lns_totalizer(
     for (int sb : all_sat) {
         if (!in_win.count(sb)) outside_locks.push_back(sb);
     }
+    const auto refresh_outside_locks = [&] {
+        outside_locks.clear();
+        for (const auto& [w, b] : init_obj) {
+            if (!in_win.count(b) && lit_sat(b, coord.best_model)) outside_locks.push_back(b);
+        }
+    };
 
     CaDiCaL::GlassBox::set_saved_model_phases(solver, coord.best_model, wcnf.orig_vars);
     uint64_t conf_start = CaDiCaL::GlassBox::conflicts(solver);
@@ -790,12 +796,9 @@ uint64_t run_windowed_lns_totalizer(
                     // Any previously released term can now have positive cost.
                     // Restore the original window and rebuild its locks from
                     // the verified incumbent before trying another tightening.
-                    outside_locks.clear();
-                    for (const auto& [w, b] : init_obj) {
-                        if (!in_win.count(b) && lit_sat(b, coord.best_model)) outside_locks.push_back(b);
-                    }
                     cur_win_k = 0;
                     for (int b : window) cur_win_k += !lit_sat(b, coord.best_model);
+                    if (cur_win_k > 0) refresh_outside_locks();
                     relaxed_once = true;
                     continue;
                 }
@@ -825,14 +828,10 @@ uint64_t run_windowed_lns_totalizer(
             for (int wb : window) {
                 if (!lit_sat(wb, coord.best_model)) ++new_f;
             }
-            if (slack_unlock > 0) {
-                // Re-sync outside locks with new incumbent so future cuts stay exact!
-                outside_locks.clear();
-                for (const auto& [w, b] : init_obj) {
-                    if (!in_win.count(b) && lit_sat(b, coord.best_model)) outside_locks.push_back(b);
-                }
-                slack_unlock = 0;
-            }
+            // An outside term may have become satisfied even without a retry.
+            // Lock it before comparing against the new incumbent.
+            if (new_f > 0) refresh_outside_locks();
+            slack_unlock = 0;
             cur_win_k = new_f;
         } else {
             break;  // Window optimum reached (UNSAT) or budget exhausted

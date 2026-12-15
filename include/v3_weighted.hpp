@@ -1829,30 +1829,33 @@ public:
             if (do_unlock_retry) continue;
 
             if (r == 10) {
-                if (coord.try_model(std::move(extracted_m))) {
-                    if (stats) {
-                        ++stats->improvements;
-                        stats->retry_improvements += slack_unlock_scaled > 0;
-                    }
-                    ++drops;
-                    on_improve();
-                    CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
+                if (!coord.try_model(std::move(extracted_m))) break;
+                if (stats) {
+                    ++stats->improvements;
+                    stats->retry_improvements += slack_unlock_scaled > 0;
                 }
+                ++drops;
+                on_improve();
+                CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
                 __uint128_t nw = 0;
                 for (const auto& [w, b] : win) {
                     if (!lit_sat(b, coord.best_model)) nw += static_cast<__uint128_t>(w);
                 }
-                if (slack_unlock_scaled > 0) {
+                if (nw > 0) {
+                    // Rebuild from the accepted model, including terms that were
+                    // violated when this window started. Failed locks need their
+                    // original weight even when they were added by this refresh.
                     outside_locks.clear();
                     for (size_t i = peeled_end; i < init_obj.size(); ++i) {
-                        int b = init_obj[i].second;
+                        const auto& [w, b] = init_obj[i];
                         if (!in_win.count(b) && s.fixed(b) == 0 && lit_sat(b, coord.best_model)) {
                             outside_locks.push_back(b);
+                            sat_w_map.try_emplace(b, w);
                         }
                     }
-                    slack_unlock_scaled = 0;
                 }
-                cur_win_cost = (nw < cur_win_cost) ? nw : (cur_win_cost - 1);
+                slack_unlock_scaled = 0;
+                cur_win_cost = nw;
             } else {
                 break;
             }

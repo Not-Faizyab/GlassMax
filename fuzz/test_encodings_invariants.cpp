@@ -396,6 +396,68 @@ void test_window_ends_when_witness_is_rejected() {
     std::printf("PASS test_window_ends_when_witness_is_rejected\n");
 }
 
+void test_window_relocks_newly_satisfied_terms() {
+    // More violated terms than either selector can fit. The first query
+    // keeps x true and satisfies every other soft clause. The next query
+    // forces x false, so the hard disjunction needs a different violation.
+    // With refreshed locks every such violation is forbidden.
+    constexpr int vars = 225;
+    for (bool weighted : {false, true}) {
+        glassmax::WCNF w;
+        w.orig_vars = vars;
+        std::vector<int> disjunction;
+        std::vector<std::pair<__uint128_t, int>> objective;
+        for (int v = 1; v <= vars; ++v) {
+            const uint64_t weight = weighted ? (v % 2 == 0 ? 20 : 10) : 1;
+            disjunction.push_back(v);
+            w.add_soft(weight, {-v});
+            objective.emplace_back(weight, v);
+        }
+        w.add_hard(disjunction);
+        CaDiCaL::Solver solver;
+        solver.declare_more_variables(vars);
+        load_hard_clauses(solver, w);
+        MockCoord coord(w);
+        const std::vector<int8_t> incumbent(vars + 1, 1);
+        assert(coord.try_model(incumbent));
+        const std::vector<int> hot{1};
+        int next_var = vars + 1;
+        uint64_t queries = 0;
+        unsigned extractions = 0;
+        struct DummyTerm : CaDiCaL::Terminator { bool terminate() override { return false; } };
+        auto make_term = [&](double) {
+            if (queries == 0) {
+                solver.assume(1);
+                for (int v = 2; v <= vars; ++v) solver.assume(-v);
+            }
+            return std::make_unique<DummyTerm>();
+        };
+        auto extract = [&](CaDiCaL::Solver& s) {
+            ++extractions;
+            return extract_solver_model(s, vars);
+        };
+        auto stop = [] { return false; };
+        auto on_improve = [] {};
+        uint64_t gains;
+        if (weighted) {
+            glassmax_v3::SingleWarmWeightedEngine engine;
+            gains = engine.run_heavy_window_lns(
+                solver, next_var, w, coord, objective, queries, 4000, 2.0, 42,
+                extract, blocker_clause_sat, stop, make_term, on_improve, nullptr, &hot);
+        } else {
+            gains = glassmax_v3::run_windowed_lns_totalizer(
+                solver, next_var, w, coord, objective, {}, queries, 4000, 2.0, 42,
+                extract, blocker_clause_sat, stop, make_term, on_improve, &hot);
+        }
+        assert(gains == 1 && coord.ub == (weighted ? 10 : 1));
+        assert(queries == 2 && extractions == 1);
+        // The original model is feasible after all temporary bounds expire.
+        for (int v = 1; v <= vars; ++v) solver.assume(v);
+        assert(solver.solve() == 10);
+    }
+    std::printf("PASS test_window_relocks_newly_satisfied_terms\n");
+}
+
 }  // namespace
 
 int main() {
@@ -404,6 +466,7 @@ int main() {
     test_lns_local_unsat_slack_invariants();
     test_expanded_window_bound();
     test_window_ends_when_witness_is_rejected();
+    test_window_relocks_newly_satisfied_terms();
     std::printf("ALL ENCODINGS INVARIANTS PASSED\n");
     return 0;
 }
