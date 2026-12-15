@@ -124,6 +124,111 @@ static bool check_nuwls_invariants(const glassmax_v3::NuWLSEngine& eng, const gl
 }
 
 int main() {
+    {
+        glassmax::WCNF wcnf;
+        wcnf.orig_vars = 3;
+        wcnf.add_hard({1, 2});
+        wcnf.add_soft(1, {-2, 3});
+        MockCoord coord(wcnf);
+        const std::vector<int8_t> model = {0, 1, 1, 1};
+        if (!coord.try_model(model)) return 1;
+
+        glassmax_v3::NuWLSEngine eng(wcnf, 1, [] { return false; });
+        eng.ensure_built();
+        if (!eng.seed_from_incumbent(model, coord.ub)) return 1;
+        eng.has_last_seen_ub = true;
+        eng.last_seen_ub = coord.ub;
+        eng.consec_no_imp_calls = 1;
+        glassmax_v3::NuWLSEngine::DiversificationStats stats;
+        eng.diversification_stats = &stats;
+        eng.search(coord, 0, 0.2, false);
+        eng.search(coord, 0, 0.2, false);
+        if (stats.restarts != 1 || stats.blocked_restarts != 1 ||
+            stats.later_calls != 2 || stats.restart_sampled != 3 ||
+            stats.productive_restarts != 0 || coord.best_model != model ||
+            !check_nuwls_invariants(eng, wcnf, "one_time_diversification")) {
+            std::fprintf(stderr, "DIFF: unexpected diversification diagnostics\n");
+            return 1;
+        }
+    }
+    {
+        glassmax::WCNF wcnf;
+        wcnf.orig_vars = 4;
+        wcnf.add_hard({1, 2});
+        wcnf.add_soft(5, {-1});
+        wcnf.add_soft(5, {-2});
+        wcnf.add_soft(5, {3});
+        wcnf.add_soft(5, {4});
+        wcnf.base_cost = 100;
+        for (bool enabled : {false, true}) {
+            MockCoord coord(wcnf);
+            if (!coord.try_model({0, 1, 0, 1, 1}) || coord.ub != 105) return 1;
+            glassmax_v3::NuWLSEngine eng(wcnf, 5, [] { return false; });
+            eng.ensure_built();
+            eng.import_fixed_lit(-3);
+            eng.import_fixed_lit(-4);
+            eng.rebuild_eval_keeping_weights();
+            if (eng.cur_cost != 110 || eng.unsat_h.empty() || !eng.good_vars.empty() ||
+                eng.should_increase_soft_weight(false, coord.ub) ||
+                !eng.should_increase_soft_weight(true, eng.cur_cost) ||
+                eng.should_increase_soft_weight(true, eng.cur_cost + 1)) return 1;
+            eng.has_last_seen_ub = true;
+            eng.last_seen_ub = coord.ub;
+            eng.use_soft_improvement_target = enabled;
+            glassmax_v3::NuWLSEngine::InitialSearchStats stats;
+            eng.search(coord, 1, 0.2, false, 0.0, 0.0, false, &stats);
+            if (stats.weight_update_opportunities != 1 || stats.weight_extra_updates != 1 ||
+                stats.soft_weight_updates != static_cast<uint64_t>(enabled) ||
+                (eng.s_mult > 1.0) != enabled ||
+                !check_nuwls_invariants(eng, wcnf, "strict_soft_weight_target")) {
+                std::fprintf(stderr, "DIFF: unexpected soft weight update (target=%d)\n", enabled);
+                return 1;
+            }
+        }
+    }
+    {
+        glassmax::WCNF wcnf;
+        wcnf.orig_vars = 4;
+        wcnf.add_hard({1, 2});
+        wcnf.add_soft(10, {-2, -3});
+        wcnf.add_soft(15, {4});
+        wcnf.base_cost = 5;
+        const std::vector<int8_t> incumbent = {0, 1, 1, 1, 0};
+        MockCoord coord(wcnf);
+        if (!coord.try_model(incumbent) || coord.ub != 30) return 1;
+
+        glassmax_v3::NuWLSEngine eng(wcnf, 5, [] { return false; });
+        eng.ensure_built();
+        eng.import_fixed_lit(1);
+        using Stats = glassmax_v3::NuWLSEngine::InitialSearchStats;
+        Stats stats;
+        eng.search(coord, 0, 0.2, false, 0.0, 0.0, true, &stats);
+        if (!stats.seeded || !stats.initially_feasible || stats.decimation_improved ||
+            eng.val != incumbent || eng.cur_cost != coord.ub || coord.best_model != incumbent ||
+            !check_nuwls_invariants(eng, wcnf, "seeded")) return 1;
+        eng.flip_var_exact(3);
+        eng.import_fixed_lit(4);
+        if (!check_nuwls_invariants(eng, wcnf, "seeded_after_flip_and_unit")) return 1;
+        if (!coord.try_model(eng.val)) return 1;
+        eng.search(coord, 0, 0.2, false, 0.0, 0.0, true);
+        if (eng.val != coord.best_model || eng.cur_cost != coord.ub) return 1;
+
+        glassmax_v3::NuWLSEngine incompatible(wcnf, 5, [] { return false; });
+        incompatible.ensure_built();
+        incompatible.import_fixed_lit(-1);
+        Stats fallback;
+        incompatible.search(coord, 0, 0.2, false, 0.0, 0.0, true, &fallback);
+        if (fallback.seeded || !fallback.seed_rejected || !incompatible.state_init ||
+            incompatible.val[1] != 0 || coord.best_model[1] != 1 ||
+            !check_nuwls_invariants(incompatible, wcnf, "seed_fallback")) return 1;
+
+        glassmax_v3::NuWLSEngine inconsistent(wcnf, 5, [] { return false; });
+        inconsistent.ensure_built();
+        if (inconsistent.seed_from_incumbent({0, 1}, coord.ub) ||
+            inconsistent.seed_from_incumbent({0, 2, 1, 1, 0}, coord.ub) ||
+            inconsistent.seed_from_incumbent({0, 0, 0, 1, 0}, 20) ||
+            inconsistent.seed_from_incumbent(incumbent, 29) || inconsistent.state_init) return 1;
+    }
     std::mt19937 rng(20271213U);
     for (int tc = 0; tc < 30; ++tc) {
         glassmax::WCNF wcnf;

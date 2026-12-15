@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -35,6 +36,7 @@ struct NuWLSEngine {
     size_t nh_raw = 0;
     size_t ns_raw = 0;
     bool is_weighted = false;
+    bool use_soft_improvement_target = false;
     enum class BuildState {
         UNBUILT = 0,
         BUILT,
@@ -92,6 +94,17 @@ struct NuWLSEngine {
     bool last_call_infeas_stall = false;
     bool did_decim_diversify = false;
     uint32_t consec_no_imp_calls = 0;
+
+    struct DiversificationStats {
+        uint64_t calls = 0, productive_calls = 0, later_calls = 0, later_productive_calls = 0;
+        uint64_t restarts = 0, productive_restarts = 0, blocked_restarts = 0;
+        uint64_t restart_recovered = 0, restart_syncs = 0;
+        uint64_t restart_changed = 0, restart_sampled = 0;
+        uint64_t incumbent_changed = 0, incumbent_sampled = 0, incumbent_pairs = 0;
+        uint64_t repeated_soft_samples = 0;
+        double later_seconds = 0.0, restart_seconds = 0.0, repair_seconds = 0.0;
+    };
+    DiversificationStats* diversification_stats = nullptr;
 
     // Best near-feasible assignment for SLS-to-CDCL micro-repair handoff
     bool has_near_feas = false;
@@ -741,9 +754,47 @@ struct NuWLSEngine {
         rebuild_eval_keeping_weights();
     }
 
+    struct InitialSearchStats {
+        bool seeded = false;
+        bool seed_rejected = false;
+        bool initially_feasible = false;
+        bool decimation_improved = false;
+        bool delayed_sync = false;
+        uint64_t feasible_flips = 0;
+        uint64_t weight_update_opportunities = 0;
+        uint64_t weight_extra_updates = 0;
+        uint64_t weight_skipped_updates = 0;
+        uint64_t soft_weight_updates = 0;
+        double soft_weight_refresh_seconds = 0.0;
+    };
+
+    bool should_increase_soft_weight(bool target_enabled, __uint128_t incumbent) const {
+        if (ns == 0) return false;
+        // cur_cost and the coordinator's incumbent both include the base cost
+        // in original weight units. Equality misses the strict target.
+        return target_enabled ? cur_cost >= incumbent : unsat_h.empty();
+    }
+
+    bool seed_from_incumbent(const std::vector<int8_t>& model, __uint128_t cost) {
+        if (!ready || state_init || model.size() <= static_cast<size_t>(n)) return false;
+        for (int v = 1; v <= n; ++v) {
+            const int8_t bit = model[v];
+            if ((bit != 0 && bit != 1) ||
+                (unit_fixed[v] != 0 && bit != (unit_fixed[v] > 0))) return false;
+            if ((v & 16383) == 0 && stopped()) return false;
+        }
+        std::copy_n(model.begin(), static_cast<size_t>(n) + 1, val.begin());
+        rebuild_eval_keeping_weights();
+        if (state_init && unsat_h.empty() && cur_cost == cost) return true;
+        // An interrupted or inconsistent rebuild must never be searched as initialized.
+        state_init = false;
+        return false;
+    }
+
     template <typename CoordT>
     uint64_t search(CoordT& coord, uint64_t max_flips, double safety_wall_sec, bool polish_only,
-                    double futility_sec = 0.0, double patience_sec = 0.0) {
+                    double futility_sec = 0.0, double patience_sec = 0.0,
+                    bool incumbent_first = false, InitialSearchStats* initial_stats = nullptr) {
         ensure_built();
         if (!ready || stopped()) return 0;
 
@@ -751,8 +802,55 @@ struct NuWLSEngine {
         auto elapsed_s = [&]() {
             return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         };
+        auto* diag = (!polish_only && nh > 0 && !is_weighted) ? diversification_stats : nullptr;
+        const bool later_call = state_init;
+        const bool can_diversify = !polish_only && consec_no_imp_calls >= 1 && !last_call_infeas_stall && nh > 0;
+        using AssignmentSample = std::array<int8_t, 256>;
+        // Evenly spaced variable IDs keep the diagnostic bounded on large formulas.
+        const int sample_size = std::min(n, 256);
+        auto sample_var = [&](int i) {
+            return 1 + static_cast<int>(static_cast<int64_t>(i) * n / sample_size);
+        };
+        auto sample_assignment = [&](const std::vector<int8_t>& model) {
+            AssignmentSample sample{};
+            for (int i = 0; i < sample_size; ++i) sample[i] = model[sample_var(i)];
+            return sample;
+        };
+        auto add_sample_distance = [&](const AssignmentSample& sample, const std::vector<int8_t>& model,
+                                       uint64_t& changed, uint64_t& sampled) {
+            for (int i = 0; i < sample_size; ++i) {
+                int v = sample_var(i);
+                if (unit_fixed[v] != 0) continue;
+                ++sampled;
+                changed += sample[i] != model[v];
+            }
+        };
+        auto sample_soft_violations = [&](const std::vector<int8_t>& model) {
+            std::array<uint64_t, 2> result{};
+            const uint32_t count = std::min(ns, 128U);
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t ci = static_cast<uint32_t>(static_cast<uint64_t>(i) * ns / count);
+                bool sat = false;
+                for (uint32_t j = s_cl_off[ci]; j < s_cl_off[ci + 1]; ++j) {
+                    int l = s_cl_lits[j];
+                    if ((l > 0) == (model[std::abs(l)] != 0)) { sat = true; break; }
+                }
+                if (!sat) result[i / 64] |= uint64_t{1} << (i % 64);
+            }
+            return result;
+        };
+        const bool sample_incumbent = diag && later_call && coord.has_model &&
+                                      coord.best_model.size() > static_cast<size_t>(n);
+        AssignmentSample incumbent_at_entry;
+        std::array<uint64_t, 2> soft_at_entry;
+        if (sample_incumbent) {
+            incumbent_at_entry = sample_assignment(coord.best_model);
+            soft_at_entry = sample_soft_violations(coord.best_model);
+        }
+        bool restarted = false;
+        bool watch_repair = false;
+        double restart_finished = 0.0;
         uint64_t flips_start = total_flips;
-        bool prev_infeas_stall = last_call_infeas_stall;
         last_call_infeas_stall = false;
         const __uint128_t NO_UB = glassmax::WCNF::MAX_TOTAL_COST + 1U;
         __uint128_t entry_ub = coord.has_model ? coord.ub : NO_UB;
@@ -765,15 +863,26 @@ struct NuWLSEngine {
         if (coord.has_model) record_elite(coord.ub, coord.best_model);
 
         bool need_sync_later = false;
+        bool seeded = false;
         if (!state_init) {
             if (!polish_only && nh > 0) {
-                decimation_fill(nullptr);
-                if (unsat_h.empty()) {
-                    if (coord.try_model(val)) record_elite(coord.ub, coord.best_model);
+                const bool try_seed = incumbent_first && coord.has_model;
+                seeded = try_seed && seed_from_incumbent(coord.best_model, coord.ub);
+                if (!seeded) {
+                    if (stopped()) return 0;
+                    decimation_fill(nullptr);
+                    if (!state_init || stopped()) return 0;
+                    if (unsat_h.empty() && coord.try_model(val)) {
+                        record_elite(coord.ub, coord.best_model);
+                        if (initial_stats) initial_stats->decimation_improved = true;
+                    }
+                    if (coord.has_model && static_cast<int>(coord.best_model.size()) > n &&
+                        (!unsat_h.empty() || cur_cost >= coord.ub)) need_sync_later = true;
                 }
-                if (coord.has_model && static_cast<int>(coord.best_model.size()) > n &&
-                    (!unsat_h.empty() || cur_cost >= coord.ub)) {
-                    need_sync_later = true;
+                if (initial_stats) {
+                    initial_stats->seeded = seeded;
+                    initial_stats->seed_rejected = try_seed && !seeded;
+                    initial_stats->initially_feasible = unsat_h.empty();
                 }
             } else if (coord.has_model && static_cast<int>(coord.best_model.size()) > n) {
                 val = coord.best_model;
@@ -783,13 +892,15 @@ struct NuWLSEngine {
             } else {
                 decimation_fill(nullptr);
             }
+            if (!state_init || stopped()) return 0;
             if (coord.has_model) { has_last_seen_ub = true; last_seen_ub = coord.ub; }
         } else if (coord.has_model && (!has_last_seen_ub || coord.ub < last_seen_ub)) {
             sync_model_delta(coord.best_model);
             has_last_seen_ub = true;
             last_seen_ub = coord.ub;
-        } else if (!polish_only && consec_no_imp_calls >= 1 && !prev_infeas_stall &&
-                   !did_decim_diversify && nh > 0) {
+        } else if (can_diversify && !did_decim_diversify) {
+            const auto before_restart = diag ? sample_assignment(val) : AssignmentSample{};
+            const double restart_started = diag ? elapsed_s() : 0.0;
             did_decim_diversify = true;
             std::fill(h_w.begin(), h_w.end(), 1.0);
             s_mult = is_weighted ? 0.0 : 1.0;
@@ -811,15 +922,26 @@ struct NuWLSEngine {
                 }
             }
             decimation_fill(keep_mask.empty() ? nullptr : &keep_mask);
+            if (diag && !stopped()) {
+                restarted = true;
+                ++diag->restarts;
+                restart_finished = elapsed_s();
+                diag->restart_seconds += restart_finished - restart_started;
+                add_sample_distance(before_restart, val, diag->restart_changed, diag->restart_sampled);
+                watch_repair = !unsat_h.empty();
+                if (!watch_repair) ++diag->restart_recovered;
+            }
             if (unsat_h.empty() && coord.try_model(val)) record_elite(coord.ub, coord.best_model);
             if (coord.has_model && static_cast<int>(coord.best_model.size()) > n &&
                 (!unsat_h.empty() || cur_cost >= coord.ub)) {
                 need_sync_later = true;
             }
             if (coord.has_model) { has_last_seen_ub = true; last_seen_ub = coord.ub; }
+        } else if (diag && can_diversify && did_decim_diversify) {
+            ++diag->blocked_restarts;
         }
 
-        if (unsat_h.empty() && coord.try_model(val)) {
+        if (!seeded && unsat_h.empty() && coord.try_model(val)) {
             record_elite(coord.ub, coord.best_model);
             has_last_seen_ub = true;
             last_seen_ub = coord.ub;
@@ -830,6 +952,7 @@ struct NuWLSEngine {
         const double rdprob = is_weighted ? 0.148 : 0.089;
         const double rwprob = is_weighted ? 0.492 : 0.091;
         const double s_ratio = is_weighted ? 1.00144 : 1.00003;
+        const bool use_soft_target = use_soft_improvement_target && !polish_only && !is_weighted;
 
         const bool batch_verify = (nh > 400000U);
         bool has_pending_best = false;
@@ -905,9 +1028,17 @@ struct NuWLSEngine {
                 if (need_sync_later && (best_in_call < entry_ub || dt_now >= sync_t)) {
                     need_sync_later = false;
                     if (best_in_call >= entry_ub && coord.has_model && static_cast<int>(coord.best_model.size()) > n) {
+                        if (restarted) {
+                            ++diag->restart_syncs;
+                            watch_repair = false;
+                        }
                         sync_model_delta(coord.best_model);
                         has_last_seen_ub = true;
                         last_seen_ub = coord.ub;
+                        if (initial_stats) {
+                            initial_stats->delayed_sync = true;
+                            initial_stats->feasible_flips += win_feas;
+                        }
                         win_flips = 0;
                         win_feas = 0;
                         h_boost = 1.0;
@@ -933,6 +1064,7 @@ struct NuWLSEngine {
                     } else if (fr >= 0.05) {
                         h_boost = std::max(1.0, h_boost * 0.75);
                     }
+                    if (initial_stats) initial_stats->feasible_flips += win_feas;
                     win_flips = 0;
                     win_feas = 0;
                 }
@@ -987,10 +1119,24 @@ struct NuWLSEngine {
                             sync_good(u);
                         }
                     }
-                    if (unsat_h.empty() && ns > 0) {
+                    const bool update_soft = should_increase_soft_weight(use_soft_target && coord.has_model, coord.ub);
+                    if (initial_stats && !is_weighted && !polish_only && coord.has_model && ns > 0) {
+                        ++initial_stats->weight_update_opportunities;
+                        const bool old_rule = unsat_h.empty();
+                        const bool target_rule = cur_cost >= coord.ub;
+                        if (target_rule && !old_rule) ++initial_stats->weight_extra_updates;
+                        if (!target_rule && old_rule) ++initial_stats->weight_skipped_updates;
+                    }
+                    if (update_soft) {
+                        const auto refresh_start = initial_stats ? std::chrono::steady_clock::now() : t0;
                         s_mult = s_ratio * (s_mult + 1.0);
                         for (int v : soft_vars) sync_good(v);
                         rescale_weights_if_needed();
+                        if (initial_stats) {
+                            ++initial_stats->soft_weight_updates;
+                            initial_stats->soft_weight_refresh_seconds += std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - refresh_start).count();
+                        }
                     }
                 } else if (!unsat_s.empty()) {
                     size_t lim = std::min<size_t>(256, unsat_s.size());
@@ -1197,6 +1343,11 @@ struct NuWLSEngine {
             ++steps_since_imp;
 
             if (unsat_h.empty()) {
+                if (watch_repair) {
+                    ++diag->restart_recovered;
+                    diag->repair_seconds += elapsed_s() - restart_finished;
+                    watch_repair = false;
+                }
                 if (!batch_verify) {
                     if (!coord.has_model || cur_cost < coord.ub) {
                         if (coord.try_model(val)) {
@@ -1221,6 +1372,23 @@ struct NuWLSEngine {
         }
 
         flush_pending();
+        if (diag) {
+            const bool improved = coord.has_model && coord.ub < entry_ub;
+            ++diag->calls;
+            diag->productive_calls += improved;
+            if (later_call) {
+                ++diag->later_calls;
+                diag->later_productive_calls += improved;
+                diag->later_seconds += elapsed_s();
+            }
+            if (restarted) diag->productive_restarts += improved;
+            if (improved && sample_incumbent && coord.best_model.size() > static_cast<size_t>(n)) {
+                ++diag->incumbent_pairs;
+                add_sample_distance(incumbent_at_entry, coord.best_model, diag->incumbent_changed, diag->incumbent_sampled);
+                diag->repeated_soft_samples += sample_soft_violations(coord.best_model) == soft_at_entry;
+            }
+        }
+        if (initial_stats) initial_stats->feasible_flips += win_feas;
         if (coord.has_model && best_in_call < entry_ub) consec_no_imp_calls = 0;
         else if (!polish_only) ++consec_no_imp_calls;
         return total_flips - flips_start;

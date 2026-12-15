@@ -86,6 +86,7 @@ static std::atomic<uint32_t> g_ram_tick{0};
 
 struct TelemetryStats {
     bool enabled = false;
+    glassmax_v3::NuWLSEngine::DiversificationStats diversification;
     double t_parse = 0.0;
     double t_prep = 0.0;
     double t_init_sat = 0.0;
@@ -127,6 +128,20 @@ struct TelemetryStats {
             static_cast<unsigned long long>(arm_imp[3]), static_cast<unsigned long long>(arm_calls[3]), arm_sec[3],
             static_cast<unsigned long long>(arm_imp[4]), static_cast<unsigned long long>(arm_calls[4]), arm_sec[4]);
         std::fflush(stderr);
+        const auto& d = diversification;
+        std::fprintf(stderr,
+            "c nuwls_diversification calls=%llu productive=%llu later=%llu later_productive=%llu "
+            "restarts=%llu restart_productive=%llu blocked=%llu recovered=%llu synced=%llu "
+            "restart_changed=%llu restart_sampled=%llu incumbent_changed=%llu incumbent_sampled=%llu "
+            "incumbent_pairs=%llu repeated_soft=%llu later_seconds=%.6f restart_seconds=%.6f repair_seconds=%.6f\n",
+            static_cast<unsigned long long>(d.calls), static_cast<unsigned long long>(d.productive_calls),
+            static_cast<unsigned long long>(d.later_calls), static_cast<unsigned long long>(d.later_productive_calls),
+            static_cast<unsigned long long>(d.restarts), static_cast<unsigned long long>(d.productive_restarts),
+            static_cast<unsigned long long>(d.blocked_restarts), static_cast<unsigned long long>(d.restart_recovered),
+            static_cast<unsigned long long>(d.restart_syncs), static_cast<unsigned long long>(d.restart_changed),
+            static_cast<unsigned long long>(d.restart_sampled), static_cast<unsigned long long>(d.incumbent_changed),
+            static_cast<unsigned long long>(d.incumbent_sampled), static_cast<unsigned long long>(d.incumbent_pairs),
+            static_cast<unsigned long long>(d.repeated_soft_samples), d.later_seconds, d.restart_seconds, d.repair_seconds);
     }
 };
 static TelemetryStats g_telemetry;
@@ -872,6 +887,8 @@ int main(int argc, char** argv) {
     bool use_exhaust = true;
     bool use_beaver = true;
     bool force_lsu = false;
+    bool nuwls_incumbent_first = false;
+    bool nuwls_soft_improvement_target = false;
     bool force_native_prop = false;
     bool force_dual_split = false;
     bool force_bnb = false;
@@ -937,6 +954,8 @@ int main(int argc, char** argv) {
             }
         } else if (std::strcmp(argv[i], "--trace") == 0) trace = true;
         else if (std::strcmp(argv[i], "--telemetry") == 0) g_telemetry.enabled = true;
+        else if (std::strcmp(argv[i], "--nuwls-incumbent-first") == 0) nuwls_incumbent_first = true;
+        else if (std::strcmp(argv[i], "--nuwls-soft-improvement-target") == 0) nuwls_soft_improvement_target = true;
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
             return 1;
@@ -1050,6 +1069,8 @@ int main(int argc, char** argv) {
         coord.audit_wcnf = audit_owner.get();
     }
     NuWLSEngine nuwls(wcnf, w_gcd, should_stop);
+    if (g_telemetry.enabled) nuwls.diversification_stats = &g_telemetry.diversification;
+    nuwls.use_soft_improvement_target = nuwls_soft_improvement_target;
 
     // 1. Pure MaxSAT (hard == 0): Persistent NuWLS seed + 64-bit Bitboard BnB
     if (wcnf.num_hard() == 0 && !force_lsu && !force_native_prop && !force_dual_split) {
@@ -1079,6 +1100,7 @@ int main(int argc, char** argv) {
         ~ActiveSolverGuard() { g_active_solver.store(nullptr, std::memory_order_relaxed); }
     } active_solver_guard;
 
+    const auto t_hard_load = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
     int dual_next_var = wcnf.orig_vars + 1;
     for (size_t i = 0; i < nh; ++i) {
         if ((i & 8191U) == 0 && should_stop()) {
@@ -1090,6 +1112,7 @@ int main(int argc, char** argv) {
         dual_solver.add(0);
     }
 
+    const auto t_soft_setup = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
     std::unordered_map<int, __uint128_t> active_w;
     const size_t max_active_keys = std::min<size_t>(ns_total, static_cast<size_t>(wcnf.orig_vars) * 2ULL + non_unit_softs);
     active_w.reserve(max_active_keys * 2ULL + 16ULL);
@@ -1150,6 +1173,7 @@ int main(int argc, char** argv) {
     });
 
     // Lightweight var -> init_obj incidence for relevance-neighbor Beaver & LNS (Rule 4!)
+    const auto t_incidence = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
     std::vector<std::vector<int>> var_to_obj;
     const size_t est_v2o_mb = ((static_cast<size_t>(std::max(0, wcnf.orig_vars)) * 32ULL) >> 20) + 16ULL;
     if (wcnf.orig_vars > 0 && wcnf.orig_vars <= 500000 && init_obj.size() <= 150000 &&
@@ -1175,6 +1199,7 @@ int main(int argc, char** argv) {
     }
 
     // Seed saved objective phases & top-weight VSIDS bias before INITSAT (read-only lookup_live_ilit!)
+    const auto t_phase_setup = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
     {
         std::vector<int> obj_lits;
         obj_lits.reserve(init_obj.size());
@@ -1317,6 +1342,13 @@ int main(int argc, char** argv) {
         CaDiCaL::GlassBox::disable_heavy_inproc(dual_solver);
     }
     g_telemetry.t_init_sat = elapsed_sec(t_init0);
+    if (g_telemetry.enabled) {
+        using Seconds = std::chrono::duration<double>;
+        std::fprintf(stderr, "c startup hard=%.6f soft_setup=%.6f incidence=%.6f phases=%.6f init_sat=%.6f\n",
+                     Seconds(t_soft_setup - t_hard_load).count(), Seconds(t_incidence - t_soft_setup).count(),
+                     Seconds(t_phase_setup - t_incidence).count(), Seconds(t_init0 - t_phase_setup).count(),
+                     g_telemetry.t_init_sat);
+    }
 
     // Restore CaDiCaL post-INITSAT settings (keep walk=0; leave heavy inprobe passes untouched for nh <= 2.5M)
     CaDiCaL::GlassBox::set_search_inproc(dual_solver, false, false, false, false, false);
@@ -1514,6 +1546,7 @@ int main(int argc, char** argv) {
     if (!force_lsu && !force_native_prop && coord.has_model && !coord.optimal_by_bounds()) {
         if (nuwls.eligible()) {
             if (trace) std::fprintf(stderr, "[t=%.3f] enter Stage 2 NuWLS\n", elapsed_sec(t_start));
+            const auto t_build = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
             nuwls.ensure_built();
             if (nuwls.build_state == NuWLSEngine::BuildState::REFUSED_BUDGET) {
                 ++g_telemetry.enc_refusals;
@@ -1521,7 +1554,30 @@ int main(int argc, char** argv) {
             for (int u : shared_u_units) nuwls.import_fixed_lit(u);
             uint64_t sprint_flips = (size_scale > 4.0) ? 2500000ULL : 10000000ULL;
             double sprint_wall = (size_scale > 4.0) ? 2.20 : 4.50;
-            nuwls.search(coord, sprint_flips, sprint_wall, false, 1.50, 1.20);
+            const auto t_sprint = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
+            const __uint128_t before_sprint = coord.ub;
+            glassmax_v3::NuWLSEngine::InitialSearchStats initial_stats;
+            const uint64_t flips = nuwls.search(coord, sprint_flips, sprint_wall, false, 1.50, 1.20,
+                                                nuwls_incumbent_first,
+                                                g_telemetry.enabled ? &initial_stats : nullptr);
+            if (g_telemetry.enabled) {
+                std::fprintf(stderr, "c nuwls_initial ready=%d hard=%u seeded=%d rejected=%d initially_feasible=%d "
+                             "decimation_improved=%d delayed_sync=%d build=%.6f sprint=%.6f "
+                             "flips=%llu feasible_flips=%llu before=%s after=%s "
+                             "weight_opportunities=%llu weight_extra=%llu weight_skipped=%llu weight_updates=%llu "
+                             "weight_refresh=%.6f\n",
+                             nuwls.ready, nuwls.nh, initial_stats.seeded, initial_stats.seed_rejected,
+                             initial_stats.initially_feasible, initial_stats.decimation_improved,
+                             initial_stats.delayed_sync, std::chrono::duration<double>(t_sprint - t_build).count(),
+                             elapsed_sec(t_sprint), static_cast<unsigned long long>(flips),
+                             static_cast<unsigned long long>(initial_stats.feasible_flips),
+                             glassmax::u128_to_str(before_sprint).c_str(), glassmax::u128_to_str(coord.ub).c_str(),
+                             static_cast<unsigned long long>(initial_stats.weight_update_opportunities),
+                             static_cast<unsigned long long>(initial_stats.weight_extra_updates),
+                             static_cast<unsigned long long>(initial_stats.weight_skipped_updates),
+                             static_cast<unsigned long long>(initial_stats.soft_weight_updates),
+                             initial_stats.soft_weight_refresh_seconds);
+            }
         } else if (ns_total > 0) {
             ++g_telemetry.enc_refusals;
         }
