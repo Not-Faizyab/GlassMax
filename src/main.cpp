@@ -942,6 +942,7 @@ int main(int argc, char** argv) {
     bool force_lsu = false;
     bool nuwls_incumbent_first = false;
     bool adjacent_slices = false;
+    auto restart = NuWLSEngine::Restart::Decimate;
     bool nuwls_soft_improvement_target = false;
     bool exact_window_unlock = false;
     bool force_native_prop = false;
@@ -1009,6 +1010,9 @@ int main(int argc, char** argv) {
             }
         } else if (std::strcmp(argv[i], "--trace") == 0) trace = true;
         else if (std::strcmp(argv[i], "--telemetry") == 0) g_telemetry.enabled = true;
+        else if (std::strcmp(argv[i], "--nuwls-reset") == 0) restart = NuWLSEngine::Restart::Reset;
+        else if (std::strcmp(argv[i], "--nuwls-restore") == 0) restart = NuWLSEngine::Restart::Restore;
+        else if (std::strcmp(argv[i], "--nuwls-continue") == 0) restart = NuWLSEngine::Restart::Continue;
         else if (std::strcmp(argv[i], "--nuwls-adjacent") == 0) adjacent_slices = true;
         else if (std::strcmp(argv[i], "--nuwls-incumbent-first") == 0) nuwls_incumbent_first = true;
         else if (std::strcmp(argv[i], "--nuwls-soft-improvement-target") == 0) nuwls_soft_improvement_target = true;
@@ -1127,6 +1131,9 @@ int main(int argc, char** argv) {
     }
     NuWLSEngine nuwls(wcnf, w_gcd, should_stop);
     if (g_telemetry.enabled) nuwls.diversification_stats = &g_telemetry.diversification;
+    if (!exact_track && !force_lsu && !force_native_prop && !force_bnb &&
+        !force_v3_cblsu && !force_v3_bmo_w && !force_dual_split)
+        nuwls.restart = restart;
     nuwls.use_soft_improvement_target = nuwls_soft_improvement_target;
 
     // 1. Pure MaxSAT (hard == 0): Persistent NuWLS seed + 64-bit Bitboard BnB

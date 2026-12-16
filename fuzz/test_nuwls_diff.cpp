@@ -123,7 +123,55 @@ static bool check_nuwls_invariants(const glassmax_v3::NuWLSEngine& eng, const gl
     return true;
 }
 
+static bool test_restart_modes() {
+    using Engine = glassmax_v3::NuWLSEngine;
+    using Mode = Engine::Restart;
+    glassmax::WCNF w;
+    w.orig_vars = 3;
+    w.base_cost = 11;
+    w.add_hard({1, 2});
+    w.add_soft(3, {-1, -3});
+    w.add_soft(3, {-2});
+    const std::vector<int8_t> best{0, 1, 0, 1};
+    for (auto mode : {Mode::Continue, Mode::Restore, Mode::Reset}) {
+        MockCoord coord(w);
+        if (!coord.try_model(best)) return false;
+        Engine eng(w, 3, [] { return false; });
+        eng.ensure_built();
+        eng.restart = mode;
+        if (!eng.seed_from_incumbent(best, coord.ub)) return false;
+        eng.flip_var_exact(2);
+        const auto walk = eng.val;
+        const auto ages = eng.last_flip;
+        const auto rng = eng.rng;
+        eng.h_w[0] = 4;
+        eng.s_mult = 7;
+        eng.rebuild_eval_keeping_weights();
+        eng.has_last_seen_ub = true;
+        eng.last_seen_ub = coord.ub;
+        eng.consec_no_imp_calls = 1;
+        eng.search(coord, 0, 1, false);
+        if (!eng.did_decim_diversify || !eng.state_init || eng.rng != rng ||
+            eng.val != (mode == Mode::Continue ? walk : best) || eng.last_flip != ages ||
+            eng.s_mult != (mode == Mode::Reset ? 1 : 7) ||
+            eng.h_w[0] != (mode == Mode::Reset ? 1 : 4) ||
+            coord.best_model != best || coord.ub != 14 ||
+            !check_nuwls_invariants(eng, w, "restart")) return false;
+        for (int i = 0; i < 24; ++i) {
+            eng.flip_var_exact(1 + eng.rng() % 3);
+            if (!check_nuwls_invariants(eng, w, "post_restart")) return false;
+        }
+        eng.import_fixed_lit(2);
+        if (eng.compatible_model(best)) return false;
+    }
+    return true;
+}
+
 int main() {
+    if (!test_restart_modes()) {
+        std::fprintf(stderr, "DIFF: restart modes failed\n");
+        return 1;
+    }
     {
         glassmax::WCNF wcnf;
         wcnf.orig_vars = 3;
