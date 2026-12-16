@@ -94,11 +94,13 @@ struct NuWLSEngine {
     bool last_call_infeas_stall = false;
     enum class Restart { Decimate, Continue, Restore, Reset };
     Restart restart = Restart::Decimate;
+    bool age_only = false;
     bool did_decim_diversify = false;
     uint32_t consec_no_imp_calls = 0;
 
     struct DiversificationStats {
         uint64_t pending = 0, redundant = 0;
+        uint64_t ties = 0, overrides = 0, evaluations = 0, occurrences = 0;
         uint64_t wall = 0, futile = 0, patience = 0, stalled = 0;
         uint64_t calls = 0, productive_calls = 0, later_calls = 0, later_productive_calls = 0;
         uint64_t restarts = 0, productive_restarts = 0, blocked_restarts = 0;
@@ -449,11 +451,28 @@ struct NuWLSEngine {
         }
     }
 
+    bool prefer_tied(int v, int current, bool& cached, double& best_sub) const {
+        const bool older = last_flip[v] < last_flip[current];
+        if (diversification_stats) ++diversification_stats->ties;
+        if (age_only && nh && !is_weighted) return older;
+        if (!cached) {
+            best_sub = compute_subscore(current);
+            cached = true;
+        }
+        const double sub = compute_subscore(v);
+        const bool better = sub > best_sub + 1e-12 || (std::abs(sub - best_sub) <= 1e-12 && older);
+        if (diversification_stats && better != older) ++diversification_stats->overrides;
+        if (better) best_sub = sub;
+        return better;
+    }
+
     // Exact on-demand 2-level hard+soft subscore (make2 - break2) for tie-breaking
     double compute_subscore(int v) const {
         uint32_t h_deg = (h_pos_off[v + 1] - h_pos_off[v]) + (h_neg_off[v + 1] - h_neg_off[v]);
         uint32_t s_deg = (s_pos_off[v + 1] - s_pos_off[v]) + (s_neg_off[v + 1] - s_neg_off[v]);
+        if (diversification_stats) ++diversification_stats->evaluations;
         if (h_deg + s_deg > 48U) return 0.0;
+        if (diversification_stats) diversification_stats->occurrences += h_deg + s_deg;
         double sub = 0.0;
         if (h_deg > 0) {
             if (val[v] == 1) {
@@ -1127,24 +1146,17 @@ struct NuWLSEngine {
                     double best_sc = -1e300;
                     double best_sub = -1e300;
                     bool has_best_sub = false;
-                    uint64_t best_age = std::numeric_limits<uint64_t>::max();
                     for (size_t i = 0; i < samp; ++i) {
                         int v = (psz <= bms_k) ? good_vars[i] : good_vars[rng() % psz];
                         double sc = tot_score(v);
                         if (sc > best_sc + 1e-12) {
                             flipvar = v;
                             best_sc = sc;
-                            best_age = last_flip[v];
                             has_best_sub = false;
                         } else if (std::abs(sc - best_sc) <= 1e-12) {
-                            if (!has_best_sub) { best_sub = compute_subscore(flipvar); has_best_sub = true; }
-                            double sub_v = compute_subscore(v);
-                            if (sub_v > best_sub + 1e-12 ||
-                                (std::abs(sub_v - best_sub) <= 1e-12 && last_flip[v] < best_age)) {
+                            if (prefer_tied(v, flipvar, has_best_sub, best_sub)) {
                                 flipvar = v;
                                 best_sc = sc;
-                                best_sub = sub_v;
-                                best_age = last_flip[v];
                             }
                         }
                     }
@@ -1256,7 +1268,6 @@ struct NuWLSEngine {
                     if (flipvar <= 0) {
                         double best_sc = -1e300, best_sub = -1e300;
                         bool has_sub = false;
-                        uint64_t best_age = std::numeric_limits<uint64_t>::max();
                         uint32_t l_samp = std::min<uint32_t>(len, 64U);
                         for (uint32_t k = 0; k < l_samp; ++k) {
                             uint32_t off = (len <= 64U) ? k : static_cast<uint32_t>(rng() % len);
@@ -1264,13 +1275,10 @@ struct NuWLSEngine {
                             if (unit_fixed[v] != 0) continue;
                             double sc = tot_score(v);
                             if (sc > best_sc + 1e-12) {
-                                flipvar = v; best_sc = sc; best_age = last_flip[v]; has_sub = false;
+                                flipvar = v; best_sc = sc; has_sub = false;
                             } else if (std::abs(sc - best_sc) <= 1e-12 && flipvar > 0) {
-                                if (!has_sub) { best_sub = compute_subscore(flipvar); has_sub = true; }
-                                double sv = compute_subscore(v);
-                                if (sv > best_sub + 1e-12 ||
-                                    (std::abs(sv - best_sub) <= 1e-12 && last_flip[v] < best_age)) {
-                                    flipvar = v; best_sc = sc; best_sub = sv; best_age = last_flip[v];
+                                if (prefer_tied(v, flipvar, has_sub, best_sub)) {
+                                    flipvar = v; best_sc = sc;
                                 }
                             }
                         }
@@ -1351,7 +1359,6 @@ struct NuWLSEngine {
                     if (flipvar <= 0) {
                         double best_sc = -1e300, best_sub = -1e300;
                         bool has_sub = false;
-                        uint64_t best_age = std::numeric_limits<uint64_t>::max();
                         uint32_t l_samp = std::min<uint32_t>(len, 64U);
                         for (uint32_t k = 0; k < l_samp; ++k) {
                             uint32_t off = (len <= 64U) ? k : static_cast<uint32_t>(rng() % len);
@@ -1359,13 +1366,10 @@ struct NuWLSEngine {
                             if (unit_fixed[v] != 0) continue;
                             double sc = tot_score(v);
                             if (sc > best_sc + 1e-12) {
-                                flipvar = v; best_sc = sc; best_age = last_flip[v]; has_sub = false;
+                                flipvar = v; best_sc = sc; has_sub = false;
                             } else if (std::abs(sc - best_sc) <= 1e-12 && flipvar > 0) {
-                                if (!has_sub) { best_sub = compute_subscore(flipvar); has_sub = true; }
-                                double sv = compute_subscore(v);
-                                if (sv > best_sub + 1e-12 ||
-                                    (std::abs(sv - best_sub) <= 1e-12 && last_flip[v] < best_age)) {
-                                    flipvar = v; best_sc = sc; best_sub = sv; best_age = last_flip[v];
+                                if (prefer_tied(v, flipvar, has_sub, best_sub)) {
+                                    flipvar = v; best_sc = sc;
                                 }
                             }
                         }

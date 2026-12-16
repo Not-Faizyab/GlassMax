@@ -153,6 +153,9 @@ struct TelemetryStats {
             static_cast<unsigned long long>(arm_imp[4]), static_cast<unsigned long long>(arm_calls[4]), arm_sec[4]);
         std::fflush(stderr);
         const auto& d = diversification;
+        std::fprintf(stderr, "c tie_cost ties=%llu overrides=%llu evaluations=%llu occurrences=%llu\n",
+                     static_cast<unsigned long long>(d.ties), static_cast<unsigned long long>(d.overrides),
+                     static_cast<unsigned long long>(d.evaluations), static_cast<unsigned long long>(d.occurrences));
         std::fprintf(stderr, "c search_cost pending=%llu redundant=%llu wall=%llu futile=%llu patience=%llu stalled=%llu\n",
                      static_cast<unsigned long long>(d.pending),
                      static_cast<unsigned long long>(d.redundant),
@@ -942,6 +945,7 @@ int main(int argc, char** argv) {
     bool force_lsu = false;
     bool nuwls_incumbent_first = false;
     bool adjacent_slices = false;
+    bool age_only = false;
     auto restart = NuWLSEngine::Restart::Decimate;
     bool nuwls_soft_improvement_target = false;
     bool exact_window_unlock = false;
@@ -1010,6 +1014,7 @@ int main(int argc, char** argv) {
             }
         } else if (std::strcmp(argv[i], "--trace") == 0) trace = true;
         else if (std::strcmp(argv[i], "--telemetry") == 0) g_telemetry.enabled = true;
+        else if (std::strcmp(argv[i], "--nuwls-age-only") == 0) age_only = true;
         else if (std::strcmp(argv[i], "--nuwls-reset") == 0) restart = NuWLSEngine::Restart::Reset;
         else if (std::strcmp(argv[i], "--nuwls-restore") == 0) restart = NuWLSEngine::Restart::Restore;
         else if (std::strcmp(argv[i], "--nuwls-continue") == 0) restart = NuWLSEngine::Restart::Continue;
@@ -1132,8 +1137,10 @@ int main(int argc, char** argv) {
     NuWLSEngine nuwls(wcnf, w_gcd, should_stop);
     if (g_telemetry.enabled) nuwls.diversification_stats = &g_telemetry.diversification;
     if (!exact_track && !force_lsu && !force_native_prop && !force_bnb &&
-        !force_v3_cblsu && !force_v3_bmo_w && !force_dual_split)
+        !force_v3_cblsu && !force_v3_bmo_w && !force_dual_split) {
         nuwls.restart = restart;
+        nuwls.age_only = age_only;
+    }
     nuwls.use_soft_improvement_target = nuwls_soft_improvement_target;
 
     // 1. Pure MaxSAT (hard == 0): Persistent NuWLS seed + 64-bit Bitboard BnB

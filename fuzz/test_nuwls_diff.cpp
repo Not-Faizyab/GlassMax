@@ -140,6 +140,15 @@ static bool test_restart_modes() {
         eng.ensure_built();
         eng.restart = mode;
         if (!eng.seed_from_incumbent(best, coord.ub)) return false;
+        bool cached = false;
+        double sub = 0;
+        eng.age_only = true;
+        if (eng.prefer_tied(1, 2, cached, sub)) return false;
+        eng.last_flip[2] = 1;
+        if (!eng.prefer_tied(1, 2, cached, sub) || cached) return false;
+        eng.age_only = false;
+        eng.prefer_tied(1, 2, cached, sub);
+        if (!cached || sub != std::max(eng.compute_subscore(1), eng.compute_subscore(2))) return false;
         eng.flip_var_exact(2);
         const auto walk = eng.val;
         const auto ages = eng.last_flip;
