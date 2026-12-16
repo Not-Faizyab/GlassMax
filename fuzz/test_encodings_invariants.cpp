@@ -491,6 +491,20 @@ static void test_heavy_context() {
 
 int main() {
     test_heavy_context();
+    {
+        const __uint128_t high = __uint128_t(1) << 72;
+        std::vector<std::pair<__uint128_t, int>> terms{{high,1},{high,-2},{8,3},{1,4},{1,-5}};
+        const auto original = terms;
+        glassmax_v3::TierOrder order;
+        order.alternate = true;
+        std::mt19937_64 rng(123);
+        glassmax_v3::order_weighted_targets(terms, rng, &order);
+        assert(terms == original);
+        glassmax_v3::order_weighted_targets(terms, rng, &order);
+        assert(terms[0] == original[1] && terms[1] == original[0] && terms[2] == original[2]);
+        assert(terms[3] == original[4] && terms[4] == original[3]);
+        assert(order.waves == 2 && order.tied_blocks == 4);
+    }
     test_nuwls_build_states_and_long_clauses();
     test_compact_gte_distinct_sums_and_high_u128_cap();
     test_lns_local_unsat_slack_invariants();

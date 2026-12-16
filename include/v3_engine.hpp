@@ -890,6 +890,36 @@ uint64_t run_windowed_lns_totalizer(
 //    - Adaptive exponential chunking (step = 1 -> 2 -> ... -> 512) with exact
 //      binary halving on UNSAT/UNKNOWN so 10k+ falsified softs collapse in <2s!
 // ============================================================================
+struct TierOrder {
+    uint64_t waves = 0;
+    uint64_t tied_blocks = 0;
+    bool alternate = false;
+};
+
+inline void order_weighted_targets(std::vector<std::pair<__uint128_t, int>>& target,
+                                   std::mt19937_64& rng, TierOrder* order) {
+    // Callers pass a filtered subsequence of the descending original objective.
+    const bool alternate = order && order->alternate;
+    if (!alternate) {
+        std::shuffle(target.begin(), target.end(), rng);
+        std::stable_sort(target.begin(), target.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first;
+        });
+    }
+    if (!order) return;
+    const bool reverse = alternate && order->waves % 2;
+    ++order->waves;
+    for (auto first = target.begin(); first != target.end();) {
+        auto last = first + 1;
+        while (last != target.end() && last->first == first->first) ++last;
+        if (last - first > 1) {
+            ++order->tied_blocks;
+            if (reverse) std::reverse(first, last);
+        }
+        first = last;
+    }
+}
+
 template <typename CoordT, typename ExtractFn, typename SatLitFn, typename StopFn,
           typename TermFactory, typename OnImproveFn>
 uint64_t run_ums_obv_bs(
@@ -906,7 +936,8 @@ uint64_t run_ums_obv_bs(
     SatLitFn&& lit_sat,
     StopFn&& stop_fn,
     TermFactory&& make_term,
-    OnImproveFn&& on_improve) {
+    OnImproveFn&& on_improve,
+    TierOrder* order = nullptr) {
 
     if (!coord.has_model || init_obj.empty() || coord.optimal_by_bounds()) return 0;
     auto t0 = std::chrono::steady_clock::now();
@@ -924,11 +955,7 @@ uint64_t run_ums_obv_bs(
         // Uniformly interleave satisfied & falsified softs so prefix locks anchor tight improving basins!
         std::shuffle(target.begin(), target.end(), rng);
     } else {
-        // Weighted: strict descending weight tiers, shuffled within each weight tier
-        std::shuffle(target.begin(), target.end(), rng);
-        std::stable_sort(target.begin(), target.end(), [](const auto& a, const auto& b) {
-            return a.first > b.first;
-        });
+        order_weighted_targets(target, rng, order);
     }
 
     std::vector<int8_t> cur_m = coord.best_model;

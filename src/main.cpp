@@ -99,6 +99,7 @@ struct TelemetryStats {
     uint64_t verify_feas = 0;
     uint64_t verify_imp = 0;
     glassmax_v3::MutationStats mutations;
+    glassmax_v3::TierOrder tiers;
     uint64_t enc_refusals = 0;
     uint64_t arm_calls[5] = {};
     uint64_t arm_imp[5] = {};
@@ -153,6 +154,9 @@ struct TelemetryStats {
             static_cast<unsigned long long>(arm_imp[3]), static_cast<unsigned long long>(arm_calls[3]), arm_sec[3],
             static_cast<unsigned long long>(arm_imp[4]), static_cast<unsigned long long>(arm_calls[4]), arm_sec[4]);
         std::fflush(stderr);
+        std::fprintf(stderr, "c tiers waves=%llu blocks=%llu\n",
+                     static_cast<unsigned long long>(tiers.waves),
+                     static_cast<unsigned long long>(tiers.tied_blocks));
         const auto& m = mutations;
         std::fprintf(stderr, "c mutation eligible=%llu queries=%llu locks=%llu sat=%llu unsat=%llu "
                      "unknown=%llu accepted=%llu fallback=%llu\n",
@@ -1023,6 +1027,7 @@ int main(int argc, char** argv) {
             }
         } else if (std::strcmp(argv[i], "--trace") == 0) trace = true;
         else if (std::strcmp(argv[i], "--telemetry") == 0) g_telemetry.enabled = true;
+        else if (std::strcmp(argv[i], "--alternate-tiers") == 0) g_telemetry.tiers.alternate = true;
         else if (std::strcmp(argv[i], "--protect-heavy") == 0) protect_heavy = true;
         else if (std::strcmp(argv[i], "--nuwls-age-only") == 0) age_only = true;
         else if (std::strcmp(argv[i], "--nuwls-reset") == 0) restart = NuWLSEngine::Restart::Reset;
@@ -3666,6 +3671,7 @@ int main(int argc, char** argv) {
     //   Slashes large UW & multi-tier W costs in < 2.5s with ZERO zombie clauses!
     // ========================================================================
     auto* mutation_stats = g_telemetry.enabled ? &g_telemetry.mutations : nullptr;
+    auto* tiers = (g_telemetry.enabled || g_telemetry.tiers.alternate) ? &g_telemetry.tiers : nullptr;
     size_t obv_wave_id = 0;
     if (!force_lsu && !force_native_prop && !should_stop() && coord.has_model && !coord.optimal_by_bounds()) {
         int obv_waves = all_init_unit ? 1 : 2;
@@ -3677,7 +3683,7 @@ int main(int argc, char** argv) {
             uint64_t drops = glassmax_v3::run_ums_obv_bs(
                 dual_solver, wcnf, coord, init_obj, all_init_unit,
                 sat_calls, obv_conf, obv_wall, 101ULL + static_cast<uint64_t>(obv_wave_id++) * 1009ULL,
-                extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {});
+                extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {}, tiers);
             if (drops > 0 && nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
                 nuwls.search(coord, 150000ULL, 0.25, true);
             }
@@ -4104,7 +4110,7 @@ int main(int argc, char** argv) {
                         sat_calls, conf_b, safety_w, static_cast<uint64_t>(obv_wave_id++) * 3571ULL,
                         extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
                             w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
-                        });
+                        }, tiers);
                     if (obv_d > 0) on_w_improve();
                 }
                 work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
@@ -4175,7 +4181,7 @@ int main(int argc, char** argv) {
                         sat_calls, std::min(conf_b, 8000), std::min(safety_w, 2.5), static_cast<uint64_t>(obv_wave_id++) * 7919ULL,
                         extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
                             w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
-                        });
+                        }, tiers);
                 }
                 if (win_d > 0) on_w_improve();
                 work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
