@@ -96,6 +96,8 @@ struct NuWLSEngine {
     uint32_t consec_no_imp_calls = 0;
 
     struct DiversificationStats {
+        uint64_t pending = 0, redundant = 0;
+        uint64_t wall = 0, futile = 0, patience = 0, stalled = 0;
         uint64_t calls = 0, productive_calls = 0, later_calls = 0, later_productive_calls = 0;
         uint64_t restarts = 0, productive_restarts = 0, blocked_restarts = 0;
         uint64_t restart_recovered = 0, restart_syncs = 0;
@@ -1014,7 +1016,10 @@ struct NuWLSEngine {
             if ((step & 1023ULL) == 0) {
                 double dt_now = elapsed_s();
                 if (has_pending_best && (dt_now - last_flush_t >= 1.0)) flush_pending();
-                if (stopped() || dt_now > safety_wall_sec) break;
+                if (stopped() || dt_now > safety_wall_sec) {
+                    if (diag) ++diag->wall;
+                    break;
+                }
 
                 __uint128_t cur_b = coord.has_model ? std::min(pending_best_cost, coord.ub) : pending_best_cost;
                 if (cur_b < best_in_call) {
@@ -1044,16 +1049,23 @@ struct NuWLSEngine {
                         h_boost = 1.0;
                     }
                 }
-                if (futility_sec > 0.0 && best_in_call >= entry_ub && dt_now >= futility_sec) break;
+                if (futility_sec > 0.0 && best_in_call >= entry_ub && dt_now >= futility_sec) {
+                    if (diag) ++diag->futile;
+                    break;
+                }
                 if (patience_sec > 0.0 && best_in_call < entry_ub) {
                     double pat = std::min(6.0, std::max(patience_sec, 0.50 * last_imp_t));
-                    if (dt_now - last_imp_t >= pat || steps_since_imp >= 4000000ULL) break;
+                    if (dt_now - last_imp_t >= pat || steps_since_imp >= 4000000ULL) {
+                        if (diag) ++diag->patience;
+                        break;
+                    }
                 }
                 if (!polish_only && nh > 0 && win_flips >= 125000ULL) {
                     double fr = static_cast<double>(win_feas) / static_cast<double>(win_flips);
                     if (fr < 0.01 && best_in_call >= entry_ub) {
                         if (h_boost >= 8.0 && dt_now >= 0.40) {
                             last_call_infeas_stall = true;
+                            if (diag) ++diag->stalled;
                             break;
                         }
                         if (s_mult > 0.25) {
@@ -1358,6 +1370,10 @@ struct NuWLSEngine {
                         }
                     }
                 } else if (!has_pending_best || cur_cost < pending_best_cost) {
+                    if (diag) {
+                        ++diag->pending;
+                        if (coord.has_model && cur_cost >= coord.ub) ++diag->redundant;
+                    }
                     pending_best_cost = cur_cost;
                     pending_best_model = val;
                     has_pending_best = true;

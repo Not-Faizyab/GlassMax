@@ -111,7 +111,30 @@ struct TelemetryStats {
         return glassmax::current_rss_mb();
     }
 
-    void dump() const {
+    enum class Phase { Startup, Initial, Dual, Second, Loop };
+    Phase phase = Phase::Startup;
+    std::chrono::steady_clock::time_point origin, phase_start;
+    double t_startup = 0, t_initial = 0;
+    uint64_t accepted[5] = {};
+
+    void enter(Phase next) {
+        if (!enabled) return;
+        const auto now = std::chrono::steady_clock::now();
+        double* durations[] = {&t_startup, &t_initial, &t_dual, &t_s2, &t_loop};
+        *durations[static_cast<unsigned>(phase)] += std::chrono::duration<double>(now - phase_start).count();
+        phase = next;
+        phase_start = now;
+    }
+
+    void dump() {
+        if (enabled) {
+            enter(phase);
+            std::fprintf(stderr, "c phases startup=%.6f initial=%.6f dual=%.6f second=%.6f loop=%.6f total=%.6f",
+                         t_startup, t_initial, t_dual, t_s2, t_loop, elapsed_sec(origin));
+            for (unsigned i = 0; i < 5; ++i)
+                std::fprintf(stderr, " accepted%u=%llu", i, static_cast<unsigned long long>(accepted[i]));
+            std::fputc('\n', stderr);
+        }
         if (!enabled) return;
         std::fprintf(stderr,
             "c telemetry parse=%.3f prep=%.3f init=%.3f dual=%.3f s2=%.3f loop=%.3f ver=%.3f "
@@ -130,6 +153,13 @@ struct TelemetryStats {
             static_cast<unsigned long long>(arm_imp[4]), static_cast<unsigned long long>(arm_calls[4]), arm_sec[4]);
         std::fflush(stderr);
         const auto& d = diversification;
+        std::fprintf(stderr, "c search_cost pending=%llu redundant=%llu wall=%llu futile=%llu patience=%llu stalled=%llu\n",
+                     static_cast<unsigned long long>(d.pending),
+                     static_cast<unsigned long long>(d.redundant),
+                     static_cast<unsigned long long>(d.wall),
+                     static_cast<unsigned long long>(d.futile),
+                     static_cast<unsigned long long>(d.patience),
+                     static_cast<unsigned long long>(d.stalled));
         std::fprintf(stderr,
             "c nuwls_diversification calls=%llu productive=%llu later=%llu later_productive=%llu "
             "restarts=%llu restart_productive=%llu blocked=%llu recovered=%llu synced=%llu "
@@ -512,7 +542,10 @@ struct Coordinator {
         if (out_feas) *out_feas = true;
         if (out_cost) *out_cost = cost;
         if (!has_model || cost < ub) {
-            if (g_telemetry.enabled) ++g_telemetry.verify_imp;
+            if (g_telemetry.enabled) {
+                ++g_telemetry.verify_imp;
+                ++g_telemetry.accepted[static_cast<unsigned>(g_telemetry.phase)];
+            }
             ub = cost;
             best_model = std::forward<Vec>(m);
             has_model = true;
@@ -900,6 +933,7 @@ static void solve_bitboard_bnb(const WCNF& wcnf, Coordinator& coord) {
 
 int main(int argc, char** argv) {
     auto t_start = std::chrono::steady_clock::now();
+    g_telemetry.origin = g_telemetry.phase_start = t_start;
     std::string wcnf_path;
     bool use_min = true;
     bool use_amo = true;
@@ -1563,6 +1597,7 @@ int main(int argc, char** argv) {
         return true;
     };
 
+    g_telemetry.enter(TelemetryStats::Phase::Initial);
     // Stage 2: Initial Sprint Persistent NuWLS (progress-gated: fast futility exit on stall, extend modestly while descending)
     if (!force_lsu && !force_native_prop && coord.has_model && !coord.optimal_by_bounds()) {
         if (nuwls.eligible()) {
@@ -2196,6 +2231,7 @@ int main(int argc, char** argv) {
         return drops;
     };
 
+    g_telemetry.enter(TelemetryStats::Phase::Dual);
     // Stage 3: Fast Sprint MRS-Beaver on WARM CLEAN dual_solver BEFORE OLL adds a single Totalizer!
     // (Zero solver copy overhead in 0-4s -> protects dev30 5s sprint AND keeps primal/dual isolated afterwards!)
     if (!force_lsu && !force_native_prop && coord.has_model && !coord.optimal_by_bounds()) {
@@ -3612,6 +3648,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    g_telemetry.enter(TelemetryStats::Phase::Second);
     // S2: Improvement-Extended NuWLS Runway + Connected Windowed LNS + Polosat
     if (!exact_track && !force_lsu && !force_native_prop && !should_stop() &&
         coord.has_model && !coord.optimal_by_bounds()) {
@@ -3680,6 +3717,7 @@ int main(int argc, char** argv) {
     const uint64_t upfront_tot_cap = all_init_unit
         ? std::clamp<uint64_t>(nh * 2ULL + 20000ULL, 30000ULL, 220000ULL)
         : std::clamp<uint64_t>(static_cast<uint64_t>(static_cast<double>(std::max<size_t>(nh, 10000)) * 0.35), 30000ULL, 180000ULL);
+    g_telemetry.enter(TelemetryStats::Phase::Loop);
     if (!exact_track && all_init_unit && coord.has_model && !coord.optimal_by_bounds()) {
         try_activate_warm_tot(upfront_tot_cap);
     }
