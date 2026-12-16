@@ -941,6 +941,7 @@ int main(int argc, char** argv) {
     bool use_beaver = true;
     bool force_lsu = false;
     bool nuwls_incumbent_first = false;
+    bool adjacent_slices = false;
     bool nuwls_soft_improvement_target = false;
     bool exact_window_unlock = false;
     bool force_native_prop = false;
@@ -1008,6 +1009,7 @@ int main(int argc, char** argv) {
             }
         } else if (std::strcmp(argv[i], "--trace") == 0) trace = true;
         else if (std::strcmp(argv[i], "--telemetry") == 0) g_telemetry.enabled = true;
+        else if (std::strcmp(argv[i], "--nuwls-adjacent") == 0) adjacent_slices = true;
         else if (std::strcmp(argv[i], "--nuwls-incumbent-first") == 0) nuwls_incumbent_first = true;
         else if (std::strcmp(argv[i], "--nuwls-soft-improvement-target") == 0) nuwls_soft_improvement_target = true;
         else if (std::strcmp(argv[i], "--exact-window-unlock") == 0) exact_window_unlock = true;
@@ -1598,6 +1600,29 @@ int main(int argc, char** argv) {
     };
 
     g_telemetry.enter(TelemetryStats::Phase::Initial);
+    const double log_obj = init_obj.empty() ? 0.0 : std::log2(static_cast<double>(init_obj.size()) + 1.0);
+    const double sls_cost_ratio = static_cast<double>(nh + init_obj.size()) / 2000000.0;
+
+    double s2_sls_wall = all_init_unit
+        ? std::clamp(log_obj * 0.55 + sls_cost_ratio * 0.40, 2.0, 5.5)
+        : std::clamp(log_obj * 1.10 + sls_cost_ratio * 0.60, 3.5, 14.0);
+    uint64_t s2_sls_flips = all_init_unit ? 15000000ULL : 30000000ULL;
+    double s2_sls_fut = std::clamp(0.35 * s2_sls_wall, 1.2, 3.5);
+    double s2_sls_pat = std::clamp(0.45 * s2_sls_wall, 1.5, 4.0);
+    // Both schedules use the same two calls and stopping rules. Charge the
+    // second slice once, leaving SAT repair in its original phase.
+    bool second_spent = false;
+    auto second_slice = [&]() {
+        const auto start = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
+        const auto before = coord.ub;
+        const auto flips = nuwls.search(coord, s2_sls_flips, s2_sls_wall, false, s2_sls_fut, s2_sls_pat);
+        second_spent = true;
+        if (g_telemetry.enabled)
+            std::fprintf(stderr, "c second_slice early=%d seconds=%.6f flips=%llu improved=%d\n",
+                         g_telemetry.phase == TelemetryStats::Phase::Initial, elapsed_sec(start),
+                         static_cast<unsigned long long>(flips), coord.ub < before);
+    };
+
     // Stage 2: Initial Sprint Persistent NuWLS (progress-gated: fast futility exit on stall, extend modestly while descending)
     if (!force_lsu && !force_native_prop && coord.has_model && !coord.optimal_by_bounds()) {
         if (nuwls.eligible()) {
@@ -1634,6 +1659,10 @@ int main(int argc, char** argv) {
                              static_cast<unsigned long long>(initial_stats.soft_weight_updates),
                              initial_stats.soft_weight_refresh_seconds);
             }
+            if (adjacent_slices && !exact_track && !force_bnb && !force_v3_cblsu &&
+                !force_v3_bmo_w && !force_dual_split && all_init_unit && !nuwls.is_weighted &&
+                nuwls.ready && nuwls.nh && !should_stop() && !coord.optimal_by_bounds())
+                second_slice();
         } else if (ns_total > 0) {
             ++g_telemetry.enc_refusals;
         }
@@ -3608,9 +3637,6 @@ int main(int argc, char** argv) {
         }
     };
 
-    const double log_obj = init_obj.empty() ? 0.0 : std::log2(static_cast<double>(init_obj.size()) + 1.0);
-    const double sls_cost_ratio = static_cast<double>(nh + init_obj.size()) / 2000000.0;
-
     // ========================================================================
     // Phase 0.5: Clause-Free Chunked UMS-OBV-BS (Nadel 2018 / Aperture)
     //   Slashes large UW & multi-tier W costs in < 2.5s with ZERO zombie clauses!
@@ -3652,15 +3678,9 @@ int main(int argc, char** argv) {
     // S2: Improvement-Extended NuWLS Runway + Connected Windowed LNS + Polosat
     if (!exact_track && !force_lsu && !force_native_prop && !should_stop() &&
         coord.has_model && !coord.optimal_by_bounds()) {
-        double s2_sls_wall = all_init_unit
-            ? std::clamp(log_obj * 0.55 + sls_cost_ratio * 0.40, 2.0, 5.5)
-            : std::clamp(log_obj * 1.10 + sls_cost_ratio * 0.60, 3.5, 14.0);
-        uint64_t s2_sls_flips = all_init_unit ? 15000000ULL : 30000000ULL;
-        double s2_sls_fut = std::clamp(0.35 * s2_sls_wall, 1.2, 3.5);
-        double s2_sls_pat = std::clamp(0.45 * s2_sls_wall, 1.5, 4.0);
         if (nuwls.eligible()) {
             export_units_to_nuwls();
-            nuwls.search(coord, s2_sls_flips, s2_sls_wall, false, s2_sls_fut, s2_sls_pat);
+            if (!second_spent) second_slice();
             if (nuwls.has_near_feas && !should_stop() && !coord.optimal_by_bounds()) {
                 __uint128_t ub_pre = coord.ub;
                 CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, nuwls.near_feas_model, wcnf.orig_vars);
