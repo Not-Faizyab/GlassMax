@@ -139,6 +139,15 @@ static bool test_restart_modes() {
         Engine eng(w, 3, [] { return false; });
         eng.ensure_built();
         eng.restart = mode;
+        const __uint128_t bound = __uint128_t(1) << 80;
+        if (!eng.admit_pending(bound, false, bound, bound)) return false;
+        eng.strict_batch = true;
+        if (eng.admit_pending(bound, false, bound, bound) ||
+            eng.admit_pending(bound + 1, false, bound, bound) ||
+            eng.admit_pending(bound - 1, true, bound - 2, bound) ||
+            eng.admit_pending(bound - 2, true, bound - 1, bound - 3) ||
+            !eng.admit_pending(bound - 3, true, bound - 2, bound) ||
+            !eng.admit_pending(bound, false, 0, ~__uint128_t(0))) return false;
         if (!eng.seed_from_incumbent(best, coord.ub)) return false;
         bool cached = false;
         double sub = 0;

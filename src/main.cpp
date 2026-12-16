@@ -958,6 +958,7 @@ int main(int argc, char** argv) {
     bool nuwls_incumbent_first = false;
     bool adjacent_slices = false;
     bool age_only = false;
+    bool strict_batch = false;
     bool protect_heavy = false;
     auto restart = NuWLSEngine::Restart::Decimate;
     bool nuwls_soft_improvement_target = false;
@@ -1029,6 +1030,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--telemetry") == 0) g_telemetry.enabled = true;
         else if (std::strcmp(argv[i], "--alternate-tiers") == 0) g_telemetry.tiers.alternate = true;
         else if (std::strcmp(argv[i], "--protect-heavy") == 0) protect_heavy = true;
+        else if (std::strcmp(argv[i], "--strict-batch") == 0) strict_batch = true;
         else if (std::strcmp(argv[i], "--nuwls-age-only") == 0) age_only = true;
         else if (std::strcmp(argv[i], "--nuwls-reset") == 0) restart = NuWLSEngine::Restart::Reset;
         else if (std::strcmp(argv[i], "--nuwls-restore") == 0) restart = NuWLSEngine::Restart::Restore;
@@ -1155,6 +1157,7 @@ int main(int argc, char** argv) {
         !force_v3_cblsu && !force_v3_bmo_w && !force_dual_split) {
         nuwls.restart = restart;
         nuwls.age_only = age_only;
+        nuwls.strict_batch = strict_batch;
     }
     nuwls.use_soft_improvement_target = nuwls_soft_improvement_target;
 

@@ -95,6 +95,7 @@ struct NuWLSEngine {
     enum class Restart { Decimate, Continue, Restore, Reset };
     Restart restart = Restart::Decimate;
     bool age_only = false;
+    bool strict_batch = false;
     bool did_decim_diversify = false;
     uint32_t consec_no_imp_calls = 0;
 
@@ -799,6 +800,12 @@ struct NuWLSEngine {
         return target_enabled ? cur_cost >= incumbent : unsat_h.empty();
     }
 
+    bool admit_pending(__uint128_t cost, bool pending, __uint128_t pending_cost,
+                       __uint128_t verified_limit) const {
+        if (pending && cost >= pending_cost) return false;
+        return !strict_batch || cost < verified_limit;
+    }
+
     bool compatible_model(const std::vector<int8_t>& model) const {
         if (!ready || model.size() <= static_cast<size_t>(n)) return false;
         for (int v = 1; v <= n; ++v) {
@@ -1022,7 +1029,8 @@ struct NuWLSEngine {
                 has_last_seen_ub = true;
                 last_seen_ub = coord.ub;
             }
-            if (coord.has_model && coord.ub < pending_best_cost) pending_best_cost = coord.ub;
+            // A rejected proposal must not become the reference for the next batch.
+            pending_best_cost = coord.has_model ? coord.ub : NO_UB;
         };
 
         auto rescale_weights_if_needed = [&]() {
@@ -1405,7 +1413,8 @@ struct NuWLSEngine {
                             steps_since_imp = 0;
                         }
                     }
-                } else if (!has_pending_best || cur_cost < pending_best_cost) {
+                } else if (admit_pending(cur_cost, has_pending_best, pending_best_cost,
+                                         coord.has_model ? coord.ub : NO_UB)) {
                     if (diag) {
                         ++diag->pending;
                         if (coord.has_model && cur_cost >= coord.ub) ++diag->redundant;
