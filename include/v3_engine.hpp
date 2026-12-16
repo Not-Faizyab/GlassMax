@@ -211,6 +211,25 @@ inline void add_released_lock_bound(CaDiCaL::Solver& solver, const LazyTotalizer
 //    - Pass B: Conflict-guided soft-locking using solver.failed() to crack
 //              tight hard-clause local optima on both UW and W formulas!
 // ============================================================================
+struct MutationStats {
+    uint64_t eligible = 0, queries = 0, locks = 0, accepted = 0;
+    uint64_t sat = 0, unsat = 0, unknown = 0, fallback = 0;
+};
+
+// init_obj is unique by blocker and sorted by descending original weight.
+// Recheck satisfaction on the working model, including newly satisfied terms.
+template <typename SatLitFn, typename StopFn>
+void collect_heavy_context(const std::vector<std::pair<__uint128_t, int>>& objectives,
+                           __uint128_t target_weight, const std::vector<int8_t>& model,
+                           SatLitFn&& satisfied, std::vector<int>& locks, StopFn&& stop) {
+    size_t scanned = 0;
+    for (const auto& [weight, blocker] : objectives) {
+        if ((scanned++ & 1023U) == 0 && stop()) break;
+        if (weight <= target_weight || locks.size() >= 2048) break;
+        if (satisfied(blocker, model)) locks.push_back(blocker);
+    }
+}
+
 template <typename CoordT, typename ExtractFn, typename SatLitFn, typename StopFn,
           typename TermFactory, typename OnImproveFn>
 uint64_t run_warm_polosat(
@@ -232,7 +251,9 @@ uint64_t run_warm_polosat(
     TermFactory&& make_term,
     OnImproveFn&& on_improve,
     bool* out_proven_opt = nullptr,
-    bool allow_locked_pass_b = true) {
+    bool allow_locked_pass_b = true,
+    bool protect_heavy = false,
+    MutationStats* stats = nullptr) {
 
     if (!coord.has_model || init_obj.empty() || coord.optimal_by_bounds()) return 0;
     auto t0 = std::chrono::steady_clock::now();
@@ -307,16 +328,27 @@ uint64_t run_warm_polosat(
         double rem = safety_wall - elapsed_s(t0);
         if (rem <= 0.02) break;
 
-        // Polosat-OBV (Nadel 2020): on Weighted formulas, run a fast context-query first
-        // (assumes heavier satisfied prefix of cur_m alongside -b so flipping -b can't wreck heavy softs!)
+        // Restrict only the contextual attempt. Keep the bare mutation available.
         if (!all_init_unit && !level0_bound_active && i > 0 && budget_left() > 12) {
+            if (stats) ++stats->eligible;
             std::vector<int> ctx_locks;
             ctx_locks.reserve(std::min<size_t>(i, 2048));
-            for (size_t p = 0; p < i && ctx_locks.size() < 2048; ++p) {
-                int pb = falsified[p];
-                if (pb != b && lit_sat(pb, cur_m)) ctx_locks.push_back(pb);
+            if (protect_heavy) {
+                collect_heavy_context(init_obj, init_w_map.at(b), cur_m, lit_sat, ctx_locks,
+                                      [&] { return stop_fn() || elapsed_s(t0) >= safety_wall; });
+            } else {
+                for (size_t p = 0; p < i && ctx_locks.size() < 2048; ++p) {
+                    int pb = falsified[p];
+                    if (pb != b && lit_sat(pb, cur_m)) ctx_locks.push_back(pb);
+                }
             }
+            rem = safety_wall - elapsed_s(t0);
+            if (rem <= 0.02 || stop_fn()) break;
             if (!ctx_locks.empty()) {
+                if (stats) {
+                    ++stats->queries;
+                    stats->locks += ctx_locks.size();
+                }
                 auto tctx = make_term(rem);
                 solver.connect_terminator(tctx.get());
                 solver.assume(-b);
@@ -326,9 +358,15 @@ uint64_t run_warm_polosat(
                 solver.limit("conflicts", -1);
                 solver.disconnect_terminator();
                 ++sat_calls;
+                if (stats) {
+                    if (rc == 10) ++stats->sat;
+                    else if (rc == 20) ++stats->unsat;
+                    else ++stats->unknown;
+                }
                 if (rc == 10) {
                     auto mc = extract_model(solver);
                     if (coord.try_model(std::move(mc))) {
+                        if (stats) ++stats->accepted;
                         ++drops;
                         on_improve();
                         if (coord.optimal_by_bounds() || stop_fn()) break;
@@ -338,6 +376,9 @@ uint64_t run_warm_polosat(
                         continue;
                     }
                 }
+                rem = safety_wall - elapsed_s(t0);
+                if (rem <= 0.02 || stop_fn() || budget_left() <= 0) break;
+                if (stats) ++stats->fallback;
             }
         }
 

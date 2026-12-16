@@ -98,6 +98,7 @@ struct TelemetryStats {
     uint64_t verify_calls = 0;
     uint64_t verify_feas = 0;
     uint64_t verify_imp = 0;
+    glassmax_v3::MutationStats mutations;
     uint64_t enc_refusals = 0;
     uint64_t arm_calls[5] = {};
     uint64_t arm_imp[5] = {};
@@ -152,6 +153,13 @@ struct TelemetryStats {
             static_cast<unsigned long long>(arm_imp[3]), static_cast<unsigned long long>(arm_calls[3]), arm_sec[3],
             static_cast<unsigned long long>(arm_imp[4]), static_cast<unsigned long long>(arm_calls[4]), arm_sec[4]);
         std::fflush(stderr);
+        const auto& m = mutations;
+        std::fprintf(stderr, "c mutation eligible=%llu queries=%llu locks=%llu sat=%llu unsat=%llu "
+                     "unknown=%llu accepted=%llu fallback=%llu\n",
+                     static_cast<unsigned long long>(m.eligible), static_cast<unsigned long long>(m.queries),
+                     static_cast<unsigned long long>(m.locks), static_cast<unsigned long long>(m.sat),
+                     static_cast<unsigned long long>(m.unsat), static_cast<unsigned long long>(m.unknown),
+                     static_cast<unsigned long long>(m.accepted), static_cast<unsigned long long>(m.fallback));
         const auto& d = diversification;
         std::fprintf(stderr, "c tie_cost ties=%llu overrides=%llu evaluations=%llu occurrences=%llu\n",
                      static_cast<unsigned long long>(d.ties), static_cast<unsigned long long>(d.overrides),
@@ -946,6 +954,7 @@ int main(int argc, char** argv) {
     bool nuwls_incumbent_first = false;
     bool adjacent_slices = false;
     bool age_only = false;
+    bool protect_heavy = false;
     auto restart = NuWLSEngine::Restart::Decimate;
     bool nuwls_soft_improvement_target = false;
     bool exact_window_unlock = false;
@@ -1014,6 +1023,7 @@ int main(int argc, char** argv) {
             }
         } else if (std::strcmp(argv[i], "--trace") == 0) trace = true;
         else if (std::strcmp(argv[i], "--telemetry") == 0) g_telemetry.enabled = true;
+        else if (std::strcmp(argv[i], "--protect-heavy") == 0) protect_heavy = true;
         else if (std::strcmp(argv[i], "--nuwls-age-only") == 0) age_only = true;
         else if (std::strcmp(argv[i], "--nuwls-reset") == 0) restart = NuWLSEngine::Restart::Reset;
         else if (std::strcmp(argv[i], "--nuwls-restore") == 0) restart = NuWLSEngine::Restart::Restore;
@@ -3655,6 +3665,7 @@ int main(int argc, char** argv) {
     // Phase 0.5: Clause-Free Chunked UMS-OBV-BS (Nadel 2018 / Aperture)
     //   Slashes large UW & multi-tier W costs in < 2.5s with ZERO zombie clauses!
     // ========================================================================
+    auto* mutation_stats = g_telemetry.enabled ? &g_telemetry.mutations : nullptr;
     size_t obv_wave_id = 0;
     if (!force_lsu && !force_native_prop && !should_stop() && coord.has_model && !coord.optimal_by_bounds()) {
         int obv_waves = all_init_unit ? 1 : 2;
@@ -3741,7 +3752,8 @@ int main(int argc, char** argv) {
             glassmax_v3::run_warm_polosat(
                 dual_solver, wcnf, coord, init_obj, init_w_map, all_init_unit, false,
                 polosat_cursor, sat_calls, 4500, 1.20, 17ULL,
-                extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {});
+                extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {},
+                nullptr, true, protect_heavy, mutation_stats);
         }
     }
 
@@ -4105,7 +4117,8 @@ int main(int argc, char** argv) {
                 glassmax_v3::run_warm_polosat(
                     dual_solver, wcnf, coord, init_obj, init_w_map, false, exact_bound_live,
                     polosat_cursor, sat_calls, conf_b, safety_w, static_cast<uint64_t>(w_epoch) * 4099ULL,
-                    extract_cb, lit_sat_cb, stop_cb, make_wall_term, on_w_improve, &ps_opt);
+                    extract_cb, lit_sat_cb, stop_cb, make_wall_term, on_w_improve, &ps_opt,
+                    true, protect_heavy, mutation_stats);
                 if (ps_opt || coord.optimal_by_bounds()) {
                     coord.claim_optimum("v3_w_polosat_opt", true, format_stats("v3_w_polosat").c_str());
                 }

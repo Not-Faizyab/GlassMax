@@ -460,7 +460,37 @@ void test_window_relocks_newly_satisfied_terms() {
 
 }  // namespace
 
+static void test_heavy_context() {
+    const std::vector<std::pair<__uint128_t, int>> terms{{100,-1},{80,-2},{30,-3},{10,-4}};
+    auto sat = [](int b, const auto& model) { return model[-b] != 0; };
+    std::vector<int8_t> model{0,1,1,0,0};
+    std::vector<int> locks;
+    glassmax_v3::collect_heavy_context(terms, 30, model, sat, locks, [] {return false;});
+    assert((locks == std::vector<int>{-1, -2}));
+    for (bool clash : {false, true}) {
+        CaDiCaL::Solver solver;
+        solver.declare_more_variables(4);
+        solver.add(-3);
+        solver.add(clash ? -1 : -4);
+        solver.add(0);
+        unsigned feasible = 0;
+        for (int bits = 0; bits < 16; ++bits) {
+            for (int v = 1; v <= 4; ++v) model[v] = (bits >> (v-1)) & 1;
+            if (!model[3] || model[clash ? 1 : 4]) continue;
+            if (std::all_of(locks.begin(), locks.end(), [&](int b){return sat(b, model);}))
+                ++feasible;
+        }
+        solver.assume(3);
+        for (int b : locks) solver.assume(-b);
+        assert(solver.solve() == (feasible ? 10 : 20));
+        assert(feasible == (clash ? 0u : 1u));
+        solver.assume(3);
+        assert(solver.solve() == 10);
+    }
+}
+
 int main() {
+    test_heavy_context();
     test_nuwls_build_states_and_long_clauses();
     test_compact_gte_distinct_sums_and_high_u128_cap();
     test_lns_local_unsat_slack_invariants();
