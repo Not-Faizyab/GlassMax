@@ -123,9 +123,8 @@ static bool check_nuwls_invariants(const glassmax_v3::NuWLSEngine& eng, const gl
     return true;
 }
 
-static bool test_restart_modes() {
+static bool test_tie_and_fixed_unit() {
     using Engine = glassmax_v3::NuWLSEngine;
-    using Mode = Engine::Restart;
     glassmax::WCNF w;
     w.orig_vars = 3;
     w.base_cost = 11;
@@ -133,63 +132,23 @@ static bool test_restart_modes() {
     w.add_soft(3, {-1, -3});
     w.add_soft(3, {-2});
     const std::vector<int8_t> best{0, 1, 0, 1};
-    for (auto mode : {Mode::Continue, Mode::Restore, Mode::Reset}) {
-        MockCoord coord(w);
-        if (!coord.try_model(best)) return false;
-        Engine eng(w, 3, [] { return false; });
-        eng.ensure_built();
-        eng.restart = mode;
-        const __uint128_t bound = __uint128_t(1) << 80;
-        if (!eng.admit_pending(bound, false, bound, bound)) return false;
-        eng.strict_batch = true;
-        if (eng.admit_pending(bound, false, bound, bound) ||
-            eng.admit_pending(bound + 1, false, bound, bound) ||
-            eng.admit_pending(bound - 1, true, bound - 2, bound) ||
-            eng.admit_pending(bound - 2, true, bound - 1, bound - 3) ||
-            !eng.admit_pending(bound - 3, true, bound - 2, bound) ||
-            !eng.admit_pending(bound, false, 0, ~__uint128_t(0))) return false;
-        if (!eng.seed_from_incumbent(best, coord.ub)) return false;
-        bool cached = false;
-        double sub = 0;
-        eng.age_only = true;
-        if (eng.prefer_tied(1, 2, cached, sub)) return false;
-        eng.last_flip[2] = 1;
-        if (!eng.prefer_tied(1, 2, cached, sub) || cached) return false;
-        eng.age_only = false;
-        eng.prefer_tied(1, 2, cached, sub);
-        if (!cached || sub != std::max(eng.compute_subscore(1), eng.compute_subscore(2))) return false;
-        eng.flip_var_exact(2);
-        const auto walk = eng.val;
-        const auto ages = eng.last_flip;
-        const auto rng = eng.rng;
-        eng.h_w[0] = 4;
-        eng.s_mult = 7;
-        eng.rebuild_eval_keeping_weights();
-        eng.has_last_seen_ub = true;
-        eng.last_seen_ub = coord.ub;
-        eng.consec_no_imp_calls = 1;
-        eng.search(coord, 0, 1, false);
-        if (!eng.did_decim_diversify || !eng.state_init || eng.rng != rng ||
-            eng.val != (mode == Mode::Continue ? walk : best) || eng.last_flip != ages ||
-            eng.s_mult != (mode == Mode::Reset ? 1 : 7) ||
-            eng.h_w[0] != (mode == Mode::Reset ? 1 : 4) ||
-            coord.best_model != best || coord.ub != 14 ||
-            !check_nuwls_invariants(eng, w, "restart")) return false;
-        for (int i = 0; i < 24; ++i) {
-            eng.flip_var_exact(1 + eng.rng() % 3);
-            if (!check_nuwls_invariants(eng, w, "post_restart")) return false;
-        }
-        eng.import_fixed_lit(2);
-        if (eng.compatible_model(best)) return false;
-    }
+    MockCoord coord(w);
+    if (!coord.try_model(best)) return false;
+    Engine eng(w, 3, [] { return false; });
+    eng.ensure_built();
+    if (!eng.seed_from_incumbent(best, coord.ub)) return false;
+    bool cached = false;
+    double sub = 0;
+    eng.last_flip[2] = 1;
+    eng.prefer_tied(1, 2, cached, sub);
+    if (!cached || sub != std::max(eng.compute_subscore(1), eng.compute_subscore(2))) return false;
+    eng.import_fixed_lit(2);
+    if (eng.compatible_model(best)) return false;
     return true;
 }
 
 int main() {
-    if (!test_restart_modes()) {
-        std::fprintf(stderr, "DIFF: restart modes failed\n");
-        return 1;
-    }
+    if (!test_tie_and_fixed_unit()) return 1;
     {
         glassmax::WCNF wcnf;
         wcnf.orig_vars = 3;
@@ -226,7 +185,7 @@ int main() {
         wcnf.add_soft(5, {3});
         wcnf.add_soft(5, {4});
         wcnf.base_cost = 100;
-        for (bool enabled : {false, true}) {
+        {
             MockCoord coord(wcnf);
             if (!coord.try_model({0, 1, 0, 1, 1}) || coord.ub != 105) return 1;
             glassmax_v3::NuWLSEngine eng(wcnf, 5, [] { return false; });
@@ -234,20 +193,15 @@ int main() {
             eng.import_fixed_lit(-3);
             eng.import_fixed_lit(-4);
             eng.rebuild_eval_keeping_weights();
-            if (eng.cur_cost != 110 || eng.unsat_h.empty() || !eng.good_vars.empty() ||
-                eng.should_increase_soft_weight(false, coord.ub) ||
-                !eng.should_increase_soft_weight(true, eng.cur_cost) ||
-                eng.should_increase_soft_weight(true, eng.cur_cost + 1)) return 1;
+            if (eng.cur_cost != 110 || eng.unsat_h.empty() || !eng.good_vars.empty()) return 1;
             eng.has_last_seen_ub = true;
             eng.last_seen_ub = coord.ub;
-            eng.use_soft_improvement_target = enabled;
             glassmax_v3::NuWLSEngine::InitialSearchStats stats;
             eng.search(coord, 1, 0.2, false, 0.0, 0.0, false, &stats);
             if (stats.weight_update_opportunities != 1 || stats.weight_extra_updates != 1 ||
-                stats.soft_weight_updates != static_cast<uint64_t>(enabled) ||
-                (eng.s_mult > 1.0) != enabled ||
-                !check_nuwls_invariants(eng, wcnf, "strict_soft_weight_target")) {
-                std::fprintf(stderr, "DIFF: unexpected soft weight update (target=%d)\n", enabled);
+                stats.soft_weight_updates != 0 || eng.s_mult > 1.0 ||
+                !check_nuwls_invariants(eng, wcnf, "hard_infeasible_soft_weight")) {
+                std::fprintf(stderr, "DIFF: unexpected soft weight update\n");
                 return 1;
             }
         }

@@ -27,7 +27,6 @@
 #include "v3_engine.hpp"
 #include "v3_weighted.hpp"
 #include "v3_prep.hpp"
-#include "v42_repair.hpp"
 #include "v3_nuwls.hpp"
 #include "v3_oll_prop.hpp"
 #include "wcnf.hpp"
@@ -195,7 +194,7 @@ struct TelemetryStats {
                 "c lns_%s windows=%llu definition_clauses=%llu queries=%llu unsat=%llu unknown=%llu "
                 "unsat_with_locks=%llu failed_lock_queries=%llu failed_locks_sampled=%llu small_cost=%llu "
                 "incompatible_gcd=%llu with_retry_budget=%llu retried=%llu unlocked=%llu "
-                "improvements=%llu retry_improvements=%llu exact_retries=%llu exact_improvements=%llu\n",
+                "improvements=%llu retry_improvements=%llu\n",
                 kind, static_cast<unsigned long long>(w.windows), static_cast<unsigned long long>(w.definition_clauses),
                 static_cast<unsigned long long>(w.queries), static_cast<unsigned long long>(w.unsat),
                 static_cast<unsigned long long>(w.unknown), static_cast<unsigned long long>(w.unsat_with_locks),
@@ -203,8 +202,7 @@ struct TelemetryStats {
                 static_cast<unsigned long long>(w.failed_below_cost_cutoff), static_cast<unsigned long long>(w.failed_incompatible_gcd),
                 static_cast<unsigned long long>(w.with_retry_budget), static_cast<unsigned long long>(w.retried),
                 static_cast<unsigned long long>(w.unlocked), static_cast<unsigned long long>(w.improvements),
-                static_cast<unsigned long long>(w.retry_improvements), static_cast<unsigned long long>(w.exact_retries),
-                static_cast<unsigned long long>(w.exact_improvements));
+                static_cast<unsigned long long>(w.retry_improvements));
         };
         dump_windows("cardinality", cardinality_windows);
         dump_windows("weighted", weighted_windows);
@@ -984,15 +982,7 @@ int main(int argc, char** argv) {
     bool use_beaver = true;
     bool force_lsu = false;
     bool nuwls_incumbent_first = false;
-    bool adjacent_slices = false;
-    bool age_only = false;
     uint64_t replay_sprint = 0;
-    bool locked_repair = false;
-    bool strict_batch = false;
-    bool protect_heavy = false;
-    auto restart = NuWLSEngine::Restart::Decimate;
-    bool nuwls_soft_improvement_target = false;
-    bool exact_window_unlock = false;
     bool force_native_prop = false;
     bool force_dual_split = false;
     bool force_bnb = false;
@@ -1059,8 +1049,6 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--trace") == 0) trace = true;
         else if (std::strcmp(argv[i], "--trace-search") == 0) trace_search = g_telemetry.enabled = true;
         else if (std::strcmp(argv[i], "--telemetry") == 0) g_telemetry.enabled = true;
-        else if (std::strcmp(argv[i], "--alternate-tiers") == 0) g_telemetry.tiers.alternate = true;
-        else if (std::strcmp(argv[i], "--protect-heavy") == 0) protect_heavy = true;
         else if (std::strcmp(argv[i], "--replay-sprint") == 0) {
             if (++i >= argc) return 1;
             const char* end = argv[i] + std::strlen(argv[i]);
@@ -1070,16 +1058,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        else if (std::strcmp(argv[i], "--locked-repair") == 0) locked_repair = true;
-        else if (std::strcmp(argv[i], "--strict-batch") == 0) strict_batch = true;
-        else if (std::strcmp(argv[i], "--nuwls-age-only") == 0) age_only = true;
-        else if (std::strcmp(argv[i], "--nuwls-reset") == 0) restart = NuWLSEngine::Restart::Reset;
-        else if (std::strcmp(argv[i], "--nuwls-restore") == 0) restart = NuWLSEngine::Restart::Restore;
-        else if (std::strcmp(argv[i], "--nuwls-continue") == 0) restart = NuWLSEngine::Restart::Continue;
-        else if (std::strcmp(argv[i], "--nuwls-adjacent") == 0) adjacent_slices = true;
         else if (std::strcmp(argv[i], "--nuwls-incumbent-first") == 0) nuwls_incumbent_first = true;
-        else if (std::strcmp(argv[i], "--nuwls-soft-improvement-target") == 0) nuwls_soft_improvement_target = true;
-        else if (std::strcmp(argv[i], "--exact-window-unlock") == 0) exact_window_unlock = true;
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
             return 1;
@@ -1202,13 +1181,6 @@ int main(int argc, char** argv) {
         return flips;
     };
     if (g_telemetry.enabled) nuwls.diversification_stats = &g_telemetry.diversification;
-    if (!exact_track && !force_lsu && !force_native_prop && !force_bnb &&
-        !force_v3_cblsu && !force_v3_bmo_w && !force_dual_split) {
-        nuwls.restart = restart;
-        nuwls.age_only = age_only;
-        nuwls.strict_batch = strict_batch;
-    }
-    nuwls.use_soft_improvement_target = nuwls_soft_improvement_target;
 
     // 1. Pure MaxSAT (hard == 0): Persistent NuWLS seed + 64-bit Bitboard BnB
     if (wcnf.num_hard() == 0 && !force_lsu && !force_native_prop && !force_dual_split) {
@@ -1692,14 +1664,10 @@ int main(int argc, char** argv) {
     uint64_t s2_sls_flips = all_init_unit ? 15000000ULL : 30000000ULL;
     double s2_sls_fut = std::clamp(0.35 * s2_sls_wall, 1.2, 3.5);
     double s2_sls_pat = std::clamp(0.45 * s2_sls_wall, 1.5, 4.0);
-    // Both schedules use the same two calls and stopping rules. Charge the
-    // second slice once, leaving SAT repair in its original phase.
-    bool second_spent = false;
     auto second_slice = [&]() {
         const auto start = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
         const auto before = coord.ub;
         const auto flips = local_search(s2_sls_flips, s2_sls_wall, false, s2_sls_fut, s2_sls_pat);
-        second_spent = true;
         if (g_telemetry.enabled)
             std::fprintf(stderr, "c second_slice early=%d seconds=%.6f flips=%llu improved=%d\n",
                          g_telemetry.phase == TelemetryStats::Phase::Initial, elapsed_sec(start),
@@ -1745,10 +1713,6 @@ int main(int argc, char** argv) {
                              static_cast<unsigned long long>(initial_stats.soft_weight_updates),
                              initial_stats.soft_weight_refresh_seconds);
             }
-            if (adjacent_slices && !exact_track && !force_bnb && !force_v3_cblsu &&
-                !force_v3_bmo_w && !force_dual_split && all_init_unit && !nuwls.is_weighted &&
-                nuwls.ready && nuwls.nh && !should_stop() && !coord.optimal_by_bounds())
-                second_slice();
         } else if (ns_total > 0) {
             ++g_telemetry.enc_refusals;
         }
@@ -3316,35 +3280,10 @@ int main(int argc, char** argv) {
     auto stop_cb = [&]() { return should_stop(); };
 
     auto repair_query = [&](int budget, double seconds) {
-        const auto start = std::chrono::steady_clock::now();
         WallClockTerminator rt(seconds);
         ScopedTerminator guard(dual_solver, &rt);
-        auto expired = [&]() { return should_stop() || elapsed_sec(start) >= seconds; };
-        const bool use_locks = locked_repair && all_init_unit && !exact_track &&
-            coord.has_model && nuwls.near_feas_cost < coord.ub &&
-            nuwls.near_feas_model.size() > static_cast<size_t>(wcnf.orig_vars) &&
-            init_obj.size() <= 100000;
         nuwls.has_near_feas = false;
-        const auto proposal = nuwls.near_feas_cost;
         nuwls.near_feas_cost = ~static_cast<__uint128_t>(0);
-        if (use_locks) {
-            std::vector<int> locks;
-            locks.reserve(init_obj.size());
-            __uint128_t price = wcnf.base_cost + init_lb_scaled * w_gcd;
-            size_t visited = 0;
-            for (const auto& [weight, b] : init_obj) {
-                if ((visited++ & 1023U) == 0 && expired()) return 0;
-                if (lit_sat_cb(b, nuwls.near_feas_model)) locks.push_back(b);
-                else price += weight * w_gcd;
-            }
-            if (price == proposal && !locks.empty()) {
-                const auto slack = std::min<__uint128_t>((coord.ub - 1 - price) / w_gcd, locks.size());
-                const auto before = sat_calls;
-                int res = repair_locked(dual_solver, locks, static_cast<size_t>(slack), budget, sat_calls, expired);
-                coord.trace("locked_calls", static_cast<int>(sat_calls - before));
-                return res;
-            }
-        }
         dual_solver.limit("conflicts", budget);
         int res = dual_solver.solve();
         dual_solver.limit("conflicts", -1);
@@ -3765,7 +3704,7 @@ int main(int argc, char** argv) {
     //   Slashes large UW & multi-tier W costs in < 2.5s with ZERO zombie clauses!
     // ========================================================================
     auto* mutation_stats = g_telemetry.enabled ? &g_telemetry.mutations : nullptr;
-    auto* tiers = (g_telemetry.enabled || g_telemetry.tiers.alternate) ? &g_telemetry.tiers : nullptr;
+    auto* tiers = g_telemetry.enabled ? &g_telemetry.tiers : nullptr;
     size_t obv_wave_id = 0;
     if (!force_lsu && !force_native_prop && !should_stop() && coord.has_model && !coord.optimal_by_bounds()) {
         int obv_waves = all_init_unit ? 1 : 2;
@@ -3808,7 +3747,7 @@ int main(int argc, char** argv) {
         coord.has_model && !coord.optimal_by_bounds()) {
         if (nuwls.eligible()) {
             export_units_to_nuwls();
-            if (!second_spent) second_slice();
+            second_slice();
             if (nuwls.has_near_feas && !should_stop() && !coord.optimal_by_bounds()) {
                 __uint128_t ub_pre = coord.ub;
                 coord.trace("hint");
@@ -3835,7 +3774,7 @@ int main(int argc, char** argv) {
                         dual_solver, dual_next_var, wcnf, coord, init_obj, var_adj_obj,
                         sat_calls, 4500, 1.8, static_cast<uint64_t>(++win_lns_builds) * 131ULL,
                         extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {}, &hot_core_lits,
-                        g_telemetry.enabled ? &g_telemetry.cardinality_windows : nullptr, exact_window_unlock);
+                        g_telemetry.enabled ? &g_telemetry.cardinality_windows : nullptr);
                 } else {
                     ld = w_engine.run_heavy_window_lns(
                         dual_solver, dual_next_var, wcnf, coord, init_obj,
@@ -3851,7 +3790,7 @@ int main(int argc, char** argv) {
                 dual_solver, wcnf, coord, init_obj, init_w_map, all_init_unit, false,
                 polosat_cursor, sat_calls, 4500, 1.20, 17ULL,
                 extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {},
-                nullptr, true, protect_heavy, mutation_stats);
+                nullptr, true, mutation_stats);
         }
     }
 
@@ -4012,7 +3951,7 @@ int main(int argc, char** argv) {
                     dual_solver, dual_next_var, wcnf, coord, init_obj, var_adj_obj,
                     sat_calls, std::min(conf_b, 8000), safety_w, static_cast<uint64_t>(++win_lns_builds) * 997ULL,
                     extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_warm_tot_bound(); }, &hot_core_lits,
-                    g_telemetry.enabled ? &g_telemetry.cardinality_windows : nullptr, exact_window_unlock);
+                    g_telemetry.enabled ? &g_telemetry.cardinality_windows : nullptr);
                 if (sat_calls == calls0) arm_executed = false;
                 if (win_d > 0 && nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
                     local_search(150000ULL, 0.25, true);
@@ -4212,7 +4151,7 @@ int main(int argc, char** argv) {
                     dual_solver, wcnf, coord, init_obj, init_w_map, false, exact_bound_live,
                     polosat_cursor, sat_calls, conf_b, safety_w, static_cast<uint64_t>(w_epoch) * 4099ULL,
                     extract_cb, lit_sat_cb, stop_cb, make_wall_term, on_w_improve, &ps_opt,
-                    true, protect_heavy, mutation_stats);
+                    true, mutation_stats);
                 if (ps_opt || coord.optimal_by_bounds()) {
                     coord.claim_optimum("v3_w_polosat_opt", true, format_stats("v3_w_polosat").c_str());
                 }

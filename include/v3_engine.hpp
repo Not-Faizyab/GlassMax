@@ -26,7 +26,6 @@ struct WindowLnsStats {
     uint64_t unsat_with_locks = 0, failed_lock_queries = 0, failed_locks_sampled = 0;
     uint64_t failed_below_cost_cutoff = 0, failed_incompatible_gcd = 0;
     uint64_t with_retry_budget = 0, retried = 0, unlocked = 0, improvements = 0, retry_improvements = 0;
-    uint64_t exact_retries = 0, exact_improvements = 0;
 
     void record_query(int result) {
         ++queries;
@@ -185,25 +184,6 @@ public:
     }
 };
 
-// Under act, every true released blocker consumes a unit of the k-1 bound.
-// The caller also assumes the ordinary k-1 window bound. Requires 3 <= k
-// and one or two distinct released blockers outside the original window.
-inline void add_released_lock_bound(CaDiCaL::Solver& solver, const LazyTotalizer& totalizer,
-                                    uint64_t k, int act, int first, int second) {
-    auto add_cut = [&](uint64_t limit, int a, int b) {
-        solver.add(-act);
-        solver.add(-a);
-        if (b) solver.add(-b);
-        solver.add(totalizer.at_most_lit(limit));
-        solver.add(0);
-    };
-    add_cut(k - 2, first, 0);
-    if (second) {
-        add_cut(k - 2, second, 0);
-        add_cut(k - 3, first, second);
-    }
-}
-
 // ============================================================================
 // 2. WarmPolosat + Failed-Core Soft-Locking (Nadel 2022 + MrsBeaver-Core)
 //    Runs directly on warm dual_solver with ZERO extra clauses and ZERO RAM!
@@ -215,20 +195,6 @@ struct MutationStats {
     uint64_t eligible = 0, queries = 0, locks = 0, accepted = 0;
     uint64_t sat = 0, unsat = 0, unknown = 0, fallback = 0;
 };
-
-// init_obj is unique by blocker and sorted by descending original weight.
-// Recheck satisfaction on the working model, including newly satisfied terms.
-template <typename SatLitFn, typename StopFn>
-void collect_heavy_context(const std::vector<std::pair<__uint128_t, int>>& objectives,
-                           __uint128_t target_weight, const std::vector<int8_t>& model,
-                           SatLitFn&& satisfied, std::vector<int>& locks, StopFn&& stop) {
-    size_t scanned = 0;
-    for (const auto& [weight, blocker] : objectives) {
-        if ((scanned++ & 1023U) == 0 && stop()) break;
-        if (weight <= target_weight || locks.size() >= 2048) break;
-        if (satisfied(blocker, model)) locks.push_back(blocker);
-    }
-}
 
 template <typename CoordT, typename ExtractFn, typename SatLitFn, typename StopFn,
           typename TermFactory, typename OnImproveFn>
@@ -252,7 +218,6 @@ uint64_t run_warm_polosat(
     OnImproveFn&& on_improve,
     bool* out_proven_opt = nullptr,
     bool allow_locked_pass_b = true,
-    bool protect_heavy = false,
     MutationStats* stats = nullptr) {
 
     if (!coord.has_model || init_obj.empty() || coord.optimal_by_bounds()) return 0;
@@ -333,14 +298,9 @@ uint64_t run_warm_polosat(
             if (stats) ++stats->eligible;
             std::vector<int> ctx_locks;
             ctx_locks.reserve(std::min<size_t>(i, 2048));
-            if (protect_heavy) {
-                collect_heavy_context(init_obj, init_w_map.at(b), cur_m, lit_sat, ctx_locks,
-                                      [&] { return stop_fn() || elapsed_s(t0) >= safety_wall; });
-            } else {
-                for (size_t p = 0; p < i && ctx_locks.size() < 2048; ++p) {
-                    int pb = falsified[p];
-                    if (pb != b && lit_sat(pb, cur_m)) ctx_locks.push_back(pb);
-                }
+            for (size_t p = 0; p < i && ctx_locks.size() < 2048; ++p) {
+                int pb = falsified[p];
+                if (pb != b && lit_sat(pb, cur_m)) ctx_locks.push_back(pb);
             }
             rem = safety_wall - elapsed_s(t0);
             if (rem <= 0.02 || stop_fn()) break;
@@ -624,8 +584,7 @@ uint64_t run_windowed_lns_totalizer(
     TermFactory&& make_term,
     OnImproveFn&& on_improve,
     const std::vector<int>* hot_core_lits = nullptr,
-    WindowLnsStats* stats = nullptr,
-    bool exact_unlock_retry = false) {
+    WindowLnsStats* stats = nullptr) {
 
     // Only safe to lock all remaining satisfied softs when N is manageable for assumptions
     if (!coord.has_model || init_obj.size() < 4 || init_obj.size() > 500000 || coord.optimal_by_bounds()) return 0;
@@ -786,10 +745,9 @@ uint64_t run_windowed_lns_totalizer(
             std::vector<int> kept_locks;
             kept_locks.reserve(outside_locks.size());
             size_t dropped = 0;
-            int released[2] = {};
             for (int ol : outside_locks) {
                 if (dropped < 2 && solver.failed(-ol)) {
-                    released[dropped++] = ol;
+                    ++dropped;
                 } else {
                     kept_locks.push_back(ol);
                 }
@@ -797,52 +755,6 @@ uint64_t run_windowed_lns_totalizer(
             solver.disconnect_terminator();
             ++sat_calls;
             if (dropped > 0 && cur_win_k > dropped && used + 300 < conf_budget_total) {
-                if (exact_unlock_retry) {
-                    const uint64_t spent = CaDiCaL::GlassBox::conflicts(solver) - conf_start;
-                    const double left = safety_wall - elapsed_s(t0);
-                    if (stop_fn() || spent >= static_cast<uint64_t>(conf_budget_total) || left <= 0.03) break;
-                    const int act = next_var++;
-                    add_released_lock_bound(solver, win_tot, cur_win_k, act, released[0], released[1]);
-                    solver.assume(act);
-                    solver.assume(win_tot.at_most_lit(cur_win_k - 1));
-                    bool aborted = false;
-                    for (size_t i = 0; i < kept_locks.size(); ++i) {
-                        if ((i & 8191U) == 0 && stop_fn()) { aborted = true; break; }
-                        solver.assume(-kept_locks[i]);
-                    }
-                    const double retry_wall = safety_wall - elapsed_s(t0);
-                    if (aborted || stop_fn() || retry_wall <= 0.03) {
-                        solver.reset_assumptions();
-                        solver.add(-act);
-                        solver.add(0);
-                        break;
-                    }
-                    auto retry_term = make_term(retry_wall);
-                    solver.connect_terminator(retry_term.get());
-                    solver.limit("conflicts", conf_budget_total - static_cast<int>(spent));
-                    const int retry_result = solver.solve();
-                    if (stats) { stats->record_query(retry_result); ++stats->exact_retries; }
-                    ++sat_calls;
-                    solver.limit("conflicts", -1);
-                    auto model = retry_result == 10 ? extract_model(solver) : std::vector<int8_t>{};
-                    solver.disconnect_terminator();
-                    solver.add(-act);
-                    solver.add(0);
-                    if (retry_result != 10 || !coord.try_model(std::move(model))) break;
-                    ++drops;
-                    if (stats) { ++stats->improvements; ++stats->exact_improvements; }
-                    on_improve();
-                    CaDiCaL::GlassBox::set_saved_model_phases(solver, coord.best_model, wcnf.orig_vars);
-
-                    // Any previously released term can now have positive cost.
-                    // Restore the original window and rebuild its locks from
-                    // the verified incumbent before trying another tightening.
-                    cur_win_k = 0;
-                    for (int b : window) cur_win_k += !lit_sat(b, coord.best_model);
-                    if (cur_win_k > 0) refresh_outside_locks();
-                    relaxed_once = true;
-                    continue;
-                }
                 if (stats) { ++stats->retried; stats->unlocked += dropped; }
                 outside_locks = std::move(kept_locks);
                 slack_unlock += dropped;
@@ -893,28 +805,21 @@ uint64_t run_windowed_lns_totalizer(
 struct TierOrder {
     uint64_t waves = 0;
     uint64_t tied_blocks = 0;
-    bool alternate = false;
 };
 
 inline void order_weighted_targets(std::vector<std::pair<__uint128_t, int>>& target,
                                    std::mt19937_64& rng, TierOrder* order) {
-    // Callers pass a filtered subsequence of the descending original objective.
-    const bool alternate = order && order->alternate;
-    if (!alternate) {
-        std::shuffle(target.begin(), target.end(), rng);
-        std::stable_sort(target.begin(), target.end(), [](const auto& a, const auto& b) {
-            return a.first > b.first;
-        });
-    }
+    std::shuffle(target.begin(), target.end(), rng);
+    std::stable_sort(target.begin(), target.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first;
+    });
     if (!order) return;
-    const bool reverse = alternate && order->waves % 2;
     ++order->waves;
     for (auto first = target.begin(); first != target.end();) {
         auto last = first + 1;
         while (last != target.end() && last->first == first->first) ++last;
         if (last - first > 1) {
             ++order->tied_blocks;
-            if (reverse) std::reverse(first, last);
         }
         first = last;
     }

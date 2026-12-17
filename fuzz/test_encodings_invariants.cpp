@@ -287,7 +287,7 @@ void test_lns_local_unsat_slack_invariants() {
     std::printf("PASS test_lns_local_unsat_slack_invariants\n");
 }
 
-void test_expanded_window_bound() {
+void test_conservative_window_bound() {
     // x, y, c, d are in the window. The incumbent pays for x, y and c.
     // Improvement requires releasing a or b while still paying for c or d.
     glassmax::WCNF w;
@@ -297,53 +297,13 @@ void test_expanded_window_bound() {
     w.add_hard({3, 4});
     for (int v = 1; v <= 6; ++v) w.add_soft(1, {-v});
 
-    for (int released : {1, 2}) {
-        CaDiCaL::Solver solver;
-        solver.declare_more_variables(6);
-        load_hard_clauses(solver, w);
-        int next_var = 7;
-        glassmax_v3::LazyTotalizer tot;
-        assert(tot.build(solver, next_var, {1, 2, 3, 4}, 3, [] { return false; }));
-        solver.assume(tot.at_most_lit(2));
-        solver.assume(-5);
-        solver.assume(-6);
-        assert(solver.solve() == 20);
-        assert(solver.failed(-5) && solver.failed(-6));
-        solver.assume(tot.at_most_lit(2 - released));
-        if (released == 1) solver.assume(-6);
-        const int conservative = solver.solve();
-        assert(conservative == (released == 1 ? 10 : 20));
-
-        const int act = next_var++;
-        glassmax_v3::add_released_lock_bound(solver, tot, 3, act, 5, released == 2 ? 6 : 0);
-        for (unsigned mask = 0; mask < 64; ++mask) {
-            std::vector<int8_t> m(7);
-            for (int v = 1; v <= 6; ++v) {
-                m[v] = (mask >> (v - 1)) & 1U;
-                solver.assume(m[v] ? v : -v);
-            }
-            solver.assume(act);
-            solver.assume(tot.at_most_lit(2));
-            if (released == 1) solver.assume(-6);
-            __uint128_t cost = 0;
-            const bool expected = w.verify_and_eval(m, cost) && cost <= 2 &&
-                                  (released == 2 || !m[6]);
-            assert(solver.solve() == (expected ? 10 : 20));
-        }
-        solver.add(-act);
-        solver.add(0);
-        // Retiring the temporary bound restores the incumbent and other models.
-        for (int lit : {1, 2, 3, -4, -5, -6}) solver.assume(lit);
-        assert(solver.solve() == 10);
-    }
-
     // Pad the instance so the production selector leaves a and b outside.
     // The three violated terms are seeded and the graph contributes 48
     // satisfied terms, including d, before the window reaches its cap.
     constexpr int vars = 53;
     w.orig_vars = vars;
     for (int v = 7; v <= vars; ++v) w.add_soft(1, {-v});
-    for (bool expand : {false, true}) {
+    {
         MockCoord coord(w);
         std::vector<int8_t> incumbent(vars + 1);
         incumbent[1] = incumbent[2] = incumbent[3] = 1;
@@ -364,14 +324,13 @@ void test_expanded_window_bound() {
         const uint64_t improvements = glassmax_v3::run_windowed_lns_totalizer(
             solver, next_var, w, coord, obj, adj, sat_calls, 4000, 1.0, 42,
             [&](CaDiCaL::Solver& s) { return extract_solver_model(s, vars); },
-            blocker_clause_sat, [] { return false; }, make_term, [] {}, nullptr, &stats, expand);
-        assert(coord.invalid_calls == 0 && coord.ub == (expand ? 2 : 3));
-        assert(improvements == static_cast<uint64_t>(expand));
-        assert(stats.exact_retries == static_cast<uint64_t>(expand));
+            blocker_clause_sat, [] { return false; }, make_term, [] {}, nullptr, &stats);
+        assert(coord.invalid_calls == 0 && coord.ub == 3);
+        assert(improvements == 0);
         for (int v = 1; v <= vars; ++v) solver.assume(incumbent[v] ? v : -v);
         assert(solver.solve() == 10);
     }
-    std::printf("PASS test_expanded_window_bound\n");
+    std::printf("PASS test_conservative_window_bound\n");
 }
 
 void test_window_ends_when_witness_is_rejected() {
@@ -460,55 +419,26 @@ void test_window_relocks_newly_satisfied_terms() {
 
 }  // namespace
 
-static void test_heavy_context() {
-    const std::vector<std::pair<__uint128_t, int>> terms{{100,-1},{80,-2},{30,-3},{10,-4}};
-    auto sat = [](int b, const auto& model) { return model[-b] != 0; };
-    std::vector<int8_t> model{0,1,1,0,0};
-    std::vector<int> locks;
-    glassmax_v3::collect_heavy_context(terms, 30, model, sat, locks, [] {return false;});
-    assert((locks == std::vector<int>{-1, -2}));
-    for (bool clash : {false, true}) {
-        CaDiCaL::Solver solver;
-        solver.declare_more_variables(4);
-        solver.add(-3);
-        solver.add(clash ? -1 : -4);
-        solver.add(0);
-        unsigned feasible = 0;
-        for (int bits = 0; bits < 16; ++bits) {
-            for (int v = 1; v <= 4; ++v) model[v] = (bits >> (v-1)) & 1;
-            if (!model[3] || model[clash ? 1 : 4]) continue;
-            if (std::all_of(locks.begin(), locks.end(), [&](int b){return sat(b, model);}))
-                ++feasible;
-        }
-        solver.assume(3);
-        for (int b : locks) solver.assume(-b);
-        assert(solver.solve() == (feasible ? 10 : 20));
-        assert(feasible == (clash ? 0u : 1u));
-        solver.assume(3);
-        assert(solver.solve() == 10);
-    }
-}
-
 int main() {
-    test_heavy_context();
     {
         const __uint128_t high = __uint128_t(1) << 72;
         std::vector<std::pair<__uint128_t, int>> terms{{high,1},{high,-2},{8,3},{1,4},{1,-5}};
         const auto original = terms;
         glassmax_v3::TierOrder order;
-        order.alternate = true;
         std::mt19937_64 rng(123);
-        glassmax_v3::order_weighted_targets(terms, rng, &order);
-        assert(terms == original);
-        glassmax_v3::order_weighted_targets(terms, rng, &order);
-        assert(terms[0] == original[1] && terms[1] == original[0] && terms[2] == original[2]);
-        assert(terms[3] == original[4] && terms[4] == original[3]);
+
+        for (int wave = 0; wave < 2; ++wave) {
+            glassmax_v3::order_weighted_targets(terms, rng, &order);
+            assert(std::is_permutation(terms.begin(), terms.end(), original.begin()));
+            assert(std::is_sorted(terms.begin(), terms.end(),
+                [](auto& a, auto& b) { return a.first > b.first; }));
+        }
         assert(order.waves == 2 && order.tied_blocks == 4);
     }
     test_nuwls_build_states_and_long_clauses();
     test_compact_gte_distinct_sums_and_high_u128_cap();
     test_lns_local_unsat_slack_invariants();
-    test_expanded_window_bound();
+    test_conservative_window_bound();
     test_window_ends_when_witness_is_rejected();
     test_window_relocks_newly_satisfied_terms();
     std::printf("ALL ENCODINGS INVARIANTS PASSED\n");

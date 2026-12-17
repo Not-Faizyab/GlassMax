@@ -36,7 +36,6 @@ struct NuWLSEngine {
     size_t nh_raw = 0;
     size_t ns_raw = 0;
     bool is_weighted = false;
-    bool use_soft_improvement_target = false;
     enum class BuildState {
         UNBUILT = 0,
         BUILT,
@@ -94,10 +93,6 @@ struct NuWLSEngine {
     bool has_last_seen_ub = false;
     __uint128_t last_seen_ub = 0;
     bool last_call_infeas_stall = false;
-    enum class Restart { Decimate, Continue, Restore, Reset };
-    Restart restart = Restart::Decimate;
-    bool age_only = false;
-    bool strict_batch = false;
     bool did_decim_diversify = false;
     uint32_t consec_no_imp_calls = 0;
 
@@ -457,7 +452,6 @@ struct NuWLSEngine {
     bool prefer_tied(int v, int current, bool& cached, double& best_sub) const {
         const bool older = last_flip[v] < last_flip[current];
         if (diversification_stats) ++diversification_stats->ties;
-        if (age_only && nh && !is_weighted) return older;
         if (!cached) {
             best_sub = compute_subscore(current);
             cached = true;
@@ -795,19 +789,6 @@ struct NuWLSEngine {
         double soft_weight_refresh_seconds = 0.0;
     };
 
-    bool should_increase_soft_weight(bool target_enabled, __uint128_t incumbent) const {
-        if (ns == 0) return false;
-        // cur_cost and the coordinator's incumbent both include the base cost
-        // in original weight units. Equality misses the strict target.
-        return target_enabled ? cur_cost >= incumbent : unsat_h.empty();
-    }
-
-    bool admit_pending(__uint128_t cost, bool pending, __uint128_t pending_cost,
-                       __uint128_t verified_limit) const {
-        if (pending && cost >= pending_cost) return false;
-        return !strict_batch || cost < verified_limit;
-    }
-
     bool compatible_model(const std::vector<int8_t>& model) const {
         if (!ready || model.size() <= static_cast<size_t>(n)) return false;
         for (int v = 1; v <= n; ++v) {
@@ -941,50 +922,28 @@ struct NuWLSEngine {
             const auto before_restart = diag ? sample_assignment(val) : AssignmentSample{};
             const double restart_started = diag ? elapsed_s() : 0.0;
             did_decim_diversify = true;
-            if (restart == Restart::Decimate || is_weighted) {
-                std::fill(h_w.begin(), h_w.end(), 1.0);
-                s_mult = is_weighted ? 0.0 : 1.0;
-                std::vector<uint8_t> keep_mask;
-                if (elite_pool.size() >= 2U) {
-                    keep_mask.assign(static_cast<size_t>(n) + 1ULL, 0U);
-                    size_t k_el = std::min<size_t>(elite_pool.size(), 4U);
-                    for (int v = 1; v <= n; ++v) {
-                        if (unit_fixed[v] != 0) continue;
-                        int8_t bit0 = elite_pool[0].model[v];
-                        bool agree = true;
-                        for (size_t ei = 1; ei < k_el; ++ei) {
-                            if (elite_pool[ei].model[v] != bit0) { agree = false; break; }
-                        }
-                        if (agree && (rng() & 3ULL) != 0ULL) {  // keep ~75% strong backbone consensus, perturb 25%
-                            val[v] = bit0;
-                            keep_mask[v] = 1U;
-                        }
+            std::fill(h_w.begin(), h_w.end(), 1.0);
+            s_mult = is_weighted ? 0.0 : 1.0;
+            std::vector<uint8_t> keep_mask;
+            if (elite_pool.size() >= 2U) {
+                keep_mask.assign(static_cast<size_t>(n) + 1ULL, 0U);
+                size_t k_el = std::min<size_t>(elite_pool.size(), 4U);
+                for (int v = 1; v <= n; ++v) {
+                    if (unit_fixed[v] != 0) continue;
+                    int8_t bit0 = elite_pool[0].model[v];
+                    bool agree = true;
+                    for (size_t ei = 1; ei < k_el; ++ei) {
+                        if (elite_pool[ei].model[v] != bit0) { agree = false; break; }
+                    }
+                    if (agree && (rng() & 3ULL) != 0ULL) {  // keep ~75% strong backbone consensus, perturb 25%
+                        val[v] = bit0;
+                        keep_mask[v] = 1U;
                     }
                 }
-                decimation_fill(keep_mask.empty() ? nullptr : &keep_mask);
-            } else if (restart == Restart::Continue || !coord.has_model ||
-                       coord.optimal_by_bounds() || !compatible_model(coord.best_model)) {
-                // Consume the same one-use opportunity without perturbing the walk.
-                if (stopped()) return 0;
-            } else {
-                if (restart == Restart::Reset) {
-                    std::fill(h_w.begin(), h_w.end(), 1.0);
-                    s_mult = 1.0;
-                }
-                // Keep age, bandit history and RNG position identical across these arms.
-                std::copy_n(coord.best_model.begin(), static_cast<size_t>(n) + 1, val.begin());
-                rebuild_eval_keeping_weights();
-                has_near_feas = false;
-                near_feas_cost = ~static_cast<__uint128_t>(0);
-                if (!state_init || !unsat_h.empty() || cur_cost != coord.ub) {
-                    state_init = false;
-                    return 0;
-                }
-                seeded = true;
             }
+            decimation_fill(keep_mask.empty() ? nullptr : &keep_mask);
             if (!state_init || stopped()) return 0;
-            const bool changed = seeded || restart == Restart::Decimate || is_weighted;
-            if (diag && changed) {
+            if (diag) {
                 restarted = true;
                 ++diag->restarts;
                 restart_finished = elapsed_s();
@@ -993,9 +952,9 @@ struct NuWLSEngine {
                 watch_repair = !unsat_h.empty();
                 if (!watch_repair) ++diag->restart_recovered;
             }
-            if (changed && !seeded && unsat_h.empty() && coord.try_model(val))
+            if (unsat_h.empty() && coord.try_model(val))
                 record_elite(coord.ub, coord.best_model);
-            if (changed && !seeded && coord.has_model && static_cast<int>(coord.best_model.size()) > n &&
+            if (coord.has_model && static_cast<int>(coord.best_model.size()) > n &&
                 (!unsat_h.empty() || cur_cost >= coord.ub)) {
                 need_sync_later = true;
             }
@@ -1015,7 +974,6 @@ struct NuWLSEngine {
         const double rdprob = is_weighted ? 0.148 : 0.089;
         const double rwprob = is_weighted ? 0.492 : 0.091;
         const double s_ratio = is_weighted ? 1.00144 : 1.00003;
-        const bool use_soft_target = use_soft_improvement_target && !polish_only && !is_weighted;
 
         const bool batch_verify = (nh > 400000U);
         bool has_pending_best = false;
@@ -1191,7 +1149,7 @@ struct NuWLSEngine {
                             sync_good(u);
                         }
                     }
-                    const bool update_soft = should_increase_soft_weight(use_soft_target && coord.has_model, coord.ub);
+                    const bool update_soft = ns > 0 && unsat_h.empty();
                     if (initial_stats && !is_weighted && !polish_only && coord.has_model && ns > 0) {
                         ++initial_stats->weight_update_opportunities;
                         const bool old_rule = unsat_h.empty();
@@ -1421,8 +1379,7 @@ struct NuWLSEngine {
                             steps_since_imp = 0;
                         }
                     }
-                } else if (admit_pending(cur_cost, has_pending_best, pending_best_cost,
-                                         coord.has_model ? coord.ub : NO_UB)) {
+                } else if (!has_pending_best || cur_cost < pending_best_cost) {
                     if (diag) {
                         ++diag->pending;
                         if (coord.has_model && cur_cost >= coord.ub) ++diag->redundant;
