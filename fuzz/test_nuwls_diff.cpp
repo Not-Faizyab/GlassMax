@@ -1,3 +1,4 @@
+#include <tuple>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -185,7 +186,76 @@ static bool test_restart_modes() {
     return true;
 }
 
+static int stop_after = -1;
+static bool check_rounds() {
+    using Engine = glassmax_v3::NuWLSEngine;
+    glassmax::WCNF w;
+    w.orig_vars = 4;
+    w.add_hard({1, 2});
+    w.add_hard({-2, 3});
+    for (int v : {-1, -2, -3, 4}) w.add_soft(1, {v});
+    MockCoord c(w);
+    if (!c.try_model({0, 1, 1, 1, 1})) return false;
+    Engine a(w, 1, [] { return stop_after >= 0 && stop_after-- == 0; });
+    a.ensure_built();
+    a.import_fixed_lit(4);
+    const auto original = c.best_model;
+    for (auto bad : std::vector<std::vector<int8_t>>{{0}, {0,1,1,2,1}, {0,1,1,1,0}, {0,0,0,0,1}})
+        if (a.begin_seeded_round(bad, c.ub) || a.state_init) return false;
+    if (a.begin_seeded_round(original, c.ub + 1)) return false;
+    stop_after = 2;
+    if (a.begin_seeded_round(original, c.ub) || a.state_init) return false;
+    stop_after = -1;
+    for (unsigned work : {0, 1, 17, 256, 2048}) {
+        Engine b(w, 1);
+        b.ensure_built();
+        b.import_fixed_lit(4);
+        b.rng = a.rng;
+        a.near_feas_model = original;
+        a.has_near_feas = a.did_decim_diversify = a.last_call_infeas_stall = true;
+        a.local_times = a.consec_no_imp_calls = a.sel_hist[3] = 3;
+        a.pre_unsat_cost = a.near_feas_cost = 42;
+        if (!a.begin_seeded_round(c.best_model, c.ub) || !b.seed_from_incumbent(c.best_model, c.ub))
+            return false;
+        if (a.has_near_feas || !a.near_feas_model.empty() || a.near_feas_cost || a.pre_unsat_cost ||
+            a.local_times || a.consec_no_imp_calls || a.sel_hist[3] || !a.elite_pool.empty() ||
+            a.did_decim_diversify || a.last_call_infeas_stall || !a.has_last_seen_ub || a.last_seen_ub != c.ub)
+            return false;
+        auto state = [](const Engine& e) {
+            return std::tie(e.val, e.unit_fixed, e.h_w, e.h_sat, e.h_xor, e.s_sat, e.s_xor, e.h_score,
+                            e.base_s_score, e.s_mult, e.s_w_np, e.max_s_w_np, e.last_flip, e.unsat_h,
+                            e.unsat_s, e.pos_h, e.pos_s, e.good_vars, e.pos_good, e.cl_score, e.cl_sel_times,
+                            e.total_flips, e.cur_cost, e.rng);
+        };
+        if (state(a) != state(b)) return false;
+        b.state_init = false;
+        auto d = c;
+        Engine::InitialSearchStats stats;
+        auto n = a.search(c, work, 10, false, 0, 0, true, &stats, true);
+        if (!stats.seeded || stats.delayed_sync || stats.seed_rejected || stats.decimation_improved ||
+            b.search(d, work, 10, false, 0, 0, true) != n || state(a) != state(b) ||
+            c.best_model != d.best_model || c.ub != d.ub) return false;
+        a.val = {0,0,0,0,1};
+        a.rebuild_eval_keeping_weights();
+        if (a.unsat_h.empty()) return false;
+    }
+    if (c.ub >= 3) return false;
+
+    // Force the large-instance pending publication path on a single useful flip.
+    glassmax::WCNF large;
+    large.orig_vars = 3;
+    for (int i = 0; i <= 400000; ++i) large.add_hard({1, 2});
+    large.add_soft(1, {3});
+    Engine batch(large, 1);
+    batch.ensure_built();
+    MockCoord pending(large);
+    return pending.try_model({0,1,1,0}) && batch.begin_seeded_round(pending.best_model, pending.ub) &&
+           batch.search(pending, 1, 10, false, 0, 0, true, nullptr, true) == 1 && pending.ub == 0 &&
+           batch.begin_seeded_round(pending.best_model, pending.ub) && batch.cur_cost == 0;
+}
+
 int main() {
+    if (!check_rounds()) return 1;
     if (!test_restart_modes()) {
         std::fprintf(stderr, "DIFF: restart modes failed\n");
         return 1;

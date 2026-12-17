@@ -819,6 +819,30 @@ struct NuWLSEngine {
         return !stopped();
     }
 
+    // Rebuild exactly once from the published witness. Only CSR, fixed
+    // literals, diagnostic totals and the continuing random stream survive.
+    bool begin_seeded_round(const std::vector<int8_t>& model, __uint128_t cost) {
+        state_init = false;
+        if (!ready || !nh || is_weighted || stopped()) return false;
+        std::fill(h_w.begin(), h_w.end(), 1.0);
+        s_mult = max_s_w_np = 1.0;
+        std::fill(last_flip.begin(), last_flip.end(), 0);
+        total_flips = 0;
+        std::fill(cl_score.begin(), cl_score.end(), 1.0);
+        std::fill(cl_sel_times.begin(), cl_sel_times.end(), 0);
+        std::fill_n(sel_hist, BACKWARD_STEP, 0);
+        local_times = consec_no_imp_calls = near_hard = 0;
+        pre_unsat_cost = near_feas_cost = last_seen_ub = 0;
+        has_near_feas = has_last_seen_ub = last_call_infeas_stall = did_decim_diversify = false;
+        near_feas_model.clear();
+        elite_pool.clear();
+        exit_reason = "setup";
+        if (!seed_from_incumbent(model, cost)) return false;
+        has_last_seen_ub = true;
+        last_seen_ub = cost;
+        return true;
+    }
+
     bool seed_from_incumbent(const std::vector<int8_t>& model, __uint128_t cost) {
         if (state_init || !compatible_model(model)) return false;
         std::copy_n(model.begin(), static_cast<size_t>(n) + 1, val.begin());
@@ -832,7 +856,8 @@ struct NuWLSEngine {
     template <typename CoordT>
     uint64_t search(CoordT& coord, uint64_t max_flips, double safety_wall_sec, bool polish_only,
                     double futility_sec = 0.0, double patience_sec = 0.0,
-                    bool incumbent_first = false, InitialSearchStats* initial_stats = nullptr) {
+                    bool incumbent_first = false, InitialSearchStats* initial_stats = nullptr,
+                    bool prepared_round = false) {
         exit_reason = "setup";
         ensure_built();
         if (!ready || stopped()) return 0;
@@ -902,8 +927,12 @@ struct NuWLSEngine {
         if (coord.has_model) record_elite(coord.ub, coord.best_model);
 
         bool need_sync_later = false;
-        bool seeded = false;
-        if (!state_init) {
+        bool seeded = prepared_round;
+        if (prepared_round) {
+            if (!state_init || !has_last_seen_ub || last_seen_ub != coord.ub ||
+                !unsat_h.empty() || cur_cost != coord.ub || can_diversify) return 0;
+            if (initial_stats) initial_stats->seeded = initial_stats->initially_feasible = true;
+        } else if (!state_init) {
             if (!polish_only && nh > 0) {
                 const bool try_seed = incumbent_first && coord.has_model;
                 seeded = try_seed && seed_from_incumbent(coord.best_model, coord.ub);
