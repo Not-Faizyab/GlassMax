@@ -89,6 +89,8 @@ struct NuWLSEngine {
 
     __uint128_t cur_cost = 0;
     uint64_t total_flips = 0;
+    const char* exit_reason = "idle";
+    unsigned near_hard = 0;
     bool has_last_seen_ub = false;
     __uint128_t last_seen_ub = 0;
     bool last_call_infeas_stall = false;
@@ -831,6 +833,7 @@ struct NuWLSEngine {
     uint64_t search(CoordT& coord, uint64_t max_flips, double safety_wall_sec, bool polish_only,
                     double futility_sec = 0.0, double patience_sec = 0.0,
                     bool incumbent_first = false, InitialSearchStats* initial_stats = nullptr) {
+        exit_reason = "setup";
         ensure_built();
         if (!ready || stopped()) return 0;
 
@@ -1070,12 +1073,14 @@ struct NuWLSEngine {
         uint64_t win_feas = 0;
         double h_boost = 1.0;
 
+        exit_reason = "no_move";
         for (uint64_t step = 1; step <= max_flips; ++step) {
-            if ((step & 255ULL) == 0 && stopped()) break;
+            if ((step & 255ULL) == 0 && stopped()) { exit_reason = "stop"; break; }
             if ((step & 1023ULL) == 0) {
                 double dt_now = elapsed_s();
                 if (has_pending_best && (dt_now - last_flush_t >= 1.0)) flush_pending();
                 if (stopped() || dt_now > safety_wall_sec) {
+                    exit_reason = dt_now > safety_wall_sec ? "wall" : "stop";
                     if (diag) ++diag->wall;
                     break;
                 }
@@ -1109,12 +1114,14 @@ struct NuWLSEngine {
                     }
                 }
                 if (futility_sec > 0.0 && best_in_call >= entry_ub && dt_now >= futility_sec) {
+                    exit_reason = "futile";
                     if (diag) ++diag->futile;
                     break;
                 }
                 if (patience_sec > 0.0 && best_in_call < entry_ub) {
                     double pat = std::min(6.0, std::max(patience_sec, 0.50 * last_imp_t));
                     if (dt_now - last_imp_t >= pat || steps_since_imp >= 4000000ULL) {
+                        exit_reason = "patience";
                         if (diag) ++diag->patience;
                         break;
                     }
@@ -1124,6 +1131,7 @@ struct NuWLSEngine {
                     if (fr < 0.01 && best_in_call >= entry_ub) {
                         if (h_boost >= 8.0 && dt_now >= 0.40) {
                             last_call_infeas_stall = true;
+                            exit_reason = "stalled";
                             if (diag) ++diag->stalled;
                             break;
                         }
@@ -1139,7 +1147,7 @@ struct NuWLSEngine {
                     win_flips = 0;
                     win_feas = 0;
                 }
-                if (coord.optimal_by_bounds()) break;
+                if (coord.optimal_by_bounds()) { exit_reason = "bounds"; break; }
             }
 
             if (unsat_h.empty() && unsat_s.empty()) break;
@@ -1426,6 +1434,7 @@ struct NuWLSEngine {
                 }
             } else if (!polish_only && unsat_h.size() <= 4U && (!coord.has_model || cur_cost < coord.ub) &&
                        (!has_near_feas || cur_cost < near_feas_cost)) {
+                near_hard = unsat_h.size();
                 near_feas_cost = cur_cost;
                 near_feas_model = val;
                 has_near_feas = true;
@@ -1452,6 +1461,7 @@ struct NuWLSEngine {
         if (initial_stats) initial_stats->feasible_flips += win_feas;
         if (coord.has_model && best_in_call < entry_ub) consec_no_imp_calls = 0;
         else if (!polish_only) ++consec_no_imp_calls;
+        if (total_flips - flips_start == max_flips) exit_reason = "limit";
         return total_flips - flips_start;
     }
 };

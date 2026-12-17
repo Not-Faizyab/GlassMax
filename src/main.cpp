@@ -209,6 +209,7 @@ struct TelemetryStats {
     }
 };
 static TelemetryStats g_telemetry;
+static bool trace_search = false;
 
 static void write_all_stdout(const char* data, size_t len) {
     size_t off = 0;
@@ -432,6 +433,43 @@ struct Coordinator {
     std::vector<DualCore> dual_cores;
     const WCNF* audit_wcnf = nullptr;
 
+    const glassmax_v3::NuWLSEngine* local = nullptr;
+    const CaDiCaL::Solver* dual = nullptr;
+    unsigned search_call = 0;
+    uint64_t model_hash = 0, soft_hash = 0;
+
+    void trace(const char* event, int result = -1) {
+        if (!trace_search) return;
+        if (std::strcmp(event, "published") == 0) {
+            model_hash = soft_hash = 14695981039346656037ULL;
+            for (int v = 1; v <= wcnf.orig_vars; ++v)
+                model_hash = (model_hash ^ (size_t(v) < best_model.size() && best_model[v] == 1)) * 1099511628211ULL;
+            for (size_t i = 0; i < wcnf.num_soft(); ++i) {
+                bool sat = false;
+                for (auto j = wcnf.soft_offsets[i]; j < wcnf.soft_offsets[i+1]; ++j) {
+                    int lit = wcnf.soft_lits[j];
+                    size_t v = std::abs(lit);
+                    if ((v < best_model.size() && best_model[v] == 1) == (lit > 0)) {
+                        sat = true;
+                        break;
+                    }
+                }
+                if (!sat) soft_hash = (soft_hash ^ i) * 1099511628211ULL;
+            }
+        }
+        auto rng = local->rng;  // Fingerprint without consuming a search draw.
+        std::fprintf(stderr, "c trace t=%.6f phase=%u event=%s call=%u flips=%llu conflicts=%llu "
+                     "props=%llu ub=%s model=%llx soft=%llx rng=%llx near=%s hard=%u result=%d reason=%s\n",
+                     elapsed_sec(g_telemetry.origin), unsigned(g_telemetry.phase), event, search_call,
+                     (unsigned long long)local->total_flips,
+                     (unsigned long long)(dual ? CaDiCaL::GlassBox::conflicts(*dual) : 0),
+                     (unsigned long long)(dual ? CaDiCaL::GlassBox::propagations(*dual) : 0),
+                     has_model ? u128_to_str(ub).c_str() : "-",
+                     (unsigned long long)model_hash, (unsigned long long)soft_hash,
+                     (unsigned long long)rng(), local->has_near_feas ? u128_to_str(local->near_feas_cost).c_str() : "-",
+                     local->has_near_feas ? local->near_hard : 0, result, local->exit_reason);
+    }
+
     Coordinator(const WCNF& w, uint64_t gcd) : wcnf(w), w_gcd(gcd) {
         g_snap_active.store(-1, std::memory_order_relaxed);
         size_t cap = static_cast<size_t>(std::max(0, w.orig_vars)) + 32ULL;
@@ -629,6 +667,7 @@ struct Coordinator {
             if (g_stop_sigmask_init) {
                 sigprocmask(SIG_SETMASK, &oldmask, nullptr);
             }
+            trace("published");
             if (overshoot_now) {
                 emit_anytime_and_exit();
             }
@@ -1033,6 +1072,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
         } else if (std::strcmp(argv[i], "--trace") == 0) trace = true;
+        else if (std::strcmp(argv[i], "--trace-search") == 0) trace_search = g_telemetry.enabled = true;
         else if (std::strcmp(argv[i], "--telemetry") == 0) g_telemetry.enabled = true;
         else if (std::strcmp(argv[i], "--alternate-tiers") == 0) g_telemetry.tiers.alternate = true;
         else if (std::strcmp(argv[i], "--protect-heavy") == 0) protect_heavy = true;
@@ -1158,6 +1198,16 @@ int main(int argc, char** argv) {
         coord.audit_wcnf = audit_owner.get();
     }
     NuWLSEngine nuwls(wcnf, w_gcd, should_stop);
+    coord.local = &nuwls;
+    auto local_search = [&](auto... args) {
+        if (trace_search) {
+            ++coord.search_call;
+            coord.trace("begin");
+        }
+        auto flips = nuwls.search(coord, args...);
+        coord.trace("end");
+        return flips;
+    };
     if (g_telemetry.enabled) nuwls.diversification_stats = &g_telemetry.diversification;
     if (!exact_track && !force_lsu && !force_native_prop && !force_bnb &&
         !force_v3_cblsu && !force_v3_bmo_w && !force_dual_split) {
@@ -1170,7 +1220,7 @@ int main(int argc, char** argv) {
     // 1. Pure MaxSAT (hard == 0): Persistent NuWLS seed + 64-bit Bitboard BnB
     if (wcnf.num_hard() == 0 && !force_lsu && !force_native_prop && !force_dual_split) {
         if (!force_bnb) {
-            nuwls.search(coord, 250000ULL, 0.30, false);
+            local_search(250000ULL, 0.30, false);
         }
         if (should_stop()) coord.emit_anytime_and_exit();
         if (wcnf.orig_vars <= 64) {
@@ -1187,6 +1237,7 @@ int main(int argc, char** argv) {
 
     // DUAL SOLVER (strictly bottom-up OLL + native effort-proportional inprocessing!)
     CaDiCaL::Solver dual_solver;
+    coord.dual = &dual_solver;
     if (use_neg_default_phase) dual_solver.set("phase", 0);
     dual_solver.set("terminateint", 1);
     CaDiCaL::GlassBox::configure_maxsat(dual_solver, false);
@@ -1638,6 +1689,7 @@ int main(int argc, char** argv) {
     };
 
     g_telemetry.enter(TelemetryStats::Phase::Initial);
+    coord.trace("phase");
     const double log_obj = init_obj.empty() ? 0.0 : std::log2(static_cast<double>(init_obj.size()) + 1.0);
     const double sls_cost_ratio = static_cast<double>(nh + init_obj.size()) / 2000000.0;
 
@@ -1653,7 +1705,7 @@ int main(int argc, char** argv) {
     auto second_slice = [&]() {
         const auto start = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
         const auto before = coord.ub;
-        const auto flips = nuwls.search(coord, s2_sls_flips, s2_sls_wall, false, s2_sls_fut, s2_sls_pat);
+        const auto flips = local_search(s2_sls_flips, s2_sls_wall, false, s2_sls_fut, s2_sls_pat);
         second_spent = true;
         if (g_telemetry.enabled)
             std::fprintf(stderr, "c second_slice early=%d seconds=%.6f flips=%llu improved=%d\n",
@@ -1676,7 +1728,7 @@ int main(int argc, char** argv) {
             const auto t_sprint = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
             const __uint128_t before_sprint = coord.ub;
             glassmax_v3::NuWLSEngine::InitialSearchStats initial_stats;
-            const uint64_t flips = nuwls.search(coord, sprint_flips, sprint_wall, false, 1.50, 1.20,
+            const uint64_t flips = local_search(sprint_flips, sprint_wall, false, 1.50, 1.20,
                                                 nuwls_incumbent_first,
                                                 g_telemetry.enabled ? &initial_stats : nullptr);
             if (g_telemetry.enabled) {
@@ -1879,6 +1931,7 @@ int main(int argc, char** argv) {
 
         // If SLS found a near-feasible lower-cost assignment, try seeding phases from it on alternating waves!
         if (is_primal && nuwls.has_near_feas && (seed_salt & 1ULL)) {
+            coord.trace("hint");
             CaDiCaL::GlassBox::set_saved_model_phases(target_solver, nuwls.near_feas_model, wcnf.orig_vars);
         } else {
             CaDiCaL::GlassBox::set_saved_model_phases(target_solver, coord.best_model, wcnf.orig_vars);
@@ -1965,7 +2018,7 @@ int main(int argc, char** argv) {
                             CaDiCaL::GlassBox::set_saved_model_phases(target_solver, coord.best_model, wcnf.orig_vars);
                             if (nuwls.eligible() && !coord.optimal_by_bounds()) {
                                 // Run polish to local optimality (no fixed duration!)
-                                nuwls.search(coord, 80000ULL, 0.20, true);
+                                local_search(80000ULL, 0.20, true);
                                 if (is_primal) sync_primal_bound();
                             }
                         } else if (m_feas) {
@@ -2104,7 +2157,7 @@ int main(int argc, char** argv) {
                     ++drops;
                     sync_primal_bound();
                     if (nuwls.eligible() && !coord.optimal_by_bounds()) {
-                        nuwls.search(coord, 80000ULL, 0.20, true);
+                        local_search(80000ULL, 0.20, true);
                         sync_primal_bound();
                     }
                     falsified.erase(std::remove_if(falsified.begin(), falsified.end(), [&](int b) {
@@ -2136,6 +2189,7 @@ int main(int argc, char** argv) {
 
         auto t_lsu = std::chrono::steady_clock::now();
         if (nuwls.has_near_feas) {
+            coord.trace("hint");
             CaDiCaL::GlassBox::set_saved_model_phases(*primal_solver, nuwls.near_feas_model, wcnf.orig_vars);
             nuwls.has_near_feas = false;
         } else {
@@ -2195,7 +2249,7 @@ int main(int argc, char** argv) {
                 sync_primal_bound();
                 CaDiCaL::GlassBox::set_saved_model_phases(*primal_solver, coord.best_model, wcnf.orig_vars);
                 if (nuwls.eligible() && !coord.optimal_by_bounds()) {
-                    nuwls.search(coord, 80000ULL, 0.20, true);
+                    local_search(80000ULL, 0.20, true);
                     sync_primal_bound();
                 }
             } else {
@@ -2273,7 +2327,7 @@ int main(int argc, char** argv) {
                     ++drops;
                     sync_primal_bound();
                     if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
-                        nuwls.search(coord, 60000ULL, 0.15, true);
+                        local_search(60000ULL, 0.15, true);
                         sync_primal_bound();
                     }
                     CaDiCaL::GlassBox::set_saved_model_phases(*primal_solver, coord.best_model, wcnf.orig_vars);
@@ -2299,6 +2353,7 @@ int main(int argc, char** argv) {
     };
 
     g_telemetry.enter(TelemetryStats::Phase::Dual);
+    coord.trace("phase");
     // Stage 3: Fast Sprint MRS-Beaver on WARM CLEAN dual_solver BEFORE OLL adds a single Totalizer!
     // (Zero solver copy overhead in 0-4s -> protects dev30 5s sprint AND keeps primal/dual isolated afterwards!)
     if (!force_lsu && !force_native_prop && coord.has_model && !coord.optimal_by_bounds()) {
@@ -2306,7 +2361,7 @@ int main(int argc, char** argv) {
         double sprint_wall = (size_scale > 4.0) ? 0.50 : 1.15;
         uint64_t drops = run_beaver_wave(dual_solver, false, sprint_conf, sprint_wall, 0ULL);
         if (drops > 0 && !coord.optimal_by_bounds() && nuwls.eligible()) {
-            nuwls.search(coord, 350000ULL, 0.35, false);
+            local_search(350000ULL, 0.35, false);
         }
     }
 
@@ -2873,7 +2928,7 @@ int main(int argc, char** argv) {
                     if (imp) {
                         sync_primal_bound();
                         if (nuwls.eligible() && !coord.optimal_by_bounds()) {
-                            nuwls.search(coord, 80000ULL, 0.20, true);
+                            local_search(80000ULL, 0.20, true);
                             sync_primal_bound();
                         }
                         harden_above_gap();
@@ -3562,7 +3617,7 @@ int main(int argc, char** argv) {
                 if (coord.try_model(std::move(m))) {
                     sync_warm_tot_bound();
                     if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
-                        nuwls.search(coord, 80000ULL, 0.40, true);
+                        local_search(80000ULL, 0.40, true);
                         sync_warm_tot_bound();
                     }
                     CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, coord.best_model, wcnf.orig_vars);
@@ -3655,7 +3710,7 @@ int main(int argc, char** argv) {
             if (!all_init_unit && !should_stop()) run_quantized_lsu(4000, 0.5);
         }
         if (nuwls.eligible() && !should_stop() && !coord.optimal_by_bounds()) {
-            nuwls.search(coord, 50000ULL, 0.2, false);
+            local_search(50000ULL, 0.2, false);
         }
         if (!should_stop() && !coord.optimal_by_bounds() && ensure_primal_built() && run_primal_lsu(50000, 2.0)) {
             coord.claim_optimum("dual_split_lsu", true, format_stats("dual_split_lsu").c_str());
@@ -3694,7 +3749,7 @@ int main(int argc, char** argv) {
                 sat_calls, obv_conf, obv_wall, 101ULL + static_cast<uint64_t>(obv_wave_id++) * 1009ULL,
                 extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {}, tiers);
             if (drops > 0 && nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
-                nuwls.search(coord, 150000ULL, 0.25, true);
+                local_search(150000ULL, 0.25, true);
             }
             if (coord.ub == ub0) break;
         }
@@ -3715,6 +3770,7 @@ int main(int argc, char** argv) {
     }
 
     g_telemetry.enter(TelemetryStats::Phase::Second);
+    coord.trace("phase");
     // S2: Improvement-Extended NuWLS Runway + Connected Windowed LNS + Polosat
     if (!exact_track && !force_lsu && !force_native_prop && !should_stop() &&
         coord.has_model && !coord.optimal_by_bounds()) {
@@ -3723,6 +3779,7 @@ int main(int argc, char** argv) {
             if (!second_spent) second_slice();
             if (nuwls.has_near_feas && !should_stop() && !coord.optimal_by_bounds()) {
                 __uint128_t ub_pre = coord.ub;
+                coord.trace("hint");
                 CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, nuwls.near_feas_model, wcnf.orig_vars);
                 nuwls.has_near_feas = false;
                 nuwls.near_feas_cost = ~static_cast<__uint128_t>(0);
@@ -3730,13 +3787,14 @@ int main(int argc, char** argv) {
                 ScopedTerminator rg(dual_solver, &rt);
                 dual_solver.limit("conflicts", 600);
                 int rr = dual_solver.solve();
+                coord.trace("repair", rr);
                 dual_solver.limit("conflicts", -1);
                 ++sat_calls;
                 if (rr == 10) {
                     auto rm = extract_model_from(dual_solver);
                     if (coord.try_model(std::move(rm)) && coord.ub < ub_pre && !should_stop()) {
                         export_units_to_nuwls();
-                        nuwls.search(coord, 8000000ULL, std::min(4.0, s2_sls_wall), false, 1.2, 2.0);
+                        local_search(8000000ULL, std::min(4.0, s2_sls_wall), false, 1.2, 2.0);
                     }
                 }
             }
@@ -3779,6 +3837,7 @@ int main(int argc, char** argv) {
         ? std::clamp<uint64_t>(nh * 2ULL + 20000ULL, 30000ULL, 220000ULL)
         : std::clamp<uint64_t>(static_cast<uint64_t>(static_cast<double>(std::max<size_t>(nh, 10000)) * 0.35), 30000ULL, 180000ULL);
     g_telemetry.enter(TelemetryStats::Phase::Loop);
+    coord.trace("phase");
     if (!exact_track && all_init_unit && coord.has_model && !coord.optimal_by_bounds()) {
         try_activate_warm_tot(upfront_tot_cap);
     }
@@ -3878,7 +3937,7 @@ int main(int argc, char** argv) {
                     extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
                         sync_warm_tot_bound();
                         if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
-                            nuwls.search(coord, 60000ULL, 0.40, true);
+                            local_search(60000ULL, 0.40, true);
                             sync_warm_tot_bound();
                         }
                     }, &ps_opt, !compact_tot);
@@ -3895,12 +3954,13 @@ int main(int argc, char** argv) {
                                       : std::min(12.0, std::clamp(log_obj * 0.45, 2.0, 4.0) * std::sqrt(eff_m));
                 double sls_fut = lsu_stalled ? 2.2 : 1.2;
                 export_units_to_nuwls();
-                uint64_t actual_flips = nuwls.search(coord, flips_b, safety_w, false, sls_fut, 2.0);
+                uint64_t actual_flips = local_search(flips_b, safety_w, false, sls_fut, 2.0);
                 if (actual_flips == 0 && !nuwls.has_near_feas) arm_executed = false;
                 work_spent = std::max(1.0, static_cast<double>(actual_flips) / 25.0);
                 sync_warm_tot_bound();
                 // SLS Near-Feasible -> Warm CDCL Micro-Repair Handoff (turns near-feas SLS valleys into verified models!)
                 if (nuwls.has_near_feas && !should_stop() && !coord.optimal_by_bounds()) {
+                    coord.trace("hint");
                     CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, nuwls.near_feas_model, wcnf.orig_vars);
                     nuwls.has_near_feas = false;
                     nuwls.near_feas_cost = ~static_cast<__uint128_t>(0);
@@ -3908,6 +3968,7 @@ int main(int argc, char** argv) {
                     ScopedTerminator rg(dual_solver, &rt);
                     dual_solver.limit("conflicts", 250);
                     int rr = dual_solver.solve();
+                    coord.trace("repair", rr);
                     dual_solver.limit("conflicts", -1);
                     ++sat_calls;
                     if (rr == 10) {
@@ -3915,7 +3976,7 @@ int main(int argc, char** argv) {
                         if (coord.try_model(std::move(rm))) {
                             sync_warm_tot_bound();
                             if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
-                                nuwls.search(coord, 60000ULL, 0.12, true);
+                                local_search(60000ULL, 0.12, true);
                                 sync_warm_tot_bound();
                             }
                         }
@@ -3936,7 +3997,7 @@ int main(int argc, char** argv) {
                     g_telemetry.enabled ? &g_telemetry.cardinality_windows : nullptr, exact_window_unlock);
                 if (sat_calls == calls0) arm_executed = false;
                 if (win_d > 0 && nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
-                    nuwls.search(coord, 150000ULL, 0.25, true);
+                    local_search(150000ULL, 0.25, true);
                     sync_warm_tot_bound();
                 }
                 work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
@@ -3950,7 +4011,7 @@ int main(int argc, char** argv) {
                     sat_calls, std::min(conf_b, 12000), safety_w, static_cast<uint64_t>(obv_wave_id++) * 7919ULL,
                     extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_warm_tot_bound(); });
                 if (obv_d > 0 && nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
-                    nuwls.search(coord, 150000ULL, 0.25, true);
+                    local_search(150000ULL, 0.25, true);
                     sync_warm_tot_bound();
                 }
                 work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
@@ -4001,7 +4062,7 @@ int main(int argc, char** argv) {
             w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
             w_engine.sync_exact_rem_bound(dual_solver, wcnf, coord, w_gcd);
             if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
-                nuwls.search(coord, 60000ULL, 0.40, true);
+                local_search(60000ULL, 0.40, true);
                 w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
                 w_engine.sync_exact_rem_bound(dual_solver, wcnf, coord, w_gcd);
             }
@@ -4149,12 +4210,13 @@ int main(int argc, char** argv) {
                 double sls_fut = (lsu_stalled && obj_density >= 0.60) ? 2.6 : 1.3;
                 double sls_pat = (!has_exact_w_enc && lsu_stalled && obj_density >= 0.60) ? 3.0 : 2.0;
                 export_units_to_nuwls();
-                uint64_t actual_flips = nuwls.search(coord, flips_b, safety_w, false, sls_fut, sls_pat);
+                uint64_t actual_flips = local_search(flips_b, safety_w, false, sls_fut, sls_pat);
                 work_spent = std::max(1.0, static_cast<double>(actual_flips) / 25.0);
                 w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
                 w_engine.sync_exact_rem_bound(dual_solver, wcnf, coord, w_gcd);
                 // SLS Near-Feasible -> Warm CDCL Micro-Repair Handoff on Weighted!
                 if (nuwls.has_near_feas && !should_stop() && !coord.optimal_by_bounds()) {
+                    coord.trace("hint");
                     CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, nuwls.near_feas_model, wcnf.orig_vars);
                     nuwls.has_near_feas = false;
                     nuwls.near_feas_cost = ~static_cast<__uint128_t>(0);
@@ -4162,6 +4224,7 @@ int main(int argc, char** argv) {
                     ScopedTerminator rg(dual_solver, &rt);
                     dual_solver.limit("conflicts", 250);
                     int rr = dual_solver.solve();
+                    coord.trace("repair", rr);
                     dual_solver.limit("conflicts", -1);
                     ++sat_calls;
                     if (rr == 10) {
@@ -4275,7 +4338,7 @@ int main(int argc, char** argv) {
             uint64_t flips_b = static_cast<uint64_t>(1200000.0 * mult);
             double safety_w = std::min(16.0, 3.0 * std::sqrt(mult));
             export_units_to_nuwls();
-                uint64_t actual_flips = nuwls.search(coord, flips_b, safety_w, false, 0.9, 1.5);
+                uint64_t actual_flips = local_search(flips_b, safety_w, false, 0.9, 1.5);
             work_spent = std::max(1.0, static_cast<double>(actual_flips) / 25.0);
             sync_primal_bound();
             harden_above_gap();
@@ -4289,7 +4352,7 @@ int main(int argc, char** argv) {
                 extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
                     sync_primal_bound();
                     if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
-                        nuwls.search(coord, 50000ULL, 0.12, true);
+                        local_search(50000ULL, 0.12, true);
                         sync_primal_bound();
                     }
                 });
