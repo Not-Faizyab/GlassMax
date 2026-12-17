@@ -946,7 +946,13 @@ static void solve_bitboard_bnb(const WCNF& wcnf, Coordinator& coord) {
     coord.claim_optimum("bitboard_bnb", true, buf);
 }
 
+static constexpr char solver_version[] = "GlassMax v4.2-dev";
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
+        std::puts(solver_version);
+        return 0;
+    }
     auto t_start = std::chrono::steady_clock::now();
     g_telemetry.origin = g_telemetry.phase_start = t_start;
     std::string wcnf_path;
@@ -1120,8 +1126,8 @@ int main(int argc, char** argv) {
         shrink_ex(wcnf.soft_weights);
     }
     const size_t ns_total = wcnf.num_soft();
-    std::printf("c GlassMax v4.0-W2 | vars=%d hard=%zu soft=%zu base_cost=%s prep_up=%zu prep_sdrop=%zu prep_smerge=%zu parse=%.3fs rss=%zuM\n",
-                wcnf.orig_vars, wcnf.num_hard(), ns_total,
+    std::printf("c %s | vars=%d hard=%zu soft=%zu base_cost=%s prep_up=%zu prep_sdrop=%zu prep_smerge=%zu parse=%.3fs rss=%zuM\n",
+                solver_version, wcnf.orig_vars, wcnf.num_hard(), ns_total,
                 glassmax::u128_to_str(wcnf.base_cost).c_str(),
                 prep_st.units_propagated, prep_st.soft_sat_dropped, prep_st.soft_merged,
                 elapsed_sec(t_start), glassmax::current_rss_mb());
