@@ -27,6 +27,7 @@
 #include "v3_engine.hpp"
 #include "v3_weighted.hpp"
 #include "v3_prep.hpp"
+#include "v42_repair.hpp"
 #include "v3_nuwls.hpp"
 #include "v3_oll_prop.hpp"
 #include "wcnf.hpp"
@@ -1005,6 +1006,7 @@ int main(int argc, char** argv) {
     bool adjacent_slices = false;
     bool age_only = false;
     uint64_t replay_sprint = 0;
+    bool locked_repair = false;
     bool strict_batch = false;
     bool protect_heavy = false;
     auto restart = NuWLSEngine::Restart::Decimate;
@@ -1087,6 +1089,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        else if (std::strcmp(argv[i], "--locked-repair") == 0) locked_repair = true;
         else if (std::strcmp(argv[i], "--strict-batch") == 0) strict_batch = true;
         else if (std::strcmp(argv[i], "--nuwls-age-only") == 0) age_only = true;
         else if (std::strcmp(argv[i], "--nuwls-reset") == 0) restart = NuWLSEngine::Restart::Reset;
@@ -3335,6 +3338,43 @@ int main(int argc, char** argv) {
     auto lit_sat_cb = [&](int b, const std::vector<int8_t>& m) { return lit_satisfied_in_model(b, m); };
     auto stop_cb = [&]() { return should_stop(); };
 
+    auto repair_query = [&](int budget, double seconds) {
+        const auto start = std::chrono::steady_clock::now();
+        WallClockTerminator rt(seconds);
+        ScopedTerminator guard(dual_solver, &rt);
+        auto expired = [&]() { return should_stop() || elapsed_sec(start) >= seconds; };
+        const bool use_locks = locked_repair && all_init_unit && !exact_track &&
+            coord.has_model && nuwls.near_feas_cost < coord.ub &&
+            nuwls.near_feas_model.size() > static_cast<size_t>(wcnf.orig_vars) &&
+            init_obj.size() <= 100000;
+        nuwls.has_near_feas = false;
+        const auto proposal = nuwls.near_feas_cost;
+        nuwls.near_feas_cost = ~static_cast<__uint128_t>(0);
+        if (use_locks) {
+            std::vector<int> locks;
+            locks.reserve(init_obj.size());
+            __uint128_t price = wcnf.base_cost + init_lb_scaled * w_gcd;
+            size_t visited = 0;
+            for (const auto& [weight, b] : init_obj) {
+                if ((visited++ & 1023U) == 0 && expired()) return 0;
+                if (lit_sat_cb(b, nuwls.near_feas_model)) locks.push_back(b);
+                else price += weight * w_gcd;
+            }
+            if (price == proposal && !locks.empty()) {
+                const auto slack = std::min<__uint128_t>((coord.ub - 1 - price) / w_gcd, locks.size());
+                const auto before = sat_calls;
+                int res = repair_locked(dual_solver, locks, static_cast<size_t>(slack), budget, sat_calls, expired);
+                coord.trace("locked_calls", static_cast<int>(sat_calls - before));
+                return res;
+            }
+        }
+        dual_solver.limit("conflicts", budget);
+        int res = dual_solver.solve();
+        dual_solver.limit("conflicts", -1);
+        ++sat_calls;
+        return res;
+    };
+
     // True Core-Boosted Loandra LazyTotalizer on warm dual_solver
     glassmax_v3::LazyTotalizer warm_tot;
     bool warm_tot_active = false;
@@ -3798,15 +3838,8 @@ int main(int argc, char** argv) {
                 __uint128_t ub_pre = coord.ub;
                 coord.trace("hint");
                 CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, nuwls.near_feas_model, wcnf.orig_vars);
-                nuwls.has_near_feas = false;
-                nuwls.near_feas_cost = ~static_cast<__uint128_t>(0);
-                WallClockTerminator rt(0.60);
-                ScopedTerminator rg(dual_solver, &rt);
-                dual_solver.limit("conflicts", 600);
-                int rr = dual_solver.solve();
+                int rr = repair_query(600, 0.60);
                 coord.trace("repair", rr);
-                dual_solver.limit("conflicts", -1);
-                ++sat_calls;
                 if (rr == 10) {
                     auto rm = extract_model_from(dual_solver);
                     if (coord.try_model(std::move(rm)) && coord.ub < ub_pre && !should_stop()) {
@@ -3979,15 +4012,8 @@ int main(int argc, char** argv) {
                 if (nuwls.has_near_feas && !should_stop() && !coord.optimal_by_bounds()) {
                     coord.trace("hint");
                     CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, nuwls.near_feas_model, wcnf.orig_vars);
-                    nuwls.has_near_feas = false;
-                    nuwls.near_feas_cost = ~static_cast<__uint128_t>(0);
-                    WallClockTerminator rt(0.35);
-                    ScopedTerminator rg(dual_solver, &rt);
-                    dual_solver.limit("conflicts", 250);
-                    int rr = dual_solver.solve();
+                    int rr = repair_query(250, 0.35);
                     coord.trace("repair", rr);
-                    dual_solver.limit("conflicts", -1);
-                    ++sat_calls;
                     if (rr == 10) {
                         auto rm = extract_model_from(dual_solver);
                         if (coord.try_model(std::move(rm))) {
