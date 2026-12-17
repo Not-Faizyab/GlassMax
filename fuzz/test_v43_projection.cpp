@@ -1,3 +1,4 @@
+#include "v43_moves.hpp"
 #include "v43_projection.hpp"
 #include "v3_prep.hpp"
 #include <cassert>
@@ -37,6 +38,60 @@ static Model bits(int i) {
     return m;
 }
 
+static void validate(const Moves& s) {
+    Reference r;
+    assert(s.ready && evaluate_full(s.t,s.bits,r,never));
+    Model m;
+    assert(s.reconstruct(m,never) && m == r.model);
+    assert(s.cost == r.cost && s.bad == r.bad && s.hard == r.hard);
+    for (const auto* stack : {&s.objectives,&s.hard_targets})
+        for (size_t i = 0; i < stack->items.size(); ++i) assert(stack->pos[stack->items[i]] == int(i));
+    int bodies = 0;
+    for (size_t i = 0; i < s.count.size(); ++i) {
+        const auto& c = s.t.clauses[i];
+        int count = 0;
+        for (size_t j = c.begin; j < c.end; ++j) count += truth(s.bits,s.t.lits[j]);
+        assert(count == s.count[i]);
+        bool target = !count && s.mutable_count[i];
+        assert((s.hard_targets.pos[i]>=0) == (target && c.kind == Kind::Hard));
+        assert((s.objectives.pos[i]>=0) == ((target && c.kind == Kind::Soft) ||
+               (c.kind == Kind::Charge && s.top[c.group])));
+        assert((s.body_pos[i]>=0) == (target && c.kind == Kind::Body));
+        if (s.body_pos[i]>=0) assert(s.body_stack[s.body_pos[i]] == int(i));
+        bodies += !count && c.kind == Kind::Body;
+    }
+    assert(s.bodies == bodies);
+    for (size_t g = 0; g < s.top.size(); ++g)
+        for (int j = 0; j < s.top[g]; ++j) {
+            int pos = int(s.t.groups[g].begin)+j;
+            int id = s.body_stack[pos];
+            assert(s.body_pos[id] == pos && s.t.clauses[id].group == int(g));
+        }
+}
+
+static void test_moves(const View& t, const Model& m) {
+    Moves s(t);
+    assert(s.init(m,never));
+    validate(s);
+    s.stamp = UINT64_MAX;
+    for (int v = 1; v <= 6; ++v) {
+        Delta d;
+        if (!t.movable(v)) { assert(!s.evaluate(v,d,never)); continue; }
+        auto x = m;
+        x[v] ^= 1;
+        Reference r;
+        assert(evaluate_full(t,x,r,never));
+        assert(s.evaluate(v,d,never));
+        assert(d.cost == __int128(r.cost)-__int128(s.cost) && d.hard == r.hard-s.hard);
+        Delta scratch;
+        s.evaluate(7-v,scratch,never);
+        assert(s.commit(v,scratch,never) && scratch.cost == d.cost);
+        validate(s);
+        assert(s.commit(v,scratch,never) && scratch.cost == -d.cost);
+        validate(s);
+    }
+}
+
 static void oracle(const Formula& f, bool prep, int expected = -1) {
     auto w = f.active();
     if (prep) glassmax_v3::preprocess_wcnf(w,never);
@@ -49,6 +104,8 @@ static void oracle(const Formula& f, bool prep, int expected = -1) {
     assert(status == Status::Ready || status == Status::Empty);
     if (expected >= 0) assert(int(t.groups.size()) == expected);
     assert(t.clauses.size() == w.num_hard()+w.num_soft());
+    View raw;
+    assert(build(raw,w,{},false,never) == status && raw.owner == t.owner);
     int mask = 63;
     for (auto g : t.groups) mask &= ~(1 << (std::abs(g.blocker)-1));
     std::vector<Cost> minima(64,~Cost(0));
@@ -59,6 +116,8 @@ static void oracle(const Formula& f, bool prep, int expected = -1) {
         bool legal = true;
         for (int v = 1; v <= 6; ++v) if (t.fixed[v] && (t.fixed[v]>0) != bool(m[v])) legal = false;
         if (!legal) { assert(minima[i&mask] == ~Cost(0)); continue; }
+        test_moves(t,m);
+        test_moves(raw,m);
         Reference ref;
         assert(evaluate_full(t,m,ref,never));
         if (ref.hard) { assert(minima[i&mask] == ~Cost(0)); continue; }
@@ -137,5 +196,22 @@ int main() {
         }
         oracle(g,false,expected);
     }
+    WCNF high;
+    high.orig_vars = 6;
+    for (int i = 0; i < 10000; ++i) high.add_soft(1,{1,2});
+    assert(build(t,high,{},true,never) == Status::Empty);
+    Moves s(t);
+    assert(s.init(bits(0),never));
+    Delta d;
+    ticks = 0;
+    assert(!s.evaluate(1,d,[&] { return ++ticks == 2; }));
+    validate(s);
+    for (int i = 0; i < 100; ++i) {
+        assert(s.commit(1+rng()%2,d,never));
+        validate(s);
+    }
+    ticks = 0;
+    s.scanned = 0;
+    assert(!s.commit(1,d,[&] { return ++ticks == 4; }) && !s.ready);
     puts("Projection completion oracle passed");
 }

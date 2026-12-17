@@ -2,7 +2,7 @@ CXX := g++
 CXXFLAGS := -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Iinclude -Ithird_party/cadical/src
 DBGFLAGS := -std=c++20 -g -O1 -fsanitize=address,undefined -Wall -Wextra -Iinclude -Ithird_party/cadical/src
 CADICAL := third_party/cadical/build/libcadical.a
-DEPS := include/v43_projection.hpp include/v43_tighten.hpp include/v42_repair.hpp include/wcnf.hpp include/totalizer.hpp include/v3_engine.hpp include/v3_weighted.hpp include/v3_prep.hpp include/v3_nuwls.hpp include/v3_oll_prop.hpp third_party/cadical/src/glassbox.hpp
+DEPS := include/v43_moves.hpp include/v43_projection.hpp include/v43_tighten.hpp include/v42_repair.hpp include/wcnf.hpp include/totalizer.hpp include/v3_engine.hpp include/v3_weighted.hpp include/v3_prep.hpp include/v3_nuwls.hpp include/v3_oll_prop.hpp third_party/cadical/src/glassbox.hpp
 
 .PHONY: all debug test-frontier2 test-invariants test-regressions test-regressions-permitted clean
 
