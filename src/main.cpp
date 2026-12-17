@@ -987,7 +987,7 @@ static void solve_bitboard_bnb(const WCNF& wcnf, Coordinator& coord) {
     coord.claim_optimum("bitboard_bnb", true, buf);
 }
 
-static constexpr char solver_version[] = "GlassMax v4.2-dev";
+static constexpr char solver_version[] = "GlassMax v4.3-dev";
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
