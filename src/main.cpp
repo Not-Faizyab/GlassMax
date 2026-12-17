@@ -3,6 +3,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <charconv>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
@@ -1003,6 +1004,7 @@ int main(int argc, char** argv) {
     bool nuwls_incumbent_first = false;
     bool adjacent_slices = false;
     bool age_only = false;
+    uint64_t replay_sprint = 0;
     bool strict_batch = false;
     bool protect_heavy = false;
     auto restart = NuWLSEngine::Restart::Decimate;
@@ -1076,6 +1078,15 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--telemetry") == 0) g_telemetry.enabled = true;
         else if (std::strcmp(argv[i], "--alternate-tiers") == 0) g_telemetry.tiers.alternate = true;
         else if (std::strcmp(argv[i], "--protect-heavy") == 0) protect_heavy = true;
+        else if (std::strcmp(argv[i], "--replay-sprint") == 0) {
+            if (++i >= argc) return 1;
+            const char* end = argv[i] + std::strlen(argv[i]);
+            auto parsed = std::from_chars(argv[i], end, replay_sprint);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || !replay_sprint) {
+                std::fprintf(stderr, "Expected a positive flip count for --replay-sprint\n");
+                return 1;
+            }
+        }
         else if (std::strcmp(argv[i], "--strict-batch") == 0) strict_batch = true;
         else if (std::strcmp(argv[i], "--nuwls-age-only") == 0) age_only = true;
         else if (std::strcmp(argv[i], "--nuwls-reset") == 0) restart = NuWLSEngine::Restart::Reset;
@@ -1728,7 +1739,10 @@ int main(int argc, char** argv) {
             const auto t_sprint = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
             const __uint128_t before_sprint = coord.ub;
             glassmax_v3::NuWLSEngine::InitialSearchStats initial_stats;
-            const uint64_t flips = local_search(sprint_flips, sprint_wall, false, 1.50, 1.20,
+            // Diagnostic replay changes only the initial sprint. Retain both safety ceilings.
+            if (replay_sprint) sprint_flips = std::min(sprint_flips, replay_sprint);
+            const uint64_t flips = local_search(sprint_flips, sprint_wall, false,
+                                                replay_sprint ? 0.0 : 1.50, replay_sprint ? 0.0 : 1.20,
                                                 nuwls_incumbent_first,
                                                 g_telemetry.enabled ? &initial_stats : nullptr);
             if (g_telemetry.enabled) {
@@ -2360,6 +2374,7 @@ int main(int argc, char** argv) {
         int sprint_conf = (size_scale > 4.0) ? 1600 : 6000;
         double sprint_wall = (size_scale > 4.0) ? 0.50 : 1.15;
         uint64_t drops = run_beaver_wave(dual_solver, false, sprint_conf, sprint_wall, 0ULL);
+        coord.trace("beaver");
         if (drops > 0 && !coord.optimal_by_bounds() && nuwls.eligible()) {
             local_search(350000ULL, 0.35, false);
         }
@@ -3748,6 +3763,7 @@ int main(int argc, char** argv) {
                 dual_solver, wcnf, coord, init_obj, all_init_unit,
                 sat_calls, obv_conf, obv_wall, 101ULL + static_cast<uint64_t>(obv_wave_id++) * 1009ULL,
                 extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {}, tiers);
+            coord.trace("obv");
             if (drops > 0 && nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
                 local_search(150000ULL, 0.25, true);
             }
@@ -3763,6 +3779,7 @@ int main(int argc, char** argv) {
         double cb_wall = exact_track ? 5.00 : 2.50;
         uint64_t cores0 = cores_found;
         run_dual_oll_slice(cb_conf, cb_wall);
+        coord.trace("oll");
         if (!exact_track && (cores_found - cores0) >= 4ULL && !dual_halted_safely &&
             !should_stop() && !coord.optimal_by_bounds() && glassmax::rss_budget_ok(64, 1024)) {
             run_dual_oll_slice(3500, 3.00);
