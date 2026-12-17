@@ -1,3 +1,4 @@
+#include "v43_walk.hpp"
 #include "v43_moves.hpp"
 #include "v43_projection.hpp"
 #include "v3_prep.hpp"
@@ -129,7 +130,51 @@ static void oracle(const Formula& f, bool prep, int expected = -1) {
     assert(best == *std::min_element(minima.begin(),minima.end()));
 }
 
+struct Witness {
+    const WCNF& w;
+    Model best_model;
+    Cost ub = 0;
+    Witness(const WCNF& w, Model m) : w(w), best_model(m) {
+        assert(w.verify_and_eval(m,ub));
+    }
+    bool try_model(const Model& m, Cost* price, bool* feasible) {
+        *feasible = w.verify_and_eval(m,*price);
+        assert(*feasible && *price < ub);
+        ub = *price;
+        best_model = m;
+        return true;
+    }
+};
+
+static void test_walk() {
+    Formula f{{{7,{-1}},{0,{1,3}},{0,{1,4}},{3,{-3}},{3,{-4}}}};
+    const auto w = f.active();
+    uint64_t fingerprint = 0;
+    for (bool project : {false,true}) {
+        Witness a(w,bits(1)), b(w,bits(1));
+        auto r = walk(w,{},project,a,5000,never);
+        auto q = walk(w,{},project,b,5000,never);
+        assert(!r.failed && r.used && r.moves == 5000 && q.moves == r.moves);
+        assert(q.reversals == r.reversals && q.scanned == r.scanned && q.gains == r.gains);
+        assert(a.ub == b.ub && a.best_model == b.best_model);
+        if (project) assert(r.fingerprint == fingerprint && r.freed && r.gains && a.ub == 19);
+        else fingerprint = r.fingerprint;
+    }
+    Witness paid(w,bits(13));
+    auto r = walk(w,{},true,paid,0,never);
+    assert(r.seed_gain && !r.gains && paid.ub == 19 && !paid.best_model[1]);
+    Witness fixed(w,bits(1));
+    auto q = walk(w,{-3,-4},true,fixed,100,never);
+    assert(q.used && !q.failed && !q.moves && std::string(q.reason) == "no_target");
+    auto stopped = walk(w,{},true,paid,100,[] { return true; });
+    assert(!stopped.used && !stopped.failed);
+    Witness incorrect(w,bits(1));
+    incorrect.ub = 1;
+    assert(walk(w,{},true,incorrect,100,never).failed);
+}
+
 int main() {
+    test_walk();
     Formula base{{{7,{-1}}, {0,{1,3}}, {0,{1,4}}, {3,{5}}}};
     View t;
     assert(build(t,base.active(),{},true,never) == Status::Ready);

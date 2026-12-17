@@ -1,4 +1,3 @@
-#include "v43_tighten.hpp"
 #include <string_view>
 #define CADICAL_PROP_V2 1
 #include <algorithm>
@@ -27,6 +26,8 @@
 #include "glassbox.hpp"
 #include "totalizer.hpp"
 #include "v3_engine.hpp"
+#include "v43_tighten.hpp"
+#include "v43_walk.hpp"
 #include "v3_weighted.hpp"
 #include "v3_prep.hpp"
 #include "v42_repair.hpp"
@@ -1021,11 +1022,23 @@ int main(int argc, char** argv) {
     bool force_v3_bmo_w = false;
     bool exact_track = false;
     bool trace = false;
+    enum class Walk { Off, Raw, Groups } walk = Walk::Off;
     bool rounds = false, rounds_sat = false, incompatible = false;
     double time_limit_sec = 0.0;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view option(argv[i]);
+        if (option == "--v43-walk") {
+            const std::string_view value = ++i < argc ? argv[i] : "";
+            if (value != "raw" && value != "groups") {
+                std::fprintf(stderr, "Expected --v43-walk raw or groups\n");
+                return 1;
+            }
+            const auto requested = value == "raw" ? Walk::Raw : Walk::Groups;
+            if (walk != Walk::Off && walk != requested) incompatible = true;
+            walk = requested;
+            continue;
+        }
         if (option == "--v43-rounds" || option == "--v43-rounds-sat") {
             const bool sat = option == "--v43-rounds-sat";
             if (rounds && sat != rounds_sat) incompatible = true;
@@ -1126,10 +1139,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (rounds && (!nuwls_incumbent_first || incompatible || !time_limit_sec ||
+    if ((rounds || walk != Walk::Off) &&
+        (!nuwls_incumbent_first || (rounds && walk != Walk::Off) || incompatible || !time_limit_sec ||
                    time_limit_sec >= std::chrono::duration<double>(
                        std::chrono::steady_clock::time_point::max() - std::chrono::steady_clock::now()).count())) {
-        std::fprintf(stderr, "Seeded rounds require --nuwls-incumbent-first, a representable "
+        std::fprintf(stderr, "UW experiments require --nuwls-incumbent-first, a representable "
                              "--time-limit and standard anytime options\n");
         return 1;
     }
@@ -1859,6 +1873,11 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (walk != Walk::Off && g_telemetry.enabled &&
+        (!coord.has_model || coord.optimal_by_bounds() || !nuwls.eligible()))
+        std::fprintf(stderr, "c v43_walk mode=%c actual=A reason=unavailable\n",
+                     walk == Walk::Groups ? 'E' : 'D');
+
     // Stage 2: Initial Sprint Persistent NuWLS (progress-gated: fast futility exit on stall, extend modestly while descending)
     if (!force_lsu && !force_native_prop && coord.has_model && !coord.optimal_by_bounds()) {
         if (nuwls.eligible()) {
@@ -1871,32 +1890,83 @@ int main(int argc, char** argv) {
             for (int u : shared_u_units) nuwls.import_fixed_lit(u);
             uint64_t sprint_flips = (size_scale > 4.0) ? 2500000ULL : 10000000ULL;
             double sprint_wall = (size_scale > 4.0) ? 2.20 : 4.50;
-            const auto t_sprint = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
+            const auto t_sprint = (g_telemetry.enabled || walk != Walk::Off) ? std::chrono::steady_clock::now() : t_start;
             const __uint128_t before_sprint = coord.ub;
             glassmax_v3::NuWLSEngine::InitialSearchStats initial_stats;
             // Diagnostic replay changes only the initial sprint. Retain both safety ceilings.
             if (replay_sprint) sprint_flips = std::min(sprint_flips, replay_sprint);
-            const uint64_t flips = local_search(sprint_flips, sprint_wall, false,
-                                                replay_sprint ? 0.0 : 1.50, replay_sprint ? 0.0 : 1.20,
-                                                nuwls_incumbent_first,
-                                                g_telemetry.enabled ? &initial_stats : nullptr);
-            if (g_telemetry.enabled) {
-                std::fprintf(stderr, "c nuwls_initial ready=%d hard=%u seeded=%d rejected=%d initially_feasible=%d "
-                             "decimation_improved=%d delayed_sync=%d build=%.6f sprint=%.6f "
-                             "flips=%llu feasible_flips=%llu before=%s after=%s "
-                             "weight_opportunities=%llu weight_extra=%llu weight_skipped=%llu weight_updates=%llu "
-                             "weight_refresh=%.6f\n",
-                             nuwls.ready, nuwls.nh, initial_stats.seeded, initial_stats.seed_rejected,
-                             initial_stats.initially_feasible, initial_stats.decimation_improved,
-                             initial_stats.delayed_sync, std::chrono::duration<double>(t_sprint - t_build).count(),
-                             elapsed_sec(t_sprint), static_cast<unsigned long long>(flips),
-                             static_cast<unsigned long long>(initial_stats.feasible_flips),
-                             glassmax::u128_to_str(before_sprint).c_str(), glassmax::u128_to_str(coord.ub).c_str(),
-                             static_cast<unsigned long long>(initial_stats.weight_update_opportunities),
-                             static_cast<unsigned long long>(initial_stats.weight_extra_updates),
-                             static_cast<unsigned long long>(initial_stats.weight_skipped_updates),
-                             static_cast<unsigned long long>(initial_stats.soft_weight_updates),
-                             initial_stats.soft_weight_refresh_seconds);
+            bool replaced = false;
+            if (walk != Walk::Off) {
+                using namespace glassmax_v3::projection;
+                const bool project = walk == Walk::Groups;
+                const auto cutoff = std::min(g_global_deadline, t_sprint +
+                    std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(sprint_wall)));
+                auto stop = [&] { return Clock::now() >= cutoff || should_stop(); };
+                Trial trial;
+                trial.canonical = before_sprint;
+                if (nuwls.is_ready() && nuwls.nh && !stop()) {
+                    if (!nuwls.compatible_model(coord.best_model)) {
+                        if (!should_stop()) std::fprintf(stderr, "invariant_failure walk seed\n");
+                        coord.emit_anytime_and_exit();
+                    }
+                    trial = glassmax_v3::projection::walk(wcnf, shared_u_units, project, coord, sprint_flips, stop);
+                }
+                const auto handoff = Clock::now();
+                replaced = trial.used;
+                if (trial.failed) {
+                    std::fprintf(stderr, "invariant_failure walk %s\n", trial.reason);
+                    coord.emit_anytime_and_exit();
+                }
+                if (replaced && !should_stop()) {
+                    if (!nuwls.seed_from_incumbent(coord.best_model, coord.ub)) {
+                        if (!should_stop()) std::fprintf(stderr, "invariant_failure walk handoff\n");
+                        coord.emit_anytime_and_exit();
+                    }
+                    nuwls.has_last_seen_ub = true;
+                    nuwls.last_seen_ub = coord.ub;
+                }
+                if (g_telemetry.enabled) {
+                    const char mode = project ? 'E' : 'D';
+                    std::fprintf(stderr, "c v43_walk mode=%c actual=%c reason=%s seed=%llx unit=%d "
+                        "groups=%zu projected=%zu bodies=%zu entry=%s canonical=%s after=%s "
+                        "moves=%lu evaluations=%lu scanned=%lu reversals=%lu returns=%lu broken=%.6f "
+                        "freed=%lu progress=%lu changes=%lu seed_gain=%lu gains=%lu build=%.6f "
+                        "search=%.6f reconstruct=%.6f verify=%.6f handoff=%.6f slot=%.6f elapsed=%.6f\n",
+                        mode, replaced ? mode : 'A', trial.reason, (unsigned long long)trial.fingerprint,
+                        !nuwls.is_weighted, trial.groups, project && replaced ? trial.groups : 0, trial.covered,
+                        u128_to_str(before_sprint).c_str(), u128_to_str(trial.canonical).c_str(),
+                        u128_to_str(coord.ub).c_str(), trial.moves, trial.evaluations, trial.scanned,
+                        trial.reversals, trial.returns, trial.infeasible, trial.freed, trial.progress,
+                        trial.changes, trial.seed_gain, trial.gains, trial.build, trial.search,
+                        trial.reconstruction, trial.verify, elapsed_sec(handoff),
+                        std::chrono::duration<double>(handoff-t_sprint).count(), elapsed_sec(t_start));
+                }
+                if (should_stop()) coord.emit_anytime_and_exit();
+                sprint_wall = std::chrono::duration<double>(cutoff-Clock::now()).count();
+            }
+            if (!replaced && sprint_wall > 0) {
+                const uint64_t flips = local_search(sprint_flips, sprint_wall, false,
+                                                    replay_sprint ? 0.0 : 1.50, replay_sprint ? 0.0 : 1.20,
+                                                    nuwls_incumbent_first,
+                                                    g_telemetry.enabled ? &initial_stats : nullptr);
+                if (g_telemetry.enabled) {
+                    std::fprintf(stderr, "c nuwls_initial ready=%d hard=%u seeded=%d rejected=%d initially_feasible=%d "
+                                 "decimation_improved=%d delayed_sync=%d build=%.6f sprint=%.6f "
+                                 "flips=%llu feasible_flips=%llu before=%s after=%s "
+                                 "weight_opportunities=%llu weight_extra=%llu weight_skipped=%llu weight_updates=%llu "
+                                 "weight_refresh=%.6f\n",
+                                 nuwls.ready, nuwls.nh, initial_stats.seeded, initial_stats.seed_rejected,
+                                 initial_stats.initially_feasible, initial_stats.decimation_improved,
+                                 initial_stats.delayed_sync, std::chrono::duration<double>(t_sprint - t_build).count(),
+                                 elapsed_sec(t_sprint), static_cast<unsigned long long>(flips),
+                                 static_cast<unsigned long long>(initial_stats.feasible_flips),
+                                 glassmax::u128_to_str(before_sprint).c_str(), glassmax::u128_to_str(coord.ub).c_str(),
+                                 static_cast<unsigned long long>(initial_stats.weight_update_opportunities),
+                                 static_cast<unsigned long long>(initial_stats.weight_extra_updates),
+                                 static_cast<unsigned long long>(initial_stats.weight_skipped_updates),
+                                 static_cast<unsigned long long>(initial_stats.soft_weight_updates),
+                                 initial_stats.soft_weight_refresh_seconds);
+                }
             }
             if (adjacent_slices && !exact_track && !force_bnb && !force_v3_cblsu &&
                 !force_v3_bmo_w && !force_dual_split && all_init_unit && !nuwls.is_weighted &&

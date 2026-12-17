@@ -38,7 +38,11 @@ def check(lines, clauses):
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / 'small.wcnf'
     sat = seed + ['--v43-rounds-sat']
-    for bad in (rounds, limit + rounds + sat, sat, limit + rounds + ['--track', 'exact'], limit + rounds + ['--test-lsu'],
+    raw = seed + ['--v43-walk', 'raw']
+    groups = seed + ['--v43-walk', 'groups']
+    for bad in (raw, groups, limit + raw + groups, limit + rounds + raw, limit + groups + sat,
+                limit + seed + ['--v43-walk'], limit + seed + ['--v43-walk', 'typo'],
+                limit + raw + ['--track', 'exact'], limit + groups + ['--no-amo'], rounds, limit + rounds + sat, sat, limit + rounds + ['--track', 'exact'], limit + rounds + ['--test-lsu'],
                 limit + rounds + ['--no-min'], limit + rounds + ['--nuwls-reset'],
                 limit + rounds + ['--time-limit', '1'], limit + ['--v43-rounds'],
                 limit + rounds + ['--v43-unknown'], rounds + ['--time-limit'],
@@ -71,6 +75,18 @@ with tempfile.TemporaryDirectory() as tmp:
     assert 'nuwls_initial' not in log and 'second_slice' not in log
     assert 'v43_' not in run(partial, sat)
     assert 'actual=A' in run(partial, sat + ['--telemetry'], True)
+
+    grouped = [(10, [1, 2]), (10, [1, -2]), (1, [-1])]
+    hashes = []
+    for policy, label in ((raw, 'D'), (groups, 'E')):
+        log = run(grouped, policy + ['--telemetry', '--strict'])
+        assert f'actual={label}' in log and 'groups=1 ' in log and 'nuwls_initial' not in log, log
+        hashes.append(log.split(' seed=')[1].split()[0])
+        assert 'v43_' not in run(grouped, policy)
+        assert 'actual=A' in run(partial, policy + ['--telemetry'])
+        assert 'actual=A' in run(grouped, policy + ['--telemetry'], True)
+    assert hashes[0] == hashes[1]
+    run(partial, rounds)
 
     # Interrupt only after publication, using a watchdog even for the blocking read.
     import selectors
