@@ -147,7 +147,6 @@ public:
 
     std::vector<DualCore> staged_dcores;
     bool has_staged_dcores = false;
-    uint64_t core_sync_count = 0;
 
     __uint128_t dual_lb_sum = 0;
     __uint128_t raw_trail_cost = 0;
@@ -210,7 +209,6 @@ public:
     void apply_staged_cores() {
         if (!has_staged_dcores || !level_starts.empty()) return;
         has_staged_dcores = false;
-        ++core_sync_count;
         cores.clear();
         for (auto& lc : lit_cores) lc.clear();
         for (auto& e : obj) e.res_w = e.w;

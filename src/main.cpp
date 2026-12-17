@@ -490,13 +490,6 @@ struct Coordinator {
         return wcnf.base_cost + best_lb_scaled() * static_cast<__uint128_t>(w_gcd);
     }
 
-    uint64_t real_lb_clamped() const {
-        __uint128_t v = real_lb_128();
-        return (v > std::numeric_limits<uint64_t>::max())
-                   ? std::numeric_limits<uint64_t>::max()
-                   : static_cast<uint64_t>(v);
-    }
-
     bool lb_overshoot() const {
         return has_model && real_lb_128() > ub;
     }
@@ -687,18 +680,6 @@ struct Coordinator {
     }
     bool try_model(std::vector<int8_t>&& m, __uint128_t* out_cost = nullptr, bool* out_feas = nullptr) {
         return try_model_core(std::move(m), out_cost, out_feas);
-    }
-    bool try_model(const std::vector<int8_t>& m, uint64_t* out_cost) {
-        __uint128_t c = 0;
-        bool res = try_model_core(m, &c, nullptr);
-        if (out_cost) *out_cost = (c > std::numeric_limits<uint64_t>::max()) ? std::numeric_limits<uint64_t>::max() : static_cast<uint64_t>(c);
-        return res;
-    }
-    bool try_model(std::vector<int8_t>&& m, uint64_t* out_cost) {
-        __uint128_t c = 0;
-        bool res = try_model_core(std::move(m), &c, nullptr);
-        if (out_cost) *out_cost = (c > std::numeric_limits<uint64_t>::max()) ? std::numeric_limits<uint64_t>::max() : static_cast<uint64_t>(c);
-        return res;
     }
 
     // Invariant I3: fail-closed OPTIMUM FOUND certification
@@ -1193,11 +1174,9 @@ int main(int argc, char** argv) {
 
     uint64_t w_gcd = 0;
     size_t unit_pos_soft = 0, unit_neg_soft = 0, non_unit_softs = 0;
-    std::unordered_set<uint64_t> distinct_weights;
     for (size_t i = 0; i < ns_total; ++i) {
         const uint64_t sw = wcnf.soft_weights[i];
         w_gcd = (w_gcd == 0) ? sw : std::gcd(w_gcd, sw);
-        distinct_weights.insert(sw);
         const uint64_t sbeg = wcnf.soft_offsets[i], send = wcnf.soft_offsets[i + 1];
         if (send - sbeg == 1) {
             if (wcnf.soft_lits[sbeg] > 0) ++unit_pos_soft; else ++unit_neg_soft;
@@ -2281,7 +2260,6 @@ int main(int argc, char** argv) {
 
     // Gated Quantized-Weight Tier LSU (closes weighted primal cliff on 10^15 and >3500-soft weighted formulas!)
     __uint128_t q_lsu_scale = std::max<__uint128_t>(static_cast<__uint128_t>(1), init_max_w / static_cast<__uint128_t>(255));
-    uint64_t q_lsu_drops = 0;
     auto run_quantized_lsu = [&](int conf_budget_total, double safety_wall) -> uint64_t {
         if (all_init_unit || !coord.has_model || coord.optimal_by_bounds() || init_obj.empty()) return 0;
         if (!ensure_primal_built()) return 0;
@@ -2340,7 +2318,6 @@ int main(int argc, char** argv) {
             if (r == 10) {
                 auto m = extract_model_from(*primal_solver);
                 if (coord.try_model(std::move(m))) {
-                    ++q_lsu_drops;
                     ++drops;
                     sync_primal_bound();
                     if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
@@ -3380,7 +3357,6 @@ int main(int argc, char** argv) {
     bool warm_tot_active = false;
     bool warm_tot_core_boosted = false;
     bool warm_tot_level0_committed = false;
-    bool warm_tot_commit_allowed = true;
     __uint128_t warm_tot_base_lb = 0;
     uint64_t warm_tot_committed_K = std::numeric_limits<uint64_t>::max();
     uint64_t win_lns_builds = 0;
@@ -3397,7 +3373,7 @@ int main(int argc, char** argv) {
     };
 
     auto sync_warm_tot_bound = [&]() {
-        if (!warm_tot_active || exact_track || !warm_tot_commit_allowed) return;
+        if (!warm_tot_active || exact_track) return;
         uint64_t K = 0;
         if (!compute_warm_K(K)) return;
         if (K < warm_tot_committed_K && K < warm_tot.root_size()) {
@@ -3583,7 +3559,6 @@ int main(int argc, char** argv) {
         }
 
         // Anytime mode: commit Level-0 unit bound & freeze OLL (max Level-0 BCP + backbone probing!)
-        warm_tot_commit_allowed = true;
         if (!exact_track) {
             dual_halted_safely = true;
             if (target_K < warm_tot.root_size() && warm_tot.commit_unit_at_most(dual_solver, target_K)) {

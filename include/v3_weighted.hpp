@@ -573,7 +573,6 @@ public:
     // Peeling cursor on init_obj (which is sorted descending by scaled weight w_sc)
     size_t peeled_end = 0;               // [0 .. peeled_end) are proven-optimal BMO tiers!
     __uint128_t bmo_locked_lb_sc = 0;    // Exact scaled LB locked from completed BMO tiers
-    size_t hardened_count = 0;
     size_t bmo_tiers_peeled = 0;
 
     // Active (in-progress) BMO tier state so we can pause & resume across scheduler slices!
@@ -622,7 +621,6 @@ public:
     // Progressive Clustered-LSU state (when exact remainder doesn't fit)
     int cluster_bits = 6;                // 4 -> 6 -> 8 -> 10 -> 12 -> cycles with shifted band
     int cluster_band_shift = 0;
-    uint64_t cluster_waves = 0;
     uint64_t window_waves = 0;
 
     // Disjoint Global Hardening: commits -b at Level 0 whenever w_real(b) > ub - disjoint_lb!
@@ -659,7 +657,6 @@ public:
                 s.add(-b);
                 s.add(0);
                 ++newly;
-                ++hardened_count;
                 dual_halted_safely = true;
             }
         }
@@ -1408,7 +1405,6 @@ public:
         if (!coord.has_model || coord.optimal_by_bounds() || peeled_end >= init_obj.size()) return 0;
         auto t0 = std::chrono::steady_clock::now();
         uint64_t drops = 0;
-        ++cluster_waves;
 
         // Gather unfixed remaining softs + max weights
         __uint128_t max_rem_w = 0;

@@ -14,13 +14,8 @@ namespace glassmax_v3 {
 
 struct PrepStats {
     size_t units_propagated = 0;
-    size_t hard_dropped = 0;
-    size_t hard_deduped = 0;
     size_t soft_sat_dropped = 0;
-    size_t soft_ssr_lits = 0;
     size_t soft_merged = 0;
-    size_t unit_pairs_canceled = 0;
-    __uint128_t base_cost_gain = 0;
 };
 
 inline uint64_t pack_lit_pair(int a, int b) {
@@ -49,7 +44,6 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
     if (wcnf.unsat_hard || wcnf.orig_vars <= 0) return st;
 
     const int n = wcnf.orig_vars;
-    const __uint128_t base0 = wcnf.base_cost;
 
     // ------------------------------------------------------------------------
     // Pass 1: Exact Hard Unit Propagation to Fixpoint
@@ -215,7 +209,7 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
                     break;
                 }
             }
-            if (sat) { ++st.hard_dropped; continue; }
+            if (sat) continue;
             if (tmp.empty()) { wcnf.unsat_hard = true; return st; }
             new_hlits.insert(new_hlits.end(), tmp.begin(), tmp.end());
             new_hoff.push_back(static_cast<uint64_t>(new_hlits.size()));
@@ -321,13 +315,11 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
                             // Hard (-la v lb) => (la -> lb) => la is redundant while lb stays alive!
                             if (has_bin(-la, lb)) {
                                 dead_mask |= static_cast<uint16_t>(1U << a);
-                                ++st.soft_ssr_lits;
                                 break;
                             }
                             // Hard (la v -lb) => (lb -> la) => lb is redundant while la stays alive!
                             if (has_bin(la, -lb)) {
                                 dead_mask |= static_cast<uint16_t>(1U << b);
-                                ++st.soft_ssr_lits;
                             }
                         }
                     }
@@ -391,7 +383,6 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
                     wcnf.base_cost += c;
                     w -= c;
                     opp->second -= c;
-                    ++st.unit_pairs_canceled;
                     if (opp->second == 0) unit_soft_w.erase(opp);
                 }
                 if (w > 0) {
@@ -488,15 +479,12 @@ PrepStats preprocess_wcnf(glassmax::WCNF& wcnf, StopFn&& stop_fn) {
             if (seen_h.insert(cl).second) {
                 new_hlits.insert(new_hlits.end(), cl.begin(), cl.end());
                 new_hoff.push_back(static_cast<uint64_t>(new_hlits.size()));
-            } else {
-                ++st.hard_deduped;
             }
         }
         wcnf.hard_lits.swap(new_hlits);
         wcnf.hard_offsets.swap(new_hoff);
     }
 
-    st.base_cost_gain = (wcnf.base_cost >= base0) ? (wcnf.base_cost - base0) : 0ULL;
     return st;
 }
 
