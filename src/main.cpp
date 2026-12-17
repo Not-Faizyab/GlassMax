@@ -1,3 +1,4 @@
+#include "v43_tighten.hpp"
 #include <string_view>
 #define CADICAL_PROP_V2 1
 #include <algorithm>
@@ -1020,12 +1021,15 @@ int main(int argc, char** argv) {
     bool force_v3_bmo_w = false;
     bool exact_track = false;
     bool trace = false;
-    bool rounds = false, incompatible = false;
+    bool rounds = false, rounds_sat = false, incompatible = false;
     double time_limit_sec = 0.0;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view option(argv[i]);
-        if (option == "--v43-rounds") {
+        if (option == "--v43-rounds" || option == "--v43-rounds-sat") {
+            const bool sat = option == "--v43-rounds-sat";
+            if (rounds && sat != rounds_sat) incompatible = true;
+            rounds_sat = sat;
             rounds = true;
             continue;
         }
@@ -1759,12 +1763,13 @@ int main(int argc, char** argv) {
             else for (int u : shared_u_units) nuwls.import_fixed_lit(u);
         }
         if (should_stop()) coord.emit_anytime_and_exit();
+        const char mode = rounds_sat ? 'C' : 'B';
         if (fallback) {
             if (g_telemetry.enabled)
-                std::fprintf(stderr, "c v43_rounds mode=B actual=A fallback=%s unit=%d\n",
-                             fallback, all_init_unit && !nuwls.is_weighted);
+                std::fprintf(stderr, "c v43_rounds mode=%c actual=A fallback=%s unit=%d\n",
+                             mode, fallback, all_init_unit && !nuwls.is_weighted);
         } else {
-            const auto split = g_global_deadline;
+            const auto split = rounds_sat ? dispatch + (g_global_deadline - dispatch) / 2 : g_global_deadline;
             const auto entry = coord.ub;
             const auto initial_verify = g_telemetry.t_verify;
             unsigned long long calls = 0, productive = 0, flips = 0, feasible = 0;
@@ -1778,7 +1783,10 @@ int main(int argc, char** argv) {
                 const auto start = Clock::now();
                 const auto before = coord.ub;
                 if (!nuwls.begin_seeded_round(coord.best_model, before)) {
-                    if (!should_stop()) std::fprintf(stderr, "invariant_failure seeded round rebuild\n");
+                    if (!should_stop()) {
+                        std::fprintf(stderr, "invariant_failure seeded round rebuild\n");
+                        coord.emit_anytime_and_exit();
+                    }
                     reason = "seed_stop";
                     break;
                 }
@@ -1812,13 +1820,41 @@ int main(int argc, char** argv) {
                 if (!work && coord.ub == before) { reason = "zero"; break; }
             }
             if (g_telemetry.enabled)
-                std::fprintf(stderr, "c v43_rounds mode=B actual=B fallback=none unit=1 seed=%llx "
+                std::fprintf(stderr, "c v43_rounds mode=%c actual=%c fallback=none unit=1 seed=%llx "
                              "calls=%llu productive=%llu flips=%llu feasible=%llu entry=%s after=%s "
                              "setup=%.6f seconds=%.6f elapsed=%.6f verify=%.6f overrun=%.6f "
-                             "last_gain=%.6f reason=%s last=%s\n", hash, calls, productive, flips, feasible,
+                             "last_gain=%.6f reason=%s last=%s\n", mode, mode, hash, calls, productive, flips, feasible,
                              u128_to_str(entry).c_str(), u128_to_str(coord.ub).c_str(), setup,
                              elapsed_sec(dispatch), elapsed_sec(t_start), g_telemetry.t_verify - initial_verify,
                              overrun, last_gain, coord.optimal_by_bounds() ? "bounds" : reason, nuwls.exit_reason);
+            if (rounds_sat && !should_stop() && !coord.optimal_by_bounds()) {
+                const auto start = Clock::now();
+                const auto before = coord.ub;
+                const auto verify = g_telemetry.t_verify;
+                CaDiCaL::GlassBox::set_phase(dual_solver, CaDiCaL::GlassPhase::SAT_SEARCH);
+                auto solve_bound = [&](int lit) {
+                    CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, coord.best_model, wcnf.orig_vars);
+                    const double left = std::chrono::duration<double>(g_global_deadline - Clock::now()).count();
+                    if (left <= 0 || should_stop()) return 0;
+                    WallClockTerminator term(left);
+                    ScopedTerminator guard(dual_solver, &term);
+                    ScopedActiveSolver active(&dual_solver);
+                    dual_solver.assume(lit);
+                    return dual_solver.solve();
+                };
+                const auto result = glassmax_v3::tighten(dual_solver, dual_next_var, coord, init_obj,
+                    wcnf.base_cost, init_lb_scaled, w_gcd, live_clauses_est, should_stop,
+                    solve_bound, extract_model_from);
+                CaDiCaL::GlassBox::set_phase(dual_solver, CaDiCaL::GlassPhase::CORE_EXTRACT);
+                if (std::strcmp(result.reason, "invariant_failure") == 0)
+                    std::fprintf(stderr, "invariant_failure strict improvement\n");
+                if (g_telemetry.enabled)
+                    std::fprintf(stderr, "c v43_sat admitted=%d calls=%zu gains=%zu entry=%s after=%s "
+                                 "setup=%.6f seconds=%.6f elapsed=%.6f verify=%.6f reason=%s\n",
+                                 result.admitted, result.calls, result.gains, u128_to_str(before).c_str(),
+                                 u128_to_str(coord.ub).c_str(), result.setup, elapsed_sec(start),
+                                 elapsed_sec(t_start), g_telemetry.t_verify - verify, result.reason);
+            }
             coord.emit_anytime_and_exit();
         }
     }

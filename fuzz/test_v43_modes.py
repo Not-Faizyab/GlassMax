@@ -37,7 +37,8 @@ def check(lines, clauses):
 
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / 'small.wcnf'
-    for bad in (rounds, limit + rounds + ['--track', 'exact'], limit + rounds + ['--test-lsu'],
+    sat = seed + ['--v43-rounds-sat']
+    for bad in (rounds, limit + rounds + sat, sat, limit + rounds + ['--track', 'exact'], limit + rounds + ['--test-lsu'],
                 limit + rounds + ['--no-min'], limit + rounds + ['--nuwls-reset'],
                 limit + rounds + ['--time-limit', '1'], limit + ['--v43-rounds'],
                 limit + rounds + ['--v43-unknown'], rounds + ['--time-limit'],
@@ -65,6 +66,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert 'actual=A' in run(partial, rounds + ['--telemetry'], True)
     assert 'fallback=nonuniform' in run(partial[:-1] + [(2, [-2])], rounds + ['--telemetry'])
 
+    log = run(partial, sat + ['--telemetry'])
+    assert 'actual=C' in log and 'v43_sat admitted=1 calls=1 gains=0' in log and 'reason=exhausted' in log
+    assert 'nuwls_initial' not in log and 'second_slice' not in log
+    assert 'v43_' not in run(partial, sat)
+    assert 'actual=A' in run(partial, sat + ['--telemetry'], True)
+
     # Interrupt only after publication, using a watchdog even for the blocking read.
     import selectors
     with subprocess.Popen([binary, *rounds, '--time-limit', '5', str(path)],
@@ -81,7 +88,7 @@ with tempfile.TemporaryDirectory() as tmp:
             proc.terminate()
             rest, err = proc.communicate(timeout=10)
             assert proc.returncode == 0, err
-            check((data + rest).decode().splitlines(), partial[:-1] + [(2, [-2])])
+            check((data + rest).decode().splitlines(), partial)
         finally:
             if proc.poll() is None:
                 proc.kill()
