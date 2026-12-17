@@ -1,4 +1,3 @@
-#include "v43_tighten.hpp"
 #include "cadical.hpp"
 #include "v3_engine.hpp"
 #include "v3_nuwls.hpp"
@@ -490,92 +489,7 @@ static void test_heavy_context() {
     }
 }
 
-static void check_strict_tightening() {
-    using namespace glassmax_v3;
-    assert(strict_bound(7, 1, 3, 10, 0).state == StrictBound::Closed);
-    assert(strict_bound(7, 1, 3, 9, 1).state == StrictBound::Invalid);
-    assert(strict_bound(7, 1, 3, 14, 1).state == StrictBound::Invalid);
-    assert(strict_bound(1, ~__uint128_t(0), 2, 1, 1).state == StrictBound::Invalid);
-    assert(strict_bound(0, 0, 0, 1, 1).state == StrictBound::Invalid);
-    assert(!admit_strict(4, 2, 10, INT_MAX - 1));
-    assert(!admit_strict(20000, 20000, 1, 1));
-
-    // Cost = 7 + 3 (opposite units) + 3 * (x + !y + !(x or y) + z).
-    // The relaxation variable can be true even for a satisfied soft clause.
-    glassmax::WCNF w;
-    w.orig_vars = 3;
-    w.base_cost = 7;
-    w.add_hard({3});
-    w.add_soft(3, {-1});
-    w.add_soft(3, {2});
-    w.add_soft(3, {1, 2});
-    w.add_soft(3, {-3});
-    w.add_soft(3, {1});
-    w.add_soft(3, {-1});
-    const std::vector<std::pair<__uint128_t, int>> obj{{1,1}, {1,-2}, {1,4}, {1,3}};
-    auto load = [](CaDiCaL::Solver& s) {
-        for (int l : {3,0,1,2,4,0}) s.add(l);
-    };
-    auto never = [] { return false; };
-    for (size_t cap = 1; cap <= 4; ++cap) {
-        CaDiCaL::Solver s;
-        load(s);
-        int next = 5;
-        LazyTotalizer t;
-        assert(t.build(s, next, {1,-2,4,3}, cap, never));
-        assert(t.root_size() == cap);
-        for (size_t k = 0; k < cap; ++k) {
-            for (int bits = 0; bits < 8; ++bits) {
-                std::vector<int8_t> m(4);
-                for (int v = 1; v <= 3; ++v) {
-                    m[v] = (bits >> (v - 1)) & 1;
-                    s.assume(m[v] ? v : -v);
-                }
-                __uint128_t cost = 0;
-                s.assume(t.at_most_lit(k));
-                const bool ok = w.verify_and_eval(m, cost) && cost <= 10 + 3*k;
-                assert(s.solve() == (ok ? 10 : 20));
-            }
-        }
-        s.assume(-3);
-        s.reset_assumptions();
-        assert(s.solve() == 10);
-    }
-    for (int mode = 0; mode < 5; ++mode) {
-        CaDiCaL::Solver s;
-        load(s);
-        MockCoord c(w);
-        assert(c.try_model(std::vector<int8_t>{0,1,0,1}));
-        int next = 5, polls = 0, reads = 0;
-        auto solve = [&](int lit) {
-            if (mode == 1) return 0;
-            s.assume(lit);
-            return s.solve();
-        };
-        auto extract = [&](CaDiCaL::Solver& sat) {
-            ++reads;
-            if (mode == 4) return c.best_model;
-            std::vector<int8_t> m(4);
-            for (int v = 1; v <= 3; ++v) m[v] = sat.val(v) > 0;
-            return m;
-        };
-        if (mode == 3) setenv("GLASSMAX_TEST_MEM_LIMIT_MB", "1", 1);
-        auto result = tighten(s, next, c, obj, 7, 1, 3, 1,
-                              [&] { return mode == 2 && ++polls >= 6; }, solve, extract);
-        if (mode == 3) unsetenv("GLASSMAX_TEST_MEM_LIMIT_MB");
-        const char* names[] = {"exhausted", "unknown", "stop", "budget", "invariant_failure"};
-        assert(std::string(result.reason) == names[mode]);
-        if (!mode) assert(c.ub == 13 && result.gains && result.calls == result.gains + 1);
-        if (mode >= 1 && mode <= 3) assert(reads == 0 && result.gains == 0);
-        if (mode == 2) assert(next > 5 && !result.admitted);
-        if (mode == 3) assert(next == 5);
-        if (mode == 4) assert(result.calls == 1);
-        assert(s.solve() == 10);
-    }
-}
-
 int main() {
-    check_strict_tightening();
     test_heavy_context();
     {
         const __uint128_t high = __uint128_t(1) << 72;

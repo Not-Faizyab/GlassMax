@@ -21,7 +21,7 @@ python3 fuzz/fuzz.py ./glassmax_dbg 500
 
 ## Versions
 
-The `dev` branch starts the **v4.3-dev** cycle after the v4.2 research checkpoint
-at `2c0b1fd`. Each new research cycle advances the minor version. Record the
+The `dev` branch starts the **v4.2-dev** cycle after the v4.1 research checkpoint
+at `659e142`. Each new research cycle advances the minor version. Record the
 commit and build flags alongside the version when comparing experiments.
 Stable milestones on `main` use annotated tags without the `-dev` suffix.
