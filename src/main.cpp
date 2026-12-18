@@ -1,4 +1,3 @@
-#define CADICAL_PROP_V2 1
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -1463,7 +1462,6 @@ int main(int argc, char** argv) {
 
     // Restore CaDiCaL post-INITSAT settings (keep walk=0; leave heavy inprobe passes untouched for nh <= 2.5M)
     CaDiCaL::GlassBox::set_search_inproc(dual_solver, false, false, false, false, false);
-    CaDiCaL::GlassBox::set_phase(dual_solver, CaDiCaL::GlassPhase::CORE_EXTRACT);
 
     // Harvest U-valid level-0 units from INITSAT
     std::vector<int> shared_u_units;
@@ -3519,7 +3517,7 @@ int main(int argc, char** argv) {
     int uw_lsu_step = 0;
 
     glassmax_v3::TorcController torc_ctrl;
-    torc_ctrl.init(dual_solver, init_obj_lits_vec, wcnf.orig_vars);
+    torc_ctrl.init(dual_solver, init_obj_lits_vec);
 
     auto run_warm_tot_lsu = [&](int conf_budget_total, double safety_wall) -> bool {
         if (!warm_tot_active || !coord.has_model || coord.optimal_by_bounds()) return coord.optimal_by_bounds();

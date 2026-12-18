@@ -136,11 +136,6 @@ int Internal::decide_phase (int idx, bool target) {
     phase = phases.forced[idx]; // swapped with opts.forcephase case!
     LOG ("trying forced phase, i.e., %d", phase);
   }
-  if (!phase && torc_enabled && torc_force_targets && !torc_relax_targets &&
-      static_cast<size_t>(idx) < phases.opt.size() && phases.opt[idx]) {
-    phase = phases.opt[idx];
-    LOG ("trying TORC optimistic phase, i.e., %d", phase);
-  }
   if (!phase && opts.forcephase) {
     phase = initial_phase;
     LOG ("trying initial phase, i.e., %d", phase);

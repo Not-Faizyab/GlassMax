@@ -269,9 +269,6 @@ struct Internal {
   size_t propergated;        // propagated without blocking literals
   size_t best_assigned;      // best maximum assigned ever
   bool torc_enabled = false;
-  bool torc_relax_targets = false;
-  bool torc_force_targets = false;
-  int64_t torc_strict_until = 0;
   size_t target_assigned;    // maximum assigned without conflict
   size_t no_conflict_until;  // largest trail prefix without conflict
   vector<int> trail;         // currently assigned literals

@@ -4,7 +4,7 @@ White-box C++20 MaxSAT solver built directly on top of **CaDiCaL** internals (`G
 
 ## Architecture
 - **Streaming CSR WCNF Parser (`include/wcnf.hpp`):** Zero-overhead compressed sparse row loader supporting `.wcnf`, `.gz`, `.xz`, and `.bz2`.
-- **White-Box CaDiCaL Bridge (`third_party/cadical/src/glassbox.*`):** Phase-gated inprocessing (`SAT_SEARCH` vs `CORE_EXTRACT`) and objective-weight EVSIDS activity/phase biasing.
+- **White-Box CaDiCaL Bridge (`third_party/cadical/src/glassbox.*`):** Inprocessing controls for initial SAT and core extraction and objective-weight EVSIDS activity/phase biasing.
 - **Hybrid Solving Engine (`src/main.cpp`):**
   - Core-guided OLL with stratified weight splitting, RC2 core exhaustion, core trimming, and intrinsic `AtMost1` mutex detection.
   - Clause-aware Trim-SAT upper-bound descent and gap-based literal hardening.
@@ -13,6 +13,7 @@ White-box C++20 MaxSAT solver built directly on top of **CaDiCaL** internals (`G
 
 ## Build & Verify
 ```bash
+(cd third_party/cadical && ./configure -q)  # Once per fresh checkout
 make all debug
 ./glassmax --version
 python3 fuzz/fuzz.py ./glassmax_dbg 500

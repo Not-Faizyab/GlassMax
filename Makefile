@@ -11,6 +11,10 @@ DEPFLAGS = -MMD -MP -MF build/$(@F).d
 
 all: glassmax
 
+# Rebuild the archive as a unit when CaDiCaL's internal layout changes.
+$(CADICAL): $(wildcard third_party/cadical/src/*.hpp third_party/cadical/src/*.cpp)
+	$(MAKE) -C third_party/cadical/build libcadical.a
+
 glassmax: src/main.cpp $(CADICAL)
 	mkdir -p build
 	$(CXX) $(DEPFLAGS) $(CXXFLAGS) src/main.cpp $(CADICAL) -o glassmax

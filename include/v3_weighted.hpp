@@ -30,9 +30,8 @@ struct TorcController {
     bool has_seeded = false;
     __uint128_t last_seeded_ub = 0;
 
-    void init(CaDiCaL::Solver& s, const std::vector<int>& lits, int orig_vars) {
-        double density = static_cast<double>(lits.size()) / static_cast<double>(std::max(1, orig_vars));
-        CaDiCaL::GlassBox::set_torc_targets(s, lits, density > 0.50);
+    void init(CaDiCaL::Solver& s, const std::vector<int>& lits) {
+        CaDiCaL::GlassBox::set_torc_targets(s, lits);
         initialized = true;
     }
 
@@ -75,7 +74,6 @@ struct TorcController {
                 CaDiCaL::GlassBox::apply_tsb(s, flits, wn, 1.5);
             }
         }
-        CaDiCaL::GlassBox::prepare_torc_call(s, 0ULL);
     }
 };
 

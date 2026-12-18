@@ -1,9 +1,5 @@
 #pragma once
 
-#ifndef CADICAL_PROP_V2
-#define CADICAL_PROP_V2 1
-#endif
-
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -287,15 +283,9 @@ public:
         }
     }
 
-#if CADICAL_PROP_V2
     void notify_assignment(const std::vector<int>& lits) override {
         for (int lit : lits) assign_one(lit);
     }
-#else
-    void notify_assignment(int lit, bool /*is_fixed*/) override {
-        assign_one(lit);
-    }
-#endif
 
     void notify_new_decision_level() override {
         level_starts.push_back(trail.size());
@@ -412,7 +402,6 @@ public:
         return false;
     }
 
-#if CADICAL_PROP_V2
     bool cb_has_external_clause(bool& is_forgettable) override {
         is_forgettable = false;
         if (!has_pending_clause && current_lb() > budget) {
@@ -420,14 +409,6 @@ public:
         }
         return has_pending_clause;
     }
-#else
-    bool cb_has_external_clause() override {
-        if (!has_pending_clause && current_lb() > budget) {
-            build_trail_conflict();
-        }
-        return has_pending_clause;
-    }
-#endif
 
     void build_trail_conflict() {
         fill_minimal_explanation(-1, pending_clause);
