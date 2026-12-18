@@ -420,10 +420,6 @@ void test_window_relocks_newly_satisfied_terms() {
 }  // namespace
 
 int main() {
-    for (double scale : {1., 2., 4., 8., 16., 32.}) {
-        assert(glassmax_v3::next_lsu_scale(scale, true) == 1.);
-        assert(glassmax_v3::next_lsu_scale(scale, false) == std::min(32., scale * 2.));
-    }
     {
         const __uint128_t high = __uint128_t(1) << 72;
         std::vector<std::pair<__uint128_t, int>> terms{{high,1},{high,-2},{8,3},{1,4},{1,-5}};

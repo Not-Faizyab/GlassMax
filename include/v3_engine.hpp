@@ -21,12 +21,6 @@ inline double elapsed_s(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-// Called only for an executed, unproductive, non-bloated LSU action.
-// Eligibility, reward decay and successful-action resets remain independent.
-constexpr double next_lsu_scale(double current, bool fixed) {
-    return fixed ? 1.0 : std::min(32.0, current * 2.0);
-}
-
 struct WindowLnsStats {
     uint64_t windows = 0, definition_clauses = 0, queries = 0, unsat = 0, unknown = 0;
     uint64_t unsat_with_locks = 0, failed_lock_queries = 0, failed_locks_sampled = 0;

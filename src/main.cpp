@@ -111,7 +111,7 @@ struct TelemetryStats {
         unsigned long long sat_gains = 0, polish_gains = 0, raised_calls = 0;
         unsigned long long modes[3] = {};
         double solve = 0, polish = 0, verify = 0;
-        bool prev_short = false, fixed = false, exposed = false;
+        bool prev_short = false;
         uint64_t prev_k = 0;
         int prev_mode = -1;
         __uint128_t prev_ub = 0;
@@ -152,10 +152,10 @@ struct TelemetryStats {
         if (!enabled) return;
         if (lsu.epoch)
             std::fprintf(stderr,
-                "c v44 fixed=%d exposed=%d epochs=%d chunks=%llu modes=%llu,%llu,%llu short_unknown=%llu "
+                "c v44 epochs=%d chunks=%llu modes=%llu,%llu,%llu short_unknown=%llu "
                 "stalled_pairs=%llu raised_calls=%llu sat_gains=%llu polish_gains=%llu "
                 "solve=%.6f polish=%.6f verify=%.6f\n",
-                lsu.fixed, lsu.exposed, lsu.epoch, lsu.chunks, lsu.modes[0], lsu.modes[1], lsu.modes[2],
+                lsu.epoch, lsu.chunks, lsu.modes[0], lsu.modes[1], lsu.modes[2],
                 lsu.short_unknown, lsu.stalled_pairs, lsu.raised_calls,
                 lsu.sat_gains, lsu.polish_gains, lsu.solve, lsu.polish, lsu.verify);
         std::fprintf(stderr,
@@ -1001,7 +1001,6 @@ int main(int argc, char** argv) {
     bool use_beaver = true;
     bool force_lsu = false;
     bool nuwls_incumbent_first = false;
-    bool fixed_lsu = false;
     uint64_t replay_sprint = 0;
     bool force_native_prop = false;
     bool force_dual_split = false;
@@ -1078,13 +1077,6 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        else if (std::strcmp(argv[i], "--v44-uw") == 0) {
-            if (fixed_lsu || ++i == argc || std::strcmp(argv[i], "fixed") != 0) {
-                std::fprintf(stderr, "Expected a single --v44-uw fixed\n");
-                return 1;
-            }
-            fixed_lsu = true;
-        }
         else if (std::strcmp(argv[i], "--nuwls-incumbent-first") == 0) nuwls_incumbent_first = true;
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
@@ -1096,14 +1088,6 @@ int main(int argc, char** argv) {
             }
             wcnf_path = argv[i];
         }
-    }
-
-    if (fixed_lsu && (!nuwls_incumbent_first || exact_track || replay_sprint ||
-                      force_lsu || force_native_prop || force_bnb || force_dual_split ||
-                      force_v3_bmo_w || force_v3_cblsu || g_test_inject_overshoot ||
-                      g_test_abort_stage != TestAbortStage::NONE)) {
-        std::fprintf(stderr, "--v44-uw requires incumbent-first anytime search without test modes\n");
-        return 1;
     }
 
     // Install MSE Anytime SIGTERM / SIGINT / SIGALRM handlers so verified incumbent v-line always flushes on timeout!
@@ -1156,12 +1140,6 @@ int main(int argc, char** argv) {
     if (should_stop()) {
         emit_unknown_and_exit();
     }
-    // Check before simplification and GCD scaling can erase weight differences.
-    const bool requested_unit = fixed_lsu && wcnf.num_hard() && wcnf.num_soft() &&
-        std::all_of(wcnf.soft_weights.begin(), wcnf.soft_weights.end(),
-                    [](uint64_t weight) { return weight == 1; });
-    if (fixed_lsu && g_telemetry.enabled)
-        std::fprintf(stderr, "c v44_request fixed=1 original_unit=%d\n", requested_unit);
     std::unique_ptr<WCNF> audit_owner;
     glassmax_v3::PrepStats prep_st;
     if (g_strict_mode || wcnf.hard_lits.size() <= 10000000ULL) {
@@ -3888,11 +3866,6 @@ int main(int argc, char** argv) {
     //   - Time-normalized log-gap reward & non-bloating Totalizer scale bounds
     // ========================================================================
     if (!exact_track && all_init_unit && !should_stop() && !coord.optimal_by_bounds()) {
-        const bool fixed_budget = requested_unit && nh && !init_obj.empty();
-        // Count only later selections where a previously suppressed raise
-        // would have changed the budget. An unused update is not exposure.
-        bool pending_raise = false;
-        if (g_telemetry.enabled) g_telemetry.lsu.fixed = fixed_budget;
         enum UWArm { UW_LSU = 0, UW_POLOSAT = 1, UW_SLS = 2, UW_WIN_LNS = 3, UW_OBV = 4, UW_NUM = 5 };
         double uw_yield[UW_NUM] = {0.52, 0.36, 0.34, 0.32, 0.24};
         int uw_pulls[UW_NUM] = {0, 0, 0, 0, 0};
@@ -3966,8 +3939,6 @@ int main(int argc, char** argv) {
                 double safety_w = !bloated_tot
                                       ? std::min(45.0, (compact_tot ? 18.0 : 12.0) * std::sqrt(max_lsu_mult))
                                       : std::min(12.0, 6.0 * std::sqrt(max_lsu_mult));
-                if (g_telemetry.enabled && pending_raise) g_telemetry.lsu.exposed = true;
-                pending_raise = false;
                 if (g_telemetry.enabled && max_lsu_mult > 1.0)
                     ++g_telemetry.lsu.raised_calls;
                 if (trace)
@@ -4083,8 +4054,7 @@ int main(int argc, char** argv) {
                 uw_empty[chosen] += (chosen == UW_SLS && nuwls.last_call_infeas_stall) ? 2 : 1;
                 if (arm_executed) {
                     if (chosen == UW_LSU && !bloated_tot) {
-                        pending_raise = fixed_budget;
-                        uw_scale[chosen] = glassmax_v3::next_lsu_scale(uw_scale[chosen], fixed_budget);
+                        uw_scale[chosen] = std::min(32.0, uw_scale[chosen] * 2.0);
                     } else if (chosen == UW_WIN_LNS) {
                         uw_scale[chosen] = std::min(16.0, uw_scale[chosen] * 1.5);
                     } else {
