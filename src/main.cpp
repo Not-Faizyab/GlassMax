@@ -104,6 +104,18 @@ struct TelemetryStats {
     uint64_t arm_calls[5] = {};
     uint64_t arm_imp[5] = {};
     double arm_sec[5] = {};
+    // Only the anytime unit-objective loop sets the parent epoch.
+    struct {
+        int epoch = 0;
+        unsigned long long chunks = 0, short_unknown = 0, stalled_pairs = 0;
+        unsigned long long sat_gains = 0, polish_gains = 0, raised_calls = 0;
+        unsigned long long modes[3] = {};
+        double solve = 0, polish = 0, verify = 0;
+        bool prev_short = false;
+        uint64_t prev_k = 0;
+        int prev_mode = -1;
+        __uint128_t prev_ub = 0;
+    } lsu;
 
     static size_t peak_rss_mb() {
         struct rusage ru{};
@@ -138,6 +150,14 @@ struct TelemetryStats {
             std::fputc('\n', stderr);
         }
         if (!enabled) return;
+        if (lsu.epoch)
+            std::fprintf(stderr,
+                "c v44 epochs=%d chunks=%llu modes=%llu,%llu,%llu short_unknown=%llu "
+                "stalled_pairs=%llu raised_calls=%llu sat_gains=%llu polish_gains=%llu "
+                "solve=%.6f polish=%.6f verify=%.6f\n",
+                lsu.epoch, lsu.chunks, lsu.modes[0], lsu.modes[1], lsu.modes[2],
+                lsu.short_unknown, lsu.stalled_pairs, lsu.raised_calls,
+                lsu.sat_gains, lsu.polish_gains, lsu.solve, lsu.polish, lsu.verify);
         std::fprintf(stderr,
             "c telemetry parse=%.3f prep=%.3f init=%.3f dual=%.3f s2=%.3f loop=%.3f ver=%.3f "
             "vcalls=%llu vfeas=%llu vimp=%llu encref=%llu peak_rss=%zuM cur_rss=%zuM "
@@ -965,7 +985,7 @@ static void solve_bitboard_bnb(const WCNF& wcnf, Coordinator& coord) {
     coord.claim_optimum("bitboard_bnb", true, buf);
 }
 
-static constexpr char solver_version[] = "GlassMax v4.2-dev";
+static constexpr char solver_version[] = "GlassMax v4.4-dev";
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
@@ -3544,6 +3564,8 @@ int main(int argc, char** argv) {
             double rem = safety_wall - elapsed_sec(t_wl);
             if (rem <= 0.03) break;
 
+            auto& stats = g_telemetry.lsu;
+            const bool measure = stats.epoch != 0;
             const int mode = uw_lsu_step % 3;
             const bool use_torc = (mode != 2);
             CaDiCaL::GlassBox::set_stabilize_only(dual_solver, mode == 0);
@@ -3570,11 +3592,28 @@ int main(int argc, char** argv) {
                 dual_solver.limit("conflicts", std::clamp(conf_budget_total - used, 500, 16000));
                 auto t_c = std::chrono::steady_clock::now();
                 uint64_t c0 = CaDiCaL::GlassBox::conflicts(dual_solver);
+                uint64_t p0 = trace ? CaDiCaL::GlassBox::propagations(dual_solver) : 0;
                 r = dual_solver.solve();
+                if (measure) stats.solve += elapsed_sec(t_c);
                 chunk_confs = CaDiCaL::GlassBox::conflicts(dual_solver) - c0;
                 dual_solver.limit("conflicts", -1);
                 ++sat_calls;
+                if (measure) {
+                    ++stats.chunks;
+                    ++stats.modes[mode];
+                    bool short_unknown = r == 0 && chunk_confs < 8000;
+                    stats.short_unknown += short_unknown;
+                    stats.stalled_pairs += short_unknown && stats.prev_short && use_torc &&
+                        stats.prev_mode == mode && stats.prev_k == K && stats.prev_ub == coord.ub;
+                    stats.prev_short = short_unknown;
+                    stats.prev_mode = mode;
+                    stats.prev_k = K;
+                    stats.prev_ub = coord.ub;
+                }
                 if (trace) {
+                    std::fprintf(stderr, "c uw_chunk epoch=%d mode=%d stable_after=%d committed=%d props=%llu\n",
+                        stats.epoch, mode, CaDiCaL::GlassBox::is_stable(dual_solver), warm_tot_level0_committed,
+                        static_cast<unsigned long long>(CaDiCaL::GlassBox::propagations(dual_solver) - p0));
                     std::fprintf(stderr, "  [t=%.3f] warm_lsu torc=%d K=%llu r=%d dc=%llu dt=%.3fs\n",
                                  elapsed_sec(t_start), use_torc ? 1 : 0, static_cast<unsigned long long>(K),
                                  r, static_cast<unsigned long long>(chunk_confs),
@@ -3585,10 +3624,23 @@ int main(int argc, char** argv) {
 
             if (r == 10) {
                 auto m = extract_model_from(dual_solver);
-                if (coord.try_model(std::move(m))) {
+                const double verify_start = g_telemetry.t_verify;
+                const bool accepted = coord.try_model(std::move(m));
+                if (measure) stats.verify += g_telemetry.t_verify - verify_start;
+                if (accepted) {
+                    if (measure) ++stats.sat_gains;
                     sync_warm_tot_bound();
                     if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
+                        const auto start = measure ? std::chrono::steady_clock::now() : t_start;
+                        const auto before = coord.ub;
+                        const double verified = g_telemetry.t_verify;
                         local_search(80000ULL, 0.40, true);
+                        if (measure) {
+                            const double verification = g_telemetry.t_verify - verified;
+                            stats.verify += verification;
+                            stats.polish += elapsed_sec(start) - verification;
+                            stats.polish_gains += coord.ub < before;
+                        }
                         sync_warm_tot_bound();
                     }
                     CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, coord.best_model, wcnf.orig_vars);
@@ -3825,6 +3877,7 @@ int main(int argc, char** argv) {
         while (!coord.optimal_by_bounds()) {
             if (should_stop()) coord.emit_anytime_and_exit();
             ++uw_epoch;
+            if (g_telemetry.enabled) g_telemetry.lsu.epoch = uw_epoch;
 
             // Stall-triggered Totalizer promotion: formula-proportional cap once SLS+LNS yield diminishes
             if (!warm_tot_active) {
@@ -3886,6 +3939,11 @@ int main(int argc, char** argv) {
                 double safety_w = !bloated_tot
                                       ? std::min(45.0, (compact_tot ? 18.0 : 12.0) * std::sqrt(max_lsu_mult))
                                       : std::min(12.0, 6.0 * std::sqrt(max_lsu_mult));
+                if (g_telemetry.enabled && max_lsu_mult > 1.0)
+                    ++g_telemetry.lsu.raised_calls;
+                if (trace)
+                    std::fprintf(stderr, "c uw_lsu epoch=%d empty=%d scale=%.1f budget=%d wall=%.3f cb=%d\n",
+                                 uw_epoch, uw_empty[UW_LSU], max_lsu_mult, conf_b, safety_w, warm_tot_core_boosted);
                 if (run_warm_tot_lsu(conf_b, safety_w)) {
                     coord.claim_optimum(warm_tot_core_boosted ? "v3_cb_tot_opt" : "v3_warm_tot_opt",
                                         true, format_stats("v3_cb_tot").c_str());
