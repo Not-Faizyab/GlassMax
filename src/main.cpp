@@ -15,6 +15,7 @@
 #include <random>
 #include <string>
 #include <sys/resource.h>
+#include <time.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -272,6 +273,36 @@ static void handle_alarm_signal(int) {
     ::_exit(0);
 }
 
+// A single SAT call can go longer than the shutdown reserve without
+// polling its terminator. Give cooperative exit 100 ms, then use the
+// existing snapshot handler. A separate timer leaves the SIGTERM alarm
+// intact, so neither deadline can postpone the other.
+static void arm_snapshot_deadline() {
+    const auto remaining = g_global_deadline - std::chrono::steady_clock::now();
+    const auto ns = std::max<int64_t>(1,
+        std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() + 100000000);
+    struct sigevent event{};
+    event.sigev_notify = SIGEV_SIGNAL;
+    event.sigev_signo = SIGALRM;
+    timer_t timer{};
+    struct itimerspec spec{};
+    spec.it_value.tv_sec = ns / 1000000000;
+    spec.it_value.tv_nsec = ns % 1000000000;
+    // One coordinator and one timer per process. The solver exits via
+    // _Exit after publishing its final status, releasing the timer.
+    // Both alarms can arrive while normal output owns stdout. Keep the
+    // handler installed in that case so the second cannot kill the writer.
+    struct sigaction action{};
+    action.sa_handler = handle_alarm_signal;
+    action.sa_mask = g_stop_sigmask;
+    if (::sigaction(SIGALRM, &action, nullptr) == 0 &&
+        ::timer_create(CLOCK_MONOTONIC, &event, &timer) == 0) {
+        if (::timer_settime(timer, 0, &spec, nullptr) == 0) return;
+        ::timer_delete(timer);
+    }
+    std::fprintf(stderr, "c snapshot deadline unavailable\n");
+}
+
 [[noreturn]] static void emit_unknown_and_exit() {
     if (g_stdout_exiting.exchange(1, std::memory_order_acq_rel) != 0) {
         for (;;) ::pause();
@@ -442,6 +473,7 @@ static void print_status_and_model(const char* status_line, const std::vector<in
 struct Coordinator {
     const WCNF& wcnf;
     uint64_t w_gcd = 1;
+    bool arm_on_first_model = false;
     bool has_model = false;
     __uint128_t ub = 0;
     std::vector<int8_t> best_model;
@@ -678,6 +710,10 @@ struct Coordinator {
             slot.o_emitted.store(1, std::memory_order_release);
             if (g_stop_sigmask_init) {
                 sigprocmask(SIG_SETMASK, &oldmask, nullptr);
+            }
+            if (arm_on_first_model) {
+                arm_on_first_model = false;
+                arm_snapshot_deadline();
             }
             trace("published");
             if (overshoot_now) {
@@ -1157,9 +1193,13 @@ int main(int argc, char** argv) {
         emit_unknown_and_exit();
     }
     // Check before simplification and GCD scaling can erase weight differences.
-    const bool requested_unit = objective_only && wcnf.num_hard() && wcnf.num_soft() &&
+    const bool timed_uw = g_has_global_deadline && nuwls_incumbent_first && !exact_track &&
+        !replay_sprint && !force_lsu && !force_native_prop && !force_dual_split &&
+        !force_bnb && !force_v3_cblsu && !force_v3_bmo_w;
+    const bool original_unit = (objective_only || timed_uw) && wcnf.num_hard() && wcnf.num_soft() &&
         std::all_of(wcnf.soft_weights.begin(), wcnf.soft_weights.end(),
                     [](uint64_t weight) { return weight == 1; });
+    const bool requested_unit = objective_only && original_unit;
     if (objective_only && g_telemetry.enabled)
         std::fprintf(stderr, "c v44_request objective_only=1 original_unit=%d\n", requested_unit);
     std::unique_ptr<WCNF> audit_owner;
@@ -1207,6 +1247,7 @@ int main(int argc, char** argv) {
     if (w_gcd == 0) w_gcd = 1;
 
     Coordinator coord(wcnf, w_gcd);
+    coord.arm_on_first_model = timed_uw && original_unit && wcnf.num_hard() && ns_total;
     if (g_strict_mode && audit_owner) {
         coord.audit_wcnf = audit_owner.get();
     }
