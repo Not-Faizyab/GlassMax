@@ -1287,7 +1287,7 @@ int main(int argc, char** argv) {
     const auto t_incidence = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
     std::vector<std::vector<int>> var_to_obj;
     const size_t est_v2o_mb = ((static_cast<size_t>(std::max(0, wcnf.orig_vars)) * 32ULL) >> 20) + 16ULL;
-    if (wcnf.orig_vars > 0 && wcnf.orig_vars <= 500000 && init_obj.size() <= 150000 &&
+    if (use_beaver && wcnf.orig_vars > 0 && wcnf.orig_vars <= 500000 && init_obj.size() <= 150000 &&
         glassmax::rss_budget_ok(est_v2o_mb, 900)) {
         var_to_obj.resize(static_cast<size_t>(wcnf.orig_vars) + 1);
         for (const auto& [w, b] : init_obj) {
@@ -1495,10 +1495,12 @@ int main(int argc, char** argv) {
     // Predicted-Cost Encoding Admission (Fable Rule 3 — NativeBoundPropagator is the universal fallback!)
     const size_t live_clauses_est = std::max<size_t>(50000, nh + ns_total);
     bool adder_fits_63 = false;
-    size_t est_adder_cl = WeightedAdder::estimate_clauses(init_obj, adder_fits_63);
+    const bool adder_candidate = !force_native_prop && !all_init_unit &&
+                                 init_obj.size() >= 2 && init_obj.size() <= 3500;
+    const size_t est_adder_cl = adder_candidate
+        ? WeightedAdder::estimate_clauses(init_obj, adder_fits_63) : 0;
     const __uint128_t init_max_w = init_obj.empty() ? static_cast<__uint128_t>(1) : init_obj[0].first;
-    bool admit_adder = !force_native_prop && !all_init_unit && adder_fits_63 &&
-                       init_obj.size() >= 2 && init_obj.size() <= 3500 &&
+    bool admit_adder = adder_candidate && adder_fits_63 &&
                        est_adder_cl <= std::max<size_t>(180000, live_clauses_est);
 
     enum class BoundStatus {
@@ -2751,6 +2753,8 @@ int main(int argc, char** argv) {
 
     // Single Work-Budgeted OLL Dual Slice (real conflict tracking + native CaDiCaL probe/vivify)
     bool dual_inproc_enabled = false;
+    // Every window consumer uses the original objective size, even after peeling.
+    const bool window_eligible = !exact_track && init_obj.size() <= 100000;
     std::vector<int> hot_core_lits;
     std::unordered_set<int> hot_core_seen;
 
@@ -2972,7 +2976,7 @@ int main(int argc, char** argv) {
                     extracted_any_core = true;
                     for (int b : core) {
                         excluded.insert(b);
-                        if (hot_core_lits.size() < 4096 && init_w_map.count(b) && hot_core_seen.insert(b).second) {
+                        if (window_eligible && hot_core_lits.size() < 4096 && init_w_map.count(b) && hot_core_seen.insert(b).second) {
                             hot_core_lits.push_back(b);
                         }
                     }
@@ -3130,7 +3134,7 @@ int main(int argc, char** argv) {
 
     // 7. GlassMax v3.0-3A-full: Complete Single-Warm Core-Boosted Loandra + Backbone Polosat + Connected Windowed LNS
     std::vector<std::vector<int>> var_adj_obj;
-    if (init_obj.size() >= 4 && init_obj.size() <= 500000 && init_max_var <= 600000 &&
+    if (window_eligible && init_obj.size() >= 4 && init_max_var <= 600000 &&
         glassmax::rss_budget_ok(((static_cast<size_t>(init_max_var) * 64ULL) >> 20) + 32ULL, 900)) {
         var_adj_obj.resize(static_cast<size_t>(init_max_var) + 1);
         std::vector<std::vector<int>> orig_v_to_obj(static_cast<size_t>(wcnf.orig_vars) + 1);
@@ -3515,7 +3519,7 @@ int main(int argc, char** argv) {
     int uw_lsu_step = 0;
 
     glassmax_v3::TorcController torc_ctrl;
-    torc_ctrl.init(dual_solver, init_obj, wcnf.orig_vars);
+    torc_ctrl.init(dual_solver, init_obj_lits_vec, wcnf.orig_vars);
 
     auto run_warm_tot_lsu = [&](int conf_budget_total, double safety_wall) -> bool {
         if (!warm_tot_active || !coord.has_model || coord.optimal_by_bounds()) return coord.optimal_by_bounds();
@@ -3556,7 +3560,7 @@ int main(int argc, char** argv) {
             uint64_t chunk_confs = 0;
             {
                 std::unique_ptr<glassmax_v3::ScopedTorcPhases> torc;
-                if (use_torc) torc = std::make_unique<glassmax_v3::ScopedTorcPhases>(dual_solver, init_obj_lits_vec);
+                if (use_torc) torc = std::make_unique<glassmax_v3::ScopedTorcPhases>(dual_solver);
 
                 WallClockTerminator wt(rem);
                 ScopedTerminator wg(dual_solver, &wt);
@@ -3766,7 +3770,7 @@ int main(int argc, char** argv) {
             ++g_telemetry.enc_refusals;
         }
         // Graph-connected Windowed LNS burst before Level-0 Totalizer/Adder commitment!
-        if (init_obj.size() >= 600 && init_obj.size() <= 100000 && !should_stop() && !coord.optimal_by_bounds()) {
+        if (init_obj.size() >= 600 && window_eligible && !should_stop() && !coord.optimal_by_bounds()) {
             for (int wl = 0; wl < 4 && !should_stop() && !coord.optimal_by_bounds(); ++wl) {
                 uint64_t ld = 0;
                 if (all_init_unit) {
@@ -3845,7 +3849,7 @@ int main(int argc, char** argv) {
                 warm_tot_active,
                 coord.has_model && !init_obj.empty() && !(compact_tot && uw_empty[UW_POLOSAT] >= 2),
                 nuwls.eligible() && coord.has_model,
-                !warm_tot_level0_committed && !compact_tot && coord.has_model && !init_obj.empty() && init_obj.size() <= 100000,
+                !warm_tot_level0_committed && !compact_tot && coord.has_model && !init_obj.empty() && window_eligible,
                 coord.has_model && !init_obj.empty() && !compact_tot && !(warm_tot_active && uw_empty[UW_OBV] >= 1)
             };
 
@@ -4084,7 +4088,7 @@ int main(int argc, char** argv) {
                 coord.has_model && !init_obj.empty(),
                 coord.has_model && !init_obj.empty() && !(w_tiny_exact && w_empty[W_POLOSAT] >= 1),
                 nuwls.eligible() && coord.has_model,
-                !exact_bound_live && !w_engine.cur_bmo.active && coord.has_model && !init_obj.empty() && init_obj.size() <= 100000
+                !exact_bound_live && !w_engine.cur_bmo.active && coord.has_model && !init_obj.empty() && window_eligible
             };
 
             int chosen = W_SAT_LSU;

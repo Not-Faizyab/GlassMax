@@ -30,11 +30,8 @@ struct TorcController {
     bool has_seeded = false;
     __uint128_t last_seeded_ub = 0;
 
-    void init(CaDiCaL::Solver& s, const std::vector<std::pair<__uint128_t, int>>& init_obj, int orig_vars) {
-        std::vector<int> lits;
-        lits.reserve(init_obj.size());
-        for (const auto& [w, b] : init_obj) lits.push_back(b);
-        double density = static_cast<double>(init_obj.size()) / static_cast<double>(std::max(1, orig_vars));
+    void init(CaDiCaL::Solver& s, const std::vector<int>& lits, int orig_vars) {
+        double density = static_cast<double>(lits.size()) / static_cast<double>(std::max(1, orig_vars));
         CaDiCaL::GlassBox::set_torc_targets(s, lits, density > 0.50);
         initialized = true;
     }
@@ -85,7 +82,7 @@ struct TorcController {
 class ScopedTorcPhases {
 public:
     CaDiCaL::Solver& s;
-    ScopedTorcPhases(CaDiCaL::Solver& solver, const std::vector<int>&, size_t = 0) : s(solver) {
+    explicit ScopedTorcPhases(CaDiCaL::Solver& solver) : s(solver) {
         CaDiCaL::GlassBox::set_torc_enabled(s, true);
     }
     ~ScopedTorcPhases() { CaDiCaL::GlassBox::set_torc_enabled(s, false); }
@@ -948,7 +945,7 @@ public:
                 uint64_t target_k = static_cast<uint64_t>(t_cost - 1);
                 if (target_k >= cur_bmo.tot.root_size()) { bmo_exhausted = true; break; }
                 std::unique_ptr<ScopedTorcPhases> torc;
-                if (use_torc) torc = std::make_unique<ScopedTorcPhases>(s, tier_obj_lits);
+                if (use_torc) torc = std::make_unique<ScopedTorcPhases>(s);
                 s.connect_terminator(term.get());
                 s.assume(cur_bmo.tot.at_most_lit(target_k));
                 s.limit("conflicts", chunk_lim);
@@ -968,7 +965,7 @@ public:
                 cur_bmo.adder.add_leq(s, act, t_cost - 1);
                 {
                     std::unique_ptr<ScopedTorcPhases> torc;
-                    if (use_torc) torc = std::make_unique<ScopedTorcPhases>(s, tier_obj_lits);
+                    if (use_torc) torc = std::make_unique<ScopedTorcPhases>(s);
                     s.connect_terminator(term.get());
                     s.assume(act);
                     s.limit("conflicts", chunk_lim);
@@ -1319,7 +1316,7 @@ public:
             if (exact_rem_level0_committed) {
                 sync_exact_rem_bound(s, wcnf, coord, w_gcd);
                 std::unique_ptr<ScopedTorcPhases> torc;
-                if (use_torc) torc = std::make_unique<ScopedTorcPhases>(s, exact_rem_obj_lits);
+                if (use_torc) torc = std::make_unique<ScopedTorcPhases>(s);
                 s.connect_terminator(term.get());
                 s.limit("conflicts", std::clamp(conf_budget_total - used, 500, 16000));
                 uint64_t c0 = CaDiCaL::GlassBox::conflicts(s);
@@ -1337,7 +1334,7 @@ public:
                 add_exact_rem_leq(s, act, K);
                 {
                     std::unique_ptr<ScopedTorcPhases> torc;
-                    if (use_torc) torc = std::make_unique<ScopedTorcPhases>(s, exact_rem_obj_lits);
+                    if (use_torc) torc = std::make_unique<ScopedTorcPhases>(s);
 
                     s.connect_terminator(term.get());
                     s.assume(act);
@@ -1428,9 +1425,7 @@ public:
         // so zooming into a lower band NEVER breaks a 10^15 heavy soft!
         std::vector<int> heavy_locks;
         std::vector<std::pair<uint64_t, int>> q_wlits;
-        std::vector<int> q_obj_lits;
         q_wlits.reserve(8192);
-        q_obj_lits.reserve(8192);
 
         __uint128_t cur_q_cost = 0;
         const size_t max_lits = (cluster_bits <= 6) ? 16384 : ((cluster_bits <= 10) ? 8192 : 4096);
@@ -1449,7 +1444,6 @@ public:
             if (qw == 0) qw = 1ULL;
             if (q_wlits.size() < max_lits) {
                 q_wlits.push_back({qw, b});
-                q_obj_lits.push_back(b);
                 if (!sat_now) cur_q_cost += static_cast<__uint128_t>(qw);
             } else if (sat_now && heavy_locks.size() < 200000) {
                 heavy_locks.push_back(b);
@@ -1486,7 +1480,7 @@ public:
             int r = 0;
             std::vector<int8_t> extracted_m;
             {
-                ScopedTorcPhases torc(s, q_obj_lits);
+                ScopedTorcPhases torc(s);
                 s.connect_terminator(term.get());
                 s.assume(act);
                 bool aborted = false;
@@ -1707,13 +1701,10 @@ public:
         __uint128_t cur_win_cost = 0;
         std::vector<std::pair<uint64_t, int>> win64;
         win64.reserve(win.size());
-        std::vector<int> win_obj_lits;
-        win_obj_lits.reserve(win.size());
         for (auto& [w, b] : win) {
             w /= wg;
             if (w > static_cast<__uint128_t>(std::numeric_limits<uint64_t>::max())) return 0;
             win64.emplace_back(static_cast<uint64_t>(w), b);
-            win_obj_lits.push_back(b);
             if (!lit_sat(b, coord.best_model)) cur_win_cost += w;
         }
         if (cur_win_cost == 0) return 0;
@@ -1751,7 +1742,7 @@ public:
             std::vector<int8_t> extracted_m;
             bool do_unlock_retry = false;
             {
-                ScopedTorcPhases torc(s, win_obj_lits);
+                ScopedTorcPhases torc(s);
                 s.connect_terminator(term.get());
                 s.assume(act);
                 bool aborted = false;
