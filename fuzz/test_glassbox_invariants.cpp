@@ -8,6 +8,23 @@
 
 namespace {
 
+void test_one_chunk_release() {
+    glassmax_v3::OneChunkRelease release;
+    const __uint128_t ub = (__uint128_t{1} << 80) + 10;
+    for (int mode : {0, 1, 2}) {
+        for (int conflicts : {7999, 8000, 8001}) {
+            release.schedule(mode, conflicts, 9, ub);
+            assert(release.consume((mode + 1) % 3, 9, ub) == (mode == 0 && conflicts >= 8000));
+            assert(!release.consume(1, 9, ub));
+        }
+    }
+    release.schedule(0, 8000, 9, ub);
+    assert(!release.consume(1, 8, ub));
+    assert(!release.consume(1, 9, ub));
+    release.schedule(0, 8000, 9, ub);
+    assert(!release.consume(1, 9, 10));
+}
+
 void test_stabilize_only_transitions() {
     CaDiCaL::Solver s;
     assert(!CaDiCaL::GlassBox::is_stable(s));
@@ -100,6 +117,28 @@ void test_forced_phase_snapshot_across_compact_and_elim() {
     model[125] = 0;
     model[126] = 1;
 
+    // A zero model span must still override both objective signs.
+    // Inspect external signs through a nested snapshot, independently of
+    // which variables the solver happens to branch on.
+    s.phase(127);
+    s.phase(-129);
+    auto check = [&](int positive, int negative) {
+        CaDiCaL::ForcedPhaseSnapshot snapshot;
+        CaDiCaL::GlassBox::push_aperture_torc(s, {121, 123, 127, -129}, model, 0, snapshot);
+        const std::vector<std::pair<int, signed char>> expected = {
+            {121, -1}, {123, 1}, {127, static_cast<signed char>(positive)},
+            {129, static_cast<signed char>(negative)}};
+        assert(snapshot.prev == expected);
+        CaDiCaL::GlassBox::pop_forced_phases(s, snapshot);
+    };
+    {
+        glassmax_v3::ScopedForcedPhases guard(s, obj_lits, model, 0);
+        check(-1, 1);
+    }
+    check(1, -1);
+    s.unphase(127);
+    s.unphase(129);
+
     {
         glassmax_v3::ScopedForcedPhases guard(s, obj_lits, model, 130);
         // Solve triggers elimination of 41..80 + compaction of 1..80, remapping internal slots of 121..130.
@@ -140,6 +179,7 @@ void test_forced_phase_snapshot_across_compact_and_elim() {
 }  // namespace
 
 int main() {
+    test_one_chunk_release();
     test_stabilize_only_transitions();
     test_forced_phase_snapshot_across_compact_and_elim();
     std::printf("ALL GLASSBOX INVARIANTS PASSED\n");
