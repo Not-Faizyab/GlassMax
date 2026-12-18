@@ -86,26 +86,6 @@ public:
     ~ScopedTorcPhases() { CaDiCaL::GlassBox::set_torc_enabled(s, false); }
 };
 
-struct OneChunkRelease {
-    static constexpr uint64_t threshold = 8000;
-    bool pending = false;
-    uint64_t cap = 0;
-    __uint128_t cost = 0;
-
-    // Called only on UNKNOWN. This is a per-chunk test, never cumulative.
-    void schedule(int mode, uint64_t conflicts, uint64_t k, __uint128_t ub) {
-        pending = mode == 0 && conflicts >= threshold;
-        cap = k;
-        cost = ub;
-    }
-
-    bool consume(int mode, uint64_t k, __uint128_t ub) {
-        const bool use = pending && mode == 1 && cap == k && cost == ub;
-        pending = false;
-        return use;
-    }
-};
-
 class ScopedForcedPhases {
 public:
     CaDiCaL::Solver& s;

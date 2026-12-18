@@ -1037,7 +1037,6 @@ int main(int argc, char** argv) {
     bool use_beaver = true;
     bool force_lsu = false;
     bool nuwls_incumbent_first = false;
-    bool objective_only = false;
     uint64_t replay_sprint = 0;
     bool force_native_prop = false;
     bool force_dual_split = false;
@@ -1114,13 +1113,6 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        else if (std::strcmp(argv[i], "--v44-uw") == 0) {
-            if (objective_only || ++i == argc || std::strcmp(argv[i], "objective-only") != 0) {
-                std::fprintf(stderr, "Expected a single --v44-uw objective-only\n");
-                return 1;
-            }
-            objective_only = true;
-        }
         else if (std::strcmp(argv[i], "--nuwls-incumbent-first") == 0) nuwls_incumbent_first = true;
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
@@ -1132,14 +1124,6 @@ int main(int argc, char** argv) {
             }
             wcnf_path = argv[i];
         }
-    }
-
-    if (objective_only && (!nuwls_incumbent_first || exact_track || replay_sprint ||
-                      force_lsu || force_native_prop || force_bnb || force_dual_split ||
-                      force_v3_bmo_w || force_v3_cblsu || g_test_inject_overshoot ||
-                      g_test_abort_stage != TestAbortStage::NONE)) {
-        std::fprintf(stderr, "--v44-uw requires incumbent-first anytime search without test modes\n");
-        return 1;
     }
 
     // Install MSE Anytime SIGTERM / SIGINT / SIGALRM handlers so verified incumbent v-line always flushes on timeout!
@@ -1196,12 +1180,9 @@ int main(int argc, char** argv) {
     const bool timed_uw = g_has_global_deadline && nuwls_incumbent_first && !exact_track &&
         !replay_sprint && !force_lsu && !force_native_prop && !force_dual_split &&
         !force_bnb && !force_v3_cblsu && !force_v3_bmo_w;
-    const bool original_unit = (objective_only || timed_uw) && wcnf.num_hard() && wcnf.num_soft() &&
+    const bool original_unit = timed_uw && wcnf.num_hard() && wcnf.num_soft() &&
         std::all_of(wcnf.soft_weights.begin(), wcnf.soft_weights.end(),
                     [](uint64_t weight) { return weight == 1; });
-    const bool requested_unit = objective_only && original_unit;
-    if (objective_only && g_telemetry.enabled)
-        std::fprintf(stderr, "c v44_request objective_only=1 original_unit=%d\n", requested_unit);
     std::unique_ptr<WCNF> audit_owner;
     glassmax_v3::PrepStats prep_st;
     if (g_strict_mode || wcnf.hard_lits.size() <= 10000000ULL) {
@@ -1247,7 +1228,7 @@ int main(int argc, char** argv) {
     if (w_gcd == 0) w_gcd = 1;
 
     Coordinator coord(wcnf, w_gcd);
-    coord.arm_on_first_model = timed_uw && original_unit && wcnf.num_hard() && ns_total;
+    coord.arm_on_first_model = original_unit && wcnf.num_hard() && ns_total;
     if (g_strict_mode && audit_owner) {
         coord.audit_wcnf = audit_owner.get();
     }
@@ -3598,7 +3579,6 @@ int main(int argc, char** argv) {
     init_obj_lits_vec.reserve(init_obj.size());
     for (const auto& [w, b] : init_obj) init_obj_lits_vec.push_back(b);
     int uw_lsu_step = 0;
-    glassmax_v3::OneChunkRelease release;
 
     glassmax_v3::TorcController torc_ctrl;
     torc_ctrl.init(dual_solver, init_obj_lits_vec);
@@ -3632,18 +3612,11 @@ int main(int argc, char** argv) {
             const bool measure = stats.epoch != 0;
             const int mode = uw_lsu_step % 3;
             const bool use_torc = (mode != 2);
-            // Consume at most one chunk, even if mode 1 persists. Other arms
-            // may already have improved the incumbent since the last stall.
-            const bool restricted = release.consume(mode, K, coord.ub);
-            if (measure && restricted)
-                std::fprintf(stderr, "c uw_release t=%.6f epoch=%d K=%llu\n",
-                             elapsed_sec(t_start), stats.epoch, static_cast<unsigned long long>(K));
             CaDiCaL::GlassBox::set_stabilize_only(dual_solver, mode == 0);
             std::unique_ptr<glassmax_v3::ScopedForcedPhases> forced_guard;
             if (use_torc) {
                 torc_ctrl.on_new_incumbent(dual_solver, coord.ub, wcnf.orig_vars, init_obj, coord.best_model, lit_sat_cb);
-                forced_guard = std::make_unique<glassmax_v3::ScopedForcedPhases>(dual_solver, init_obj_lits_vec,
-                    coord.best_model, restricted ? 0 : wcnf.orig_vars);
+                forced_guard = std::make_unique<glassmax_v3::ScopedForcedPhases>(dual_solver, init_obj_lits_vec, coord.best_model, wcnf.orig_vars);
             } else {
                 CaDiCaL::GlassBox::clear_forced_phases(dual_solver);
             }
@@ -3723,11 +3696,7 @@ int main(int argc, char** argv) {
                 CaDiCaL::GlassBox::clear_forced_phases(dual_solver);
                 return true;  // UNSAT under exact (res_sum <= K) -> PROVEN OPTIMUM!
             } else {
-                if (chunk_confs >= glassmax_v3::OneChunkRelease::threshold) {
-                    uw_lsu_step = (mode + 1) % 3;
-                    if (requested_unit && nh && all_init_unit)
-                        release.schedule(mode, chunk_confs, K, coord.ub);
-                }
+                if (chunk_confs >= 8000ULL) uw_lsu_step = (mode + 1) % 3;  // Advance mode only after real conflict stall
                 int used_now = static_cast<int>(CaDiCaL::GlassBox::conflicts(dual_solver) - conf_start);
                 if (used_now >= conf_budget_total || elapsed_sec(t_wl) + 0.05 >= safety_wall || should_stop()) {
                     break;
