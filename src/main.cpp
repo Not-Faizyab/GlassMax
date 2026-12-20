@@ -1259,7 +1259,6 @@ int main(int argc, char** argv) {
     bool use_beaver = true;
     bool force_lsu = false;
     bool nuwls_incumbent_first = false;
-    bool w_defer_polosat = false;
     uint64_t replay_sprint = 0;
     bool force_native_prop = false;
     bool force_dual_split = false;
@@ -1337,7 +1336,6 @@ int main(int argc, char** argv) {
             }
         }
         else if (std::strcmp(argv[i], "--nuwls-incumbent-first") == 0) nuwls_incumbent_first = true;
-        else if (std::strcmp(argv[i], "--w-defer-polosat") == 0) w_defer_polosat = true;
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
             return 1;
@@ -4606,10 +4604,6 @@ int main(int argc, char** argv) {
         double w_scale[W_NUM] = {1.0, 1.0, 1.0, 1.0};
         int w_epoch = 0;
         int w_no_imp_epochs = 0;
-        bool w_pol_zero_valid = false;
-        __uint128_t w_pol_zero_ub = 0;
-        bool w_pol_zero_exact = false;
-        bool w_pol_zero_bmo = false;
 
         while (!coord.optimal_by_bounds()) {
             if (should_stop()) coord.emit_anytime_and_exit();
@@ -4643,19 +4637,11 @@ int main(int argc, char** argv) {
                 : 1e9;
             bool w_tiny_exact = exact_bound_live && w_exact_unary && w_enc_ratio <= 0.40;
             bool w_exact_compact = exact_bound_live && w_enc_ratio <= 2.0;
-            const bool w_avail_lsu = coord.has_model && !init_obj.empty();
-            const bool w_avail_sls = nuwls.eligible() && coord.has_model;
-            const bool w_avail_win = !exact_bound_live && !w_engine.cur_bmo.active && coord.has_model && !init_obj.empty() && window_eligible;
-            const bool w_pol_defer = w_defer_polosat && g_has_global_deadline && !exact_track &&
-                w_pol_zero_valid && coord.ub == w_pol_zero_ub &&
-                exact_bound_live == w_pol_zero_exact &&
-                w_engine.cur_bmo.active == w_pol_zero_bmo &&
-                (w_avail_lsu || w_avail_sls || w_avail_win);
             bool avail[W_NUM] = {
-                w_avail_lsu,
-                coord.has_model && !init_obj.empty() && !(w_tiny_exact && w_empty[W_POLOSAT] >= 1) && !w_pol_defer,
-                w_avail_sls,
-                w_avail_win
+                coord.has_model && !init_obj.empty(),
+                coord.has_model && !init_obj.empty() && !(w_tiny_exact && w_empty[W_POLOSAT] >= 1),
+                nuwls.eligible() && coord.has_model,
+                !exact_bound_live && !w_engine.cur_bmo.active && coord.has_model && !init_obj.empty() && window_eligible
             };
 
             int chosen = W_SAT_LSU;
@@ -4868,15 +4854,8 @@ int main(int argc, char** argv) {
                 w_no_imp_epochs = 0;
                 w_empty[chosen] = 0;
                 w_scale[chosen] = 1.0;
-                if (chosen == W_POLOSAT) w_pol_zero_valid = false;
             } else {
                 ++w_no_imp_epochs;
-                if (chosen == W_POLOSAT && w_defer_polosat && g_has_global_deadline && !exact_track) {
-                    w_pol_zero_valid = true;
-                    w_pol_zero_ub = coord.ub;
-                    w_pol_zero_exact = exact_bound_live;
-                    w_pol_zero_bmo = w_engine.cur_bmo.active;
-                }
                 w_empty[chosen] += (chosen == W_SLS && nuwls.last_call_infeas_stall) ? 2 : 1;
                 if ((chosen == W_SAT_LSU && has_exact_w_enc) || chosen == W_WIN_LNS) {
                     w_scale[chosen] = std::min(32.0, w_scale[chosen] * 2.0);
