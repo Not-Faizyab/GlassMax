@@ -1259,7 +1259,6 @@ int main(int argc, char** argv) {
     bool use_beaver = true;
     bool force_lsu = false;
     bool nuwls_incumbent_first = false;
-    bool uw_obs_warmup = false;
     uint64_t replay_sprint = 0;
     bool force_native_prop = false;
     bool force_dual_split = false;
@@ -1337,7 +1336,6 @@ int main(int argc, char** argv) {
             }
         }
         else if (std::strcmp(argv[i], "--nuwls-incumbent-first") == 0) nuwls_incumbent_first = true;
-        else if (std::strcmp(argv[i], "--uw-obs-warmup") == 0) uw_obs_warmup = true;
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
             return 1;
@@ -4142,9 +4140,6 @@ int main(int argc, char** argv) {
     // ========================================================================
     auto* mutation_stats = g_telemetry.enabled ? &g_telemetry.mutations : nullptr;
     auto* tiers = g_telemetry.enabled ? &g_telemetry.tiers : nullptr;
-    bool uw_wu_ran[5] = {};
-    bool uw_wu_imp[5] = {};
-    __uint128_t uw_wu_exit_ub[5] = {};
     size_t obv_wave_id = 0;
     if (!force_lsu && !force_native_prop && !should_stop() && coord.has_model && !coord.optimal_by_bounds()) {
         int obv_waves = all_init_unit ? 1 : 2;
@@ -4161,14 +4156,9 @@ int main(int argc, char** argv) {
                     sat_calls, obv_conf, obv_wall, 101ULL + static_cast<uint64_t>(obv_wave_id++) * 1009ULL,
                     extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {}, tiers);
             }
-            if (all_init_unit) {
-                uw_wu_ran[4] = true;
-                if (coord.ub < ub0) uw_wu_imp[4] = true;
-                uw_wu_exit_ub[4] = coord.ub;
-                if (g_telemetry.enabled) {
-                    g_telemetry.obs_uw_warmup_ran[4] = true;
-                    if (coord.ub < ub0) g_telemetry.obs_uw_warmup_imp[4] = true;
-                }
+            if (g_telemetry.enabled && all_init_unit) {
+                g_telemetry.obs_uw_warmup_ran[4] = true;
+                if (coord.ub < ub0) g_telemetry.obs_uw_warmup_imp[4] = true;
             }
             coord.trace("obv");
             if (drops > 0 && nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
@@ -4202,14 +4192,9 @@ int main(int argc, char** argv) {
             export_units_to_nuwls();
             const auto s2_ub0 = coord.ub;
             second_slice();
-            if (all_init_unit) {
-                uw_wu_ran[2] = true;
-                if (coord.ub < s2_ub0) uw_wu_imp[2] = true;
-                uw_wu_exit_ub[2] = coord.ub;
-                if (g_telemetry.enabled) {
-                    g_telemetry.obs_uw_warmup_ran[2] = true;
-                    if (coord.ub < s2_ub0) g_telemetry.obs_uw_warmup_imp[2] = true;
-                }
+            if (g_telemetry.enabled && all_init_unit) {
+                g_telemetry.obs_uw_warmup_ran[2] = true;
+                if (coord.ub < s2_ub0) g_telemetry.obs_uw_warmup_imp[2] = true;
             }
             if (nuwls.has_near_feas && !should_stop() && !coord.optimal_by_bounds()) {
                 __uint128_t ub_pre = coord.ub;
@@ -4246,9 +4231,6 @@ int main(int argc, char** argv) {
                         sat_calls, 4500, 1.8, static_cast<uint64_t>(++win_lns_builds) * 131ULL,
                         extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {}, &hot_core_lits,
                         g_telemetry.enabled ? &g_telemetry.cardinality_windows : nullptr);
-                    uw_wu_ran[3] = true;
-                    if (coord.ub < w_ub0) uw_wu_imp[3] = true;
-                    uw_wu_exit_ub[3] = coord.ub;
                     if (g_telemetry.enabled) {
                         g_telemetry.obs_uw_warmup_ran[3] = true;
                         if (coord.ub < w_ub0) g_telemetry.obs_uw_warmup_imp[3] = true;
@@ -4274,14 +4256,9 @@ int main(int argc, char** argv) {
                     extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {},
                     nullptr, true, mutation_stats);
             }
-            if (all_init_unit) {
-                uw_wu_ran[1] = true;
-                if (coord.ub < p_ub0) uw_wu_imp[1] = true;
-                uw_wu_exit_ub[1] = coord.ub;
-                if (g_telemetry.enabled) {
-                    g_telemetry.obs_uw_warmup_ran[1] = true;
-                    if (coord.ub < p_ub0) g_telemetry.obs_uw_warmup_imp[1] = true;
-                }
+            if (g_telemetry.enabled && all_init_unit) {
+                g_telemetry.obs_uw_warmup_ran[1] = true;
+                if (coord.ub < p_ub0) g_telemetry.obs_uw_warmup_imp[1] = true;
             }
         }
     }
@@ -4311,14 +4288,6 @@ int main(int argc, char** argv) {
         double uw_scale[UW_NUM] = {1.0, 1.0, 1.0, 1.0, 1.0};
         int uw_epoch = 0;
         int uw_no_imp_epochs = 0;
-        if (uw_obs_warmup && original_unit && !warm_tot_level0_committed) {
-            for (int a = 1; a < UW_NUM; ++a) {
-                if (uw_wu_ran[a] && coord.ub == uw_wu_exit_ub[a]) {
-                    uw_pulls[a] = 1;
-                    if (!uw_wu_imp[a]) uw_yield[a] *= 0.65;
-                }
-            }
-        }
 
         while (!coord.optimal_by_bounds()) {
             if (should_stop()) coord.emit_anytime_and_exit();
