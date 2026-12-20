@@ -88,6 +88,12 @@ struct NuWLSEngine {
 
     __uint128_t cur_cost = 0;
     uint64_t total_flips = 0;
+    uint64_t move_flips_total = 0;
+    uint64_t sync_flips_total = 0;
+    uint64_t import_flips_total = 0;
+    uint64_t last_call_moves = 0;
+    uint64_t last_call_syncs = 0;
+    bool bandit_discontinuity = false;
     const char* exit_reason = "idle";
     unsigned near_hard = 0;
     bool has_last_seen_ub = false;
@@ -95,6 +101,9 @@ struct NuWLSEngine {
     bool last_call_infeas_stall = false;
     bool did_decim_diversify = false;
     uint32_t consec_no_imp_calls = 0;
+    uint32_t shadow_consec_no_imp = 0;
+    bool pending_restart_disagree = false;
+    bool pending_disagree_from_polish = false;
 
     struct DiversificationStats {
         uint64_t pending = 0, redundant = 0;
@@ -107,6 +116,18 @@ struct NuWLSEngine {
         uint64_t incumbent_changed = 0, incumbent_sampled = 0, incumbent_pairs = 0;
         uint64_t repeated_soft_samples = 0;
         double later_seconds = 0.0, restart_seconds = 0.0, repair_seconds = 0.0;
+        // Stage 0 diagnostic counters (zero behavioral effect)
+        uint64_t move_flips = 0, sync_flips = 0, import_flips = 0;
+        uint64_t cross_handoff_ucb = 0;
+        double decimation_sec = 0.0, sync_sec = 0.0, flush_sec = 0.0;
+        uint64_t restart_disagreements = 0;
+        uint64_t restart_disagree_polish = 0;
+        uint64_t restart_disagree_full = 0;
+        uint64_t restart_disagree_consumed = 0;
+        uint64_t restart_disagree_deferred_sync = 0;
+        uint64_t restart_disagree_blocked = 0;
+        uint64_t restart_disagree_same_decision = 0;
+        uint64_t polish_calls = 0, polish_productive = 0;
     };
     DiversificationStats* diversification_stats = nullptr;
 
@@ -395,7 +416,11 @@ struct NuWLSEngine {
         unit_fixed[v] = sgn;
         if (state_init) {
             int8_t want = (sgn > 0) ? 1 : 0;
-            if (val[v] != want) flip_var_exact(v);
+            if (val[v] != want) {
+                flip_var_exact(v);
+                ++import_flips_total;
+                if (diversification_stats) ++diversification_stats->import_flips;
+            }
             sync_good(v);
         }
     }
@@ -746,10 +771,12 @@ struct NuWLSEngine {
 
         for (int v = 1; v <= n; ++v) val[v] = (dval[v] >= 0) ? dval[v] : 0;
         rebuild_eval_keeping_weights();
+        if (local_times > 0) bandit_discontinuity = true;
     }
 
     void sync_model_delta(const std::vector<int8_t>& target_m) {
         if (!state_init || static_cast<int>(target_m.size()) <= n) return;
+        const auto sync_t0 = diversification_stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::vector<int> diffs;
         diffs.reserve(256);
         int lim = std::max(64, n / 12);
@@ -762,7 +789,16 @@ struct NuWLSEngine {
             }
         }
         if (!too_many) {
-            for (int v : diffs) flip_var_exact(v);
+            for (int v : diffs) {
+                flip_var_exact(v);
+                ++sync_flips_total;
+                if (diversification_stats) ++diversification_stats->sync_flips;
+            }
+            if (local_times > 0 && !diffs.empty()) bandit_discontinuity = true;
+            if (diversification_stats) {
+                diversification_stats->sync_sec += std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - sync_t0).count();
+            }
             return;
         }
         val = target_m;
@@ -773,6 +809,11 @@ struct NuWLSEngine {
             s_mult = (nh > 0 && is_weighted) ? 0.0 : 1.0;
         }
         rebuild_eval_keeping_weights();
+        if (local_times > 0) bandit_discontinuity = true;
+        if (diversification_stats) {
+            diversification_stats->sync_sec += std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - sync_t0).count();
+        }
     }
 
     struct InitialSearchStats {
@@ -823,8 +864,27 @@ struct NuWLSEngine {
             return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         };
         auto* diag = (!polish_only && nh > 0 && !is_weighted) ? diversification_stats : nullptr;
+        auto* shadow_diag = (nh > 0 && !is_weighted) ? diversification_stats : nullptr;
         const bool later_call = state_init;
         const bool can_diversify = !polish_only && consec_no_imp_calls >= 1 && !last_call_infeas_stall && nh > 0;
+        const uint64_t moves_start = move_flips_total;
+        const uint64_t syncs_start = sync_flips_total;
+        last_call_moves = 0;
+        last_call_syncs = 0;
+        if (shadow_diag && !polish_only && pending_restart_disagree) {
+            pending_restart_disagree = false;
+            if (!state_init) {
+                ++shadow_diag->restart_disagree_same_decision;
+            } else if (coord.has_model && (!has_last_seen_ub || coord.ub < last_seen_ub)) {
+                ++shadow_diag->restart_disagree_deferred_sync;
+            } else if (can_diversify && !did_decim_diversify) {
+                ++shadow_diag->restart_disagree_consumed;
+            } else if (did_decim_diversify || last_call_infeas_stall) {
+                ++shadow_diag->restart_disagree_blocked;
+            } else {
+                ++shadow_diag->restart_disagree_same_decision;
+            }
+        }
         using AssignmentSample = std::array<int8_t, 256>;
         // Evenly spaced variable IDs keep the diagnostic bounded on large formulas.
         const int sample_size = std::min(n, 256);
@@ -948,6 +1008,7 @@ struct NuWLSEngine {
                 ++diag->restarts;
                 restart_finished = elapsed_s();
                 diag->restart_seconds += restart_finished - restart_started;
+                diag->decimation_sec += restart_finished - restart_started;
                 add_sample_distance(before_restart, val, diag->restart_changed, diag->restart_sampled);
                 watch_repair = !unsat_h.empty();
                 if (!watch_repair) ++diag->restart_recovered;
@@ -983,6 +1044,7 @@ struct NuWLSEngine {
 
         auto flush_pending = [&]() {
             if (!has_pending_best) return;
+            const auto ft0 = diversification_stats ? std::chrono::steady_clock::now() : t0;
             has_pending_best = false;
             last_flush_t = elapsed_s();
             if (coord.try_model(pending_best_model)) {
@@ -992,6 +1054,10 @@ struct NuWLSEngine {
             }
             // A rejected proposal must not become the reference for the next batch.
             pending_best_cost = coord.has_model ? coord.ub : NO_UB;
+            if (diversification_stats) {
+                diversification_stats->flush_sec += std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - ft0).count();
+            }
         };
 
         auto rescale_weights_if_needed = [&]() {
@@ -1299,6 +1365,10 @@ struct NuWLSEngine {
                         sel_hist[local_times % BACKWARD_STEP] = sel_c;
                         cl_sel_times[sel_c]++;
                         if (local_times > 0) {
+                            if (bandit_discontinuity) {
+                                bandit_discontinuity = false;
+                                if (diversification_stats) ++diversification_stats->cross_handoff_ucb;
+                            }
                             __int128 diff = static_cast<__int128>(pre_unsat_cost) - static_cast<__int128>(cur_cost);
                             __uint128_t opt = coord.has_model ? std::min(coord.ub, cur_cost) : cur_cost;
                             __int128 denom_raw = static_cast<__int128>(pre_unsat_cost) - static_cast<__int128>(opt) + 1;
@@ -1360,6 +1430,8 @@ struct NuWLSEngine {
 
             if (flipvar <= 0 || unit_fixed[flipvar] != 0) break;
             flip_var_exact(flipvar);
+            ++move_flips_total;
+            if (diversification_stats) ++diversification_stats->move_flips;
             ++win_flips;
             if (unsat_h.empty()) ++win_feas;
             ++steps_since_imp;
@@ -1418,6 +1490,26 @@ struct NuWLSEngine {
         if (initial_stats) initial_stats->feasible_flips += win_feas;
         if (coord.has_model && best_in_call < entry_ub) consec_no_imp_calls = 0;
         else if (!polish_only) ++consec_no_imp_calls;
+        if (shadow_diag) {
+            const bool post_flush_imp = coord.has_model && coord.ub < entry_ub;
+            if (polish_only) {
+                ++shadow_diag->polish_calls;
+                shadow_diag->polish_productive += post_flush_imp;
+            }
+            if (post_flush_imp) shadow_consec_no_imp = 0;
+            else if (!polish_only) ++shadow_consec_no_imp;
+            if (consec_no_imp_calls != shadow_consec_no_imp) {
+                ++shadow_diag->restart_disagreements;
+                if (polish_only) ++shadow_diag->restart_disagree_polish;
+                else ++shadow_diag->restart_disagree_full;
+                if (consec_no_imp_calls >= 1 && shadow_consec_no_imp == 0 && !pending_restart_disagree) {
+                    pending_restart_disagree = true;
+                    pending_disagree_from_polish = polish_only;
+                }
+            }
+        }
+        last_call_moves = move_flips_total - moves_start;
+        last_call_syncs = sync_flips_total - syncs_start;
         if (total_flips - flips_start == max_flips) exit_reason = "limit";
         return total_flips - flips_start;
     }

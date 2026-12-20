@@ -118,6 +118,78 @@ struct TelemetryStats {
         __uint128_t prev_ub = 0;
     } lsu;
 
+    enum VerifyCaller : unsigned {
+        VC_OTHER = 0, VC_INITSAT, VC_NUWLS, VC_BEAVER, VC_OBV, VC_OLL,
+        VC_REPAIR, VC_WINDOW, VC_POLOSAT, VC_LSU, VC_BMO, VC_NUM
+    };
+    VerifyCaller verify_caller = VC_OTHER;
+    struct VerifyCallerStats {
+        uint64_t calls = 0, feas = 0, imp = 0, rejected = 0, exact_dup_best = 0;
+        double sec = 0.0, dup_cmp_sec = 0.0;
+    };
+    VerifyCallerStats vcaller[VC_NUM] = {};
+
+    struct InitShot {
+        const char* name = "";
+        int phase = -1;
+        int res = 0;
+        uint64_t confs = 0, props = 0;
+        double dt = 0.0;
+        bool got_model = false;
+        __uint128_t cost = 0;
+    };
+    static constexpr size_t kMaxInitShots = 12;
+    InitShot init_shots[kMaxInitShots] = {};
+    size_t init_shot_count = 0;
+
+    uint64_t beaver_lock_appends = 0, beaver_lock_dups = 0, beaver_lock_cap_hits = 0;
+    uint64_t repair_calls = 0, repair_sat = 0, repair_unsat = 0, repair_unknown = 0;
+    uint64_t repair_imp = 0, repair_stale_cost = 0;
+    double repair_sec = 0.0;
+    uint64_t uw_preflight_calls = 0, uw_preflight_refusals = 0;
+    double uw_preflight_sec = 0.0, uw_build_sec = 0.0;
+    uint64_t w_preflight_calls = 0, w_preflight_refusals = 0;
+    double w_preflight_sec = 0.0, w_build_sec = 0.0;
+
+    struct WBackendStats {
+        uint64_t calls = 0, imp = 0;
+        double sec = 0.0;
+    };
+    enum WBackend : unsigned { WB_BMO = 0, WB_EXACT = 1, WB_OBV_FB = 2, WB_WIN_HEAVY = 3, WB_WIN_OBV = 4, WB_NUM = 5 };
+    WBackendStats wback[WB_NUM] = {};
+
+    uint64_t arm_entered[5] = {};
+    uint64_t arm_returned[5] = {};
+    bool nuwls_pending_disagree = false;
+    bool nuwls_pending_from_polish = false;
+    int obs_uw_first_orig = -1;
+    int obs_uw_first_shadow = -1;
+    bool obs_uw_recorded = false;
+    bool obs_uw_warmup_imp[5] = {};
+    bool obs_uw_warmup_ran[5] = {};
+
+    struct ActionRec {
+        const char* kind = "";
+        int parent = -1;
+        double t_enter = 0.0, t_exit = 0.0;
+        uint64_t ub_start_lo = 0, ub_end_lo = 0;
+        bool ub_start_valid = false, ub_end_valid = false;
+        bool ub_start_hi = false, ub_end_hi = false;
+        uint64_t lb_start_lo = 0, lb_end_lo = 0;
+        const char* lb_scope = "";
+        uint64_t enc_gen = 0;
+        bool perm_bound = false;
+        uint64_t accepted = 0;
+        uint64_t confs = 0, props = 0;
+        uint64_t moves = 0, sync_flips = 0;
+        const char* reason = "open";
+        bool closed = false;
+    };
+    static constexpr size_t kMaxActions = 128;
+    ActionRec actions[kMaxActions] = {};
+    size_t action_count = 0;
+    int open_action_idx = -1;
+
     static size_t peak_rss_mb() {
         struct rusage ru{};
         if (::getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
@@ -226,10 +298,137 @@ struct TelemetryStats {
         };
         dump_windows("cardinality", cardinality_windows);
         dump_windows("weighted", weighted_windows);
+        // Stage 0 v4.5 diagnostics (zero behavioral effect)
+        std::fprintf(stderr,
+            "c v45_nuwls_acct move_flips=%llu sync_flips=%llu import_flips=%llu cross_ucb=%llu "
+            "decim_sec=%.6f sync_sec=%.6f flush_sec=%.6f polish_calls=%llu polish_prod=%llu "
+            "disagree=%llu disagree_polish=%llu disagree_full=%llu consumed=%llu deferred_sync=%llu "
+            "blocked=%llu same_dec=%llu pending_end=%d pending_from_polish=%d\n",
+            static_cast<unsigned long long>(d.move_flips),
+            static_cast<unsigned long long>(d.sync_flips),
+            static_cast<unsigned long long>(d.import_flips),
+            static_cast<unsigned long long>(d.cross_handoff_ucb),
+            d.decimation_sec, d.sync_sec, d.flush_sec,
+            static_cast<unsigned long long>(d.polish_calls),
+            static_cast<unsigned long long>(d.polish_productive),
+            static_cast<unsigned long long>(d.restart_disagreements),
+            static_cast<unsigned long long>(d.restart_disagree_polish),
+            static_cast<unsigned long long>(d.restart_disagree_full),
+            static_cast<unsigned long long>(d.restart_disagree_consumed),
+            static_cast<unsigned long long>(d.restart_disagree_deferred_sync),
+            static_cast<unsigned long long>(d.restart_disagree_blocked),
+            static_cast<unsigned long long>(d.restart_disagree_same_decision),
+            nuwls_pending_disagree ? 1 : 0, nuwls_pending_from_polish ? 1 : 0);
+        for (size_t i = 0; i < init_shot_count; ++i) {
+            const auto& sh = init_shots[i];
+            std::fprintf(stderr,
+                "c init_shot name=%s ph=%d res=%d confs=%llu props=%llu dt=%.6f model=%d cost=%s\n",
+                sh.name, sh.phase, sh.res,
+                static_cast<unsigned long long>(sh.confs),
+                static_cast<unsigned long long>(sh.props),
+                sh.dt, sh.got_model ? 1 : 0,
+                sh.got_model ? glassmax::u128_to_str(sh.cost).c_str() : "-");
+        }
+        static const char* kVCNames[VC_NUM] = {
+            "other", "initsat", "nuwls", "beaver", "obv", "oll",
+            "repair", "window", "polosat", "lsu", "bmo"
+        };
+        for (unsigned c = 0; c < VC_NUM; ++c) {
+            const auto& vc = vcaller[c];
+            if (vc.calls == 0) continue;
+            std::fprintf(stderr,
+                "c verify_caller name=%s calls=%llu feas=%llu imp=%llu rej=%llu dup=%llu sec=%.6f dup_sec=%.6f\n",
+                kVCNames[c],
+                static_cast<unsigned long long>(vc.calls),
+                static_cast<unsigned long long>(vc.feas),
+                static_cast<unsigned long long>(vc.imp),
+                static_cast<unsigned long long>(vc.rejected),
+                static_cast<unsigned long long>(vc.exact_dup_best),
+                vc.sec, vc.dup_cmp_sec);
+        }
+        std::fprintf(stderr,
+            "c beaver_locks appends=%llu dups=%llu cap_hits=%llu\n",
+            static_cast<unsigned long long>(beaver_lock_appends),
+            static_cast<unsigned long long>(beaver_lock_dups),
+            static_cast<unsigned long long>(beaver_lock_cap_hits));
+        std::fprintf(stderr,
+            "c repair_diag calls=%llu sat=%llu unsat=%llu unknown=%llu imp=%llu stale=%llu sec=%.6f\n",
+            static_cast<unsigned long long>(repair_calls),
+            static_cast<unsigned long long>(repair_sat),
+            static_cast<unsigned long long>(repair_unsat),
+            static_cast<unsigned long long>(repair_unknown),
+            static_cast<unsigned long long>(repair_imp),
+            static_cast<unsigned long long>(repair_stale_cost),
+            repair_sec);
+        std::fprintf(stderr,
+            "c preflight_diag uw_calls=%llu uw_ref=%llu uw_sec=%.6f uw_build=%.6f "
+            "w_calls=%llu w_ref=%llu w_sec=%.6f w_build=%.6f\n",
+            static_cast<unsigned long long>(uw_preflight_calls),
+            static_cast<unsigned long long>(uw_preflight_refusals),
+            uw_preflight_sec, uw_build_sec,
+            static_cast<unsigned long long>(w_preflight_calls),
+            static_cast<unsigned long long>(w_preflight_refusals),
+            w_preflight_sec, w_build_sec);
+        static const char* kWBNames[WB_NUM] = {"bmo", "exact_rem", "obv_fb", "win_heavy", "win_obv"};
+        for (unsigned b = 0; b < WB_NUM; ++b) {
+            if (wback[b].calls == 0) continue;
+            std::fprintf(stderr, "c w_backend name=%s calls=%llu imp=%llu sec=%.6f\n",
+                         kWBNames[b],
+                         static_cast<unsigned long long>(wback[b].calls),
+                         static_cast<unsigned long long>(wback[b].imp),
+                         wback[b].sec);
+        }
+        std::fprintf(stderr, "c arm_parity entered=[%llu,%llu,%llu,%llu,%llu] returned=[%llu,%llu,%llu,%llu,%llu]\n",
+            static_cast<unsigned long long>(arm_entered[0]), static_cast<unsigned long long>(arm_entered[1]),
+            static_cast<unsigned long long>(arm_entered[2]), static_cast<unsigned long long>(arm_entered[3]),
+            static_cast<unsigned long long>(arm_entered[4]),
+            static_cast<unsigned long long>(arm_returned[0]), static_cast<unsigned long long>(arm_returned[1]),
+            static_cast<unsigned long long>(arm_returned[2]), static_cast<unsigned long long>(arm_returned[3]),
+            static_cast<unsigned long long>(arm_returned[4]));
+        if (obs_uw_recorded) {
+            std::fprintf(stderr, "c obs_shadow first_orig=%d first_shadow=%d ran=[%d,%d,%d,%d,%d] imp=[%d,%d,%d,%d,%d]\n",
+                obs_uw_first_orig, obs_uw_first_shadow,
+                obs_uw_warmup_ran[0], obs_uw_warmup_ran[1], obs_uw_warmup_ran[2], obs_uw_warmup_ran[3], obs_uw_warmup_ran[4],
+                obs_uw_warmup_imp[0], obs_uw_warmup_imp[1], obs_uw_warmup_imp[2], obs_uw_warmup_imp[3], obs_uw_warmup_imp[4]);
+        }
+        std::fprintf(stderr, "c action_ring count=%zu open=%d\n", action_count, open_action_idx);
+        for (size_t i = 0; i < action_count; ++i) {
+            const auto& a = actions[i];
+            char ub0_buf[32], ub1_buf[32];
+            if (!a.ub_start_valid) std::snprintf(ub0_buf, sizeof(ub0_buf), "-");
+            else if (a.ub_start_hi) std::snprintf(ub0_buf, sizeof(ub0_buf), ">u64");
+            else std::snprintf(ub0_buf, sizeof(ub0_buf), "%llu", static_cast<unsigned long long>(a.ub_start_lo));
+            if (!a.ub_end_valid) std::snprintf(ub1_buf, sizeof(ub1_buf), "-");
+            else if (a.ub_end_hi) std::snprintf(ub1_buf, sizeof(ub1_buf), ">u64");
+            else std::snprintf(ub1_buf, sizeof(ub1_buf), "%llu", static_cast<unsigned long long>(a.ub_end_lo));
+            std::fprintf(stderr,
+                "c action i=%zu kind=%s p=%d t0=%.4f t1=%.4f closed=%d ub0=%s ub1=%s lb_scope=%s "
+                "perm=%d acc=%llu conf=%llu prop=%llu mov=%llu syn=%llu reason=%s\n",
+                i, a.kind, a.parent, a.t_enter, a.t_exit, a.closed ? 1 : 0,
+                ub0_buf, ub1_buf,
+                a.lb_scope, a.perm_bound ? 1 : 0,
+                static_cast<unsigned long long>(a.accepted),
+                static_cast<unsigned long long>(a.confs),
+                static_cast<unsigned long long>(a.props),
+                static_cast<unsigned long long>(a.moves),
+                static_cast<unsigned long long>(a.sync_flips),
+                a.reason);
+        }
     }
 };
 static TelemetryStats g_telemetry;
 static bool trace_search = false;
+
+struct ScopedVerifyCaller {
+    TelemetryStats::VerifyCaller prev;
+    explicit ScopedVerifyCaller(TelemetryStats::VerifyCaller next)
+        : prev(g_telemetry.verify_caller) {
+        if (g_telemetry.enabled) g_telemetry.verify_caller = next;
+    }
+    ~ScopedVerifyCaller() {
+        if (g_telemetry.enabled) g_telemetry.verify_caller = prev;
+    }
+};
 
 static void write_all_stdout(const char* data, size_t len) {
     size_t off = 0;
@@ -608,20 +807,39 @@ struct Coordinator {
     bool try_model_core(Vec&& m, __uint128_t* out_cost = nullptr, bool* out_feas = nullptr) {
         if (out_feas) *out_feas = false;
         std::chrono::steady_clock::time_point vt0;
+        const unsigned vc_id = static_cast<unsigned>(g_telemetry.verify_caller);
+        bool is_exact_dup = false;
         if (g_telemetry.enabled) {
             ++g_telemetry.verify_calls;
+            ++g_telemetry.vcaller[vc_id].calls;
+            if (has_model && m.size() == best_model.size()) {
+                auto dt0 = std::chrono::steady_clock::now();
+                is_exact_dup = (m == best_model);
+                g_telemetry.vcaller[vc_id].dup_cmp_sec += elapsed_sec(dt0);
+                if (is_exact_dup) ++g_telemetry.vcaller[vc_id].exact_dup_best;
+            }
             vt0 = std::chrono::steady_clock::now();
         }
         __uint128_t cost = 0;
         bool ok_v = wcnf.verify_and_eval(m, cost);
         if (!ok_v) {
-            if (g_telemetry.enabled) g_telemetry.t_verify += elapsed_sec(vt0);
+            if (g_telemetry.enabled) {
+                const double vdt = elapsed_sec(vt0);
+                g_telemetry.t_verify += vdt;
+                g_telemetry.vcaller[vc_id].sec += vdt;
+                ++g_telemetry.vcaller[vc_id].rejected;
+            }
             return false;
         }
         if (audit_wcnf != nullptr) {
             __uint128_t orig_cost = 0;
             if (!audit_wcnf->verify_and_eval(m, orig_cost)) {
-                if (g_telemetry.enabled) g_telemetry.t_verify += elapsed_sec(vt0);
+                if (g_telemetry.enabled) {
+                    const double vdt = elapsed_sec(vt0);
+                    g_telemetry.t_verify += vdt;
+                    g_telemetry.vcaller[vc_id].sec += vdt;
+                    ++g_telemetry.vcaller[vc_id].rejected;
+                }
                 return false;
             }
             if (g_strict_mode && orig_cost != cost) {
@@ -633,14 +851,18 @@ struct Coordinator {
             cost = orig_cost;
         }
         if (g_telemetry.enabled) {
+            const double vdt = elapsed_sec(vt0);
             ++g_telemetry.verify_feas;
-            g_telemetry.t_verify += elapsed_sec(vt0);
+            g_telemetry.t_verify += vdt;
+            g_telemetry.vcaller[vc_id].sec += vdt;
+            ++g_telemetry.vcaller[vc_id].feas;
         }
         if (out_feas) *out_feas = true;
         if (out_cost) *out_cost = cost;
         if (!has_model || cost < ub) {
             if (g_telemetry.enabled) {
                 ++g_telemetry.verify_imp;
+                ++g_telemetry.vcaller[vc_id].imp;
                 ++g_telemetry.accepted[static_cast<unsigned>(g_telemetry.phase)];
             }
             ub = cost;
@@ -1239,7 +1461,41 @@ int main(int argc, char** argv) {
             ++coord.search_call;
             coord.trace("begin");
         }
+        ScopedVerifyCaller vc(TelemetryStats::VC_NUWLS);
+        const int prev_open = g_telemetry.open_action_idx;
+        int my_idx = -1;
+        uint64_t acc0 = g_telemetry.verify_imp;
+        if (g_telemetry.enabled && g_telemetry.action_count < TelemetryStats::kMaxActions) {
+            my_idx = static_cast<int>(g_telemetry.action_count++);
+            auto& ar = g_telemetry.actions[my_idx];
+            ar.kind = "nuwls";
+            ar.parent = prev_open;
+            ar.t_enter = elapsed_sec(g_telemetry.origin);
+            ar.ub_start_valid = coord.has_model;
+            ar.ub_start_hi = coord.ub > std::numeric_limits<uint64_t>::max();
+            ar.ub_start_lo = static_cast<uint64_t>(coord.ub);
+            ar.lb_scope = coord.oll_lb_valid ? "oll+dual" : "dual";
+            ar.closed = false;
+            g_telemetry.open_action_idx = my_idx;
+        }
         auto flips = nuwls.search(coord, args...);
+        if (g_telemetry.enabled) {
+            g_telemetry.nuwls_pending_disagree = nuwls.pending_restart_disagree;
+            g_telemetry.nuwls_pending_from_polish = nuwls.pending_disagree_from_polish;
+            if (my_idx >= 0) {
+                auto& ar = g_telemetry.actions[my_idx];
+                ar.t_exit = elapsed_sec(g_telemetry.origin);
+                ar.ub_end_valid = coord.has_model;
+                ar.ub_end_hi = coord.ub > std::numeric_limits<uint64_t>::max();
+                ar.ub_end_lo = static_cast<uint64_t>(coord.ub);
+                ar.accepted = g_telemetry.verify_imp - acc0;
+                ar.moves = nuwls.last_call_moves;
+                ar.sync_flips = nuwls.last_call_syncs;
+                ar.reason = nuwls.exit_reason;
+                ar.closed = true;
+                g_telemetry.open_action_idx = prev_open;
+            }
+        }
         coord.trace("end");
         return flips;
     };
@@ -1423,7 +1679,21 @@ int main(int argc, char** argv) {
     // 4. Stage 1: Conflict-Budgeted 4-Shot INITSAT (preserves our +5.0 first-model edge!)
     auto t_init0 = std::chrono::steady_clock::now();
     double first_model_work = 0.0;
+    auto record_init_shot = [&](const char* name, int ph, int res, uint64_t c0, uint64_t p0,
+                                std::chrono::steady_clock::time_point st0, bool got_m) {
+        if (!g_telemetry.enabled || g_telemetry.init_shot_count >= TelemetryStats::kMaxInitShots) return;
+        auto& sh = g_telemetry.init_shots[g_telemetry.init_shot_count++];
+        sh.name = name;
+        sh.phase = ph;
+        sh.res = res;
+        sh.confs = CaDiCaL::GlassBox::conflicts(dual_solver) - c0;
+        sh.props = CaDiCaL::GlassBox::propagations(dual_solver) - p0;
+        sh.dt = elapsed_sec(st0);
+        sh.got_model = got_m;
+        sh.cost = got_m ? coord.ub : 0;
+    };
     if (!coord.has_model && nh > 0) {
+        ScopedVerifyCaller vc_init(TelemetryStats::VC_INITSAT);
         double w0 = solver_work_units(dual_solver);
         int init_res = 0;
 
@@ -1432,12 +1702,17 @@ int main(int argc, char** argv) {
             WallClockTerminator term(2.00);
             dual_solver.connect_terminator(&term);
             dual_solver.limit("conflicts", 3000);
+            const auto st0 = std::chrono::steady_clock::now();
+            const uint64_t c0 = CaDiCaL::GlassBox::conflicts(dual_solver);
+            const uint64_t p0 = CaDiCaL::GlassBox::propagations(dual_solver);
             init_res = dual_solver.solve();
             dual_solver.limit("conflicts", -1);
             dual_solver.disconnect_terminator();
+            bool got_m = false;
             if (init_res == 10) {
-                coord.try_model(extract_model_from(dual_solver));
+                got_m = coord.try_model(extract_model_from(dual_solver));
             }
+            record_init_shot("1A_forced", use_neg_default_phase ? 0 : 1, init_res, c0, p0, st0, got_m);
             for (const auto& [w, b] : init_obj) dual_solver.unphase(b);
         }
 
@@ -1448,9 +1723,13 @@ int main(int argc, char** argv) {
             WallClockTerminator term(3.00);
             dual_solver.connect_terminator(&term);
             dual_solver.limit("conflicts", 16000);
+            const auto st0 = std::chrono::steady_clock::now();
+            const uint64_t c0 = CaDiCaL::GlassBox::conflicts(dual_solver);
+            const uint64_t p0 = CaDiCaL::GlassBox::propagations(dual_solver);
             init_res = dual_solver.solve();
             dual_solver.limit("conflicts", -1);
             dual_solver.disconnect_terminator();
+            record_init_shot("1B_saved", use_neg_default_phase ? 0 : 1, init_res, c0, p0, st0, false);
         }
 
         if (init_res == 0 && use_neg_default_phase) {
@@ -1458,9 +1737,13 @@ int main(int argc, char** argv) {
             WallClockTerminator term(2.00);
             dual_solver.connect_terminator(&term);
             dual_solver.limit("conflicts", 2000);
+            const auto st0 = std::chrono::steady_clock::now();
+            const uint64_t c0 = CaDiCaL::GlassBox::conflicts(dual_solver);
+            const uint64_t p0 = CaDiCaL::GlassBox::propagations(dual_solver);
             init_res = dual_solver.solve();
             dual_solver.limit("conflicts", -1);
             dual_solver.disconnect_terminator();
+            record_init_shot("1C_pos", 1, init_res, c0, p0, st0, false);
         }
 
         // Shot 1D: Enable CaDiCaL's effort-proportional industrial simplification (bounded by formula size for fast SIGTERM response)
@@ -1472,26 +1755,37 @@ int main(int argc, char** argv) {
             }
             CaDiCaL::GlassBox::set_search_inproc(dual_solver, true, allow_heavy_init, allow_elim, allow_heavy_init, allow_heavy_init);
             int slice_conf = 20000;
+            static const char* k1DNames[5] = {"1D_r0", "1D_r1", "1D_r2", "1D_r3", "1D_r4"};
             for (int round = 0; init_res == 0; ++round) {
                 int target_phase = (unit_neg_soft >= unit_pos_soft) ? (round % 2) : ((round + 1) % 2);
                 CaDiCaL::GlassBox::set_phase_option(dual_solver, target_phase);
                 if (should_stop()) break;
                 SignalTerminator sig_t;
                 dual_solver.connect_terminator(&sig_t);
+                const auto st0 = std::chrono::steady_clock::now();
+                const uint64_t c0 = CaDiCaL::GlassBox::conflicts(dual_solver);
+                const uint64_t p0 = CaDiCaL::GlassBox::propagations(dual_solver);
                 if (round < 4) {
                     dual_solver.limit("conflicts", slice_conf);
                     init_res = dual_solver.solve();
                     dual_solver.limit("conflicts", -1);
+                    record_init_shot(k1DNames[round], target_phase, init_res, c0, p0, st0, false);
                     slice_conf *= 2;
                 } else {
                     init_res = dual_solver.solve();
                     dual_solver.disconnect_terminator();
+                    record_init_shot(k1DNames[4], target_phase, init_res, c0, p0, st0, false);
                     break;
                 }
                 dual_solver.disconnect_terminator();
             }
             if (init_res == 10 && !coord.has_model) {
-                coord.try_model(extract_model_from(dual_solver));
+                const bool got_m = coord.try_model(extract_model_from(dual_solver));
+                if (got_m && g_telemetry.enabled && g_telemetry.init_shot_count > 0) {
+                    auto& last_sh = g_telemetry.init_shots[g_telemetry.init_shot_count - 1];
+                    last_sh.got_model = true;
+                    last_sh.cost = coord.ub;
+                }
             }
             CaDiCaL::GlassBox::set_search_inproc(dual_solver, false, false, false, false, false);
         }
@@ -1501,7 +1795,12 @@ int main(int argc, char** argv) {
         if (init_res == 20) {
             emit_unsat_and_exit();
         } else if (init_res == 10 && !coord.has_model) {
-            coord.try_model(extract_model_from(dual_solver));
+            const bool got_m = coord.try_model(extract_model_from(dual_solver));
+            if (got_m && g_telemetry.enabled && g_telemetry.init_shot_count > 0) {
+                auto& last_sh = g_telemetry.init_shots[g_telemetry.init_shot_count - 1];
+                last_sh.got_model = true;
+                last_sh.cost = coord.ub;
+            }
         }
     } else if (!coord.has_model && nh == 0) {
         SignalTerminator sig_t;
@@ -1874,6 +2173,7 @@ int main(int argc, char** argv) {
                                int conf_budget_total, double safety_wall, uint64_t seed_salt) -> uint64_t {
         if (!use_beaver || !coord.has_model || init_obj.empty() || coord.optimal_by_bounds()) return 0;
         if (is_primal) sync_primal_bound();
+        ScopedVerifyCaller vc_bv(TelemetryStats::VC_BEAVER);
 
         uint64_t drops = 0;
         auto t_bv = std::chrono::steady_clock::now();
@@ -1991,7 +2291,19 @@ int main(int argc, char** argv) {
             std::vector<int8_t> cur_m = coord.best_model;
             // CRITICAL FIX: Start EVERY Beaver trajectory with EMPTY locked_A so SAT can trade softs freely!
             std::vector<int> locked_A;
+            std::unordered_set<int> locked_seen_diag;
             locked_A.reserve(std::min<size_t>(order.size(), 4096));
+            auto push_bv_lock = [&](int lk) {
+                if (locked_A.size() < 4096) {
+                    if (g_telemetry.enabled) {
+                        ++g_telemetry.beaver_lock_appends;
+                        if (!locked_seen_diag.insert(lk).second) ++g_telemetry.beaver_lock_dups;
+                    }
+                    locked_A.push_back(lk);
+                } else if (g_telemetry.enabled) {
+                    ++g_telemetry.beaver_lock_cap_hits;
+                }
+            };
 
             size_t idx = 0;
             while (idx < order.size()) {
@@ -2000,7 +2312,7 @@ int main(int argc, char** argv) {
 
                 int b = order[idx];
                 if (lit_satisfied_in_model(b, cur_m)) {
-                    if (locked_A.size() < 4096) locked_A.push_back(-b);
+                    push_bv_lock(-b);
                     ++idx;
                     continue;
                 }
@@ -2048,7 +2360,7 @@ int main(int argc, char** argv) {
                         } else if (m_feas) {
                             cur_m = std::move(m);
                         }
-                        for (size_t k = 0; k < csz && locked_A.size() < 4096; ++k) locked_A.push_back(-chunk[k]);
+                        for (size_t k = 0; k < csz; ++k) push_bv_lock(-chunk[k]);
                         break;
                     } else if (r == 20 && csz == 1 && locked_A.empty()) {
                         // Pure U-valid/B-valid unit core!
@@ -2822,6 +3134,7 @@ int main(int argc, char** argv) {
 
     auto run_dual_oll_slice = [&](int conf_budget, double safety_wall) -> void {
         if (dual_halted_safely || !oll_residual_complete || !coord.oll_lb_valid || coord.optimal_by_bounds()) return;
+        ScopedVerifyCaller vc_oll(TelemetryStats::VC_OLL);
 
         // Restore CaDiCaL's effort-proportional probe & vivify during deep dual search (Fable Sec 4)
         if (!dual_inproc_enabled && cores_found >= 4 && nh <= 3000000) {
@@ -3346,6 +3659,11 @@ int main(int argc, char** argv) {
     auto stop_cb = [&]() { return should_stop(); };
 
     auto repair_query = [&](int budget, double seconds) {
+        const auto rt0 = g_telemetry.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (g_telemetry.enabled) {
+            ++g_telemetry.repair_calls;
+            if (coord.has_model && nuwls.near_feas_cost >= coord.ub) ++g_telemetry.repair_stale_cost;
+        }
         WallClockTerminator rt(seconds);
         ScopedTerminator guard(dual_solver, &rt);
         nuwls.has_near_feas = false;
@@ -3354,6 +3672,12 @@ int main(int argc, char** argv) {
         int res = dual_solver.solve();
         dual_solver.limit("conflicts", -1);
         ++sat_calls;
+        if (g_telemetry.enabled) {
+            g_telemetry.repair_sec += elapsed_sec(rt0);
+            if (res == 10) ++g_telemetry.repair_sat;
+            else if (res == 20) ++g_telemetry.repair_unsat;
+            else ++g_telemetry.repair_unknown;
+        }
         return res;
     };
 
@@ -3394,6 +3718,8 @@ int main(int argc, char** argv) {
     auto try_activate_warm_tot = [&](uint64_t max_cl_override = 0ULL) -> bool {
         if (warm_tot_active || !all_init_unit || !coord.has_model || coord.optimal_by_bounds()) return warm_tot_active;
         if (should_stop()) return false;
+        const auto pf_t0 = g_telemetry.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (g_telemetry.enabled) ++g_telemetry.uw_preflight_calls;
 
         uint64_t max_cl_budget = (max_cl_override > 0ULL)
             ? max_cl_override
@@ -3463,6 +3789,10 @@ int main(int argc, char** argv) {
         const size_t est_chosen_mb = ((chosen_est_cl * 64ULL) >> 20) + 16ULL;
         if (!force_v3_cblsu && (chosen_est_cl > max_cl_budget || !glassmax::rss_budget_ok(est_chosen_mb))) {
             ++g_telemetry.enc_refusals;
+            if (g_telemetry.enabled) {
+                ++g_telemetry.uw_preflight_refusals;
+                g_telemetry.uw_preflight_sec += elapsed_sec(pf_t0);
+            }
             return false;
         }
 
@@ -3546,7 +3876,13 @@ int main(int argc, char** argv) {
 
         if (tot_lits.empty()) return false;
         size_t need_cap = static_cast<size_t>(std::min<__uint128_t>(tot_lits.size(), static_cast<__uint128_t>(target_K) + 1));
-        if (!warm_tot.build(dual_solver, dual_next_var, tot_lits, need_cap, stop_cb)) return false;
+        const auto bt0 = g_telemetry.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (g_telemetry.enabled) g_telemetry.uw_preflight_sec += std::chrono::duration<double>(bt0 - pf_t0).count();
+        if (!warm_tot.build(dual_solver, dual_next_var, tot_lits, need_cap, stop_cb)) {
+            if (g_telemetry.enabled) g_telemetry.uw_build_sec += elapsed_sec(bt0);
+            return false;
+        }
+        if (g_telemetry.enabled) g_telemetry.uw_build_sec += elapsed_sec(bt0);
         if (dual_next_var > uw_aux_beg) {
             CaDiCaL::GlassBox::set_optimistic_aux_phases(dual_solver, uw_aux_beg, dual_next_var - 1, false);
         }
@@ -3585,6 +3921,7 @@ int main(int argc, char** argv) {
 
     auto run_warm_tot_lsu = [&](int conf_budget_total, double safety_wall) -> bool {
         if (!warm_tot_active || !coord.has_model || coord.optimal_by_bounds()) return coord.optimal_by_bounds();
+        ScopedVerifyCaller vc_lsu(TelemetryStats::VC_LSU);
         auto t_wl = std::chrono::steady_clock::now();
         uint64_t conf_start = CaDiCaL::GlassBox::conflicts(dual_solver);
         glassmax_v3::ScopedStabilizeReset stab_reset(dual_solver);
@@ -3811,10 +4148,18 @@ int main(int argc, char** argv) {
         for (int ow = 0; ow < obv_waves; ++ow) {
             if (should_stop() || coord.optimal_by_bounds()) break;
             __uint128_t ub0 = coord.ub;
-            uint64_t drops = glassmax_v3::run_ums_obv_bs(
-                dual_solver, wcnf, coord, init_obj, all_init_unit,
-                sat_calls, obv_conf, obv_wall, 101ULL + static_cast<uint64_t>(obv_wave_id++) * 1009ULL,
-                extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {}, tiers);
+            uint64_t drops = 0;
+            {
+                ScopedVerifyCaller vc_obv(TelemetryStats::VC_OBV);
+                drops = glassmax_v3::run_ums_obv_bs(
+                    dual_solver, wcnf, coord, init_obj, all_init_unit,
+                    sat_calls, obv_conf, obv_wall, 101ULL + static_cast<uint64_t>(obv_wave_id++) * 1009ULL,
+                    extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {}, tiers);
+            }
+            if (g_telemetry.enabled && all_init_unit) {
+                g_telemetry.obs_uw_warmup_ran[4] = true;
+                if (coord.ub < ub0) g_telemetry.obs_uw_warmup_imp[4] = true;
+            }
             coord.trace("obv");
             if (drops > 0 && nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
                 local_search(150000ULL, 0.25, true);
@@ -3845,7 +4190,12 @@ int main(int argc, char** argv) {
         coord.has_model && !coord.optimal_by_bounds()) {
         if (nuwls.eligible()) {
             export_units_to_nuwls();
+            const auto s2_ub0 = coord.ub;
             second_slice();
+            if (g_telemetry.enabled && all_init_unit) {
+                g_telemetry.obs_uw_warmup_ran[2] = true;
+                if (coord.ub < s2_ub0) g_telemetry.obs_uw_warmup_imp[2] = true;
+            }
             if (nuwls.has_near_feas && !should_stop() && !coord.optimal_by_bounds()) {
                 __uint128_t ub_pre = coord.ub;
                 coord.trace("hint");
@@ -3854,7 +4204,13 @@ int main(int argc, char** argv) {
                 coord.trace("repair", rr);
                 if (rr == 10) {
                     auto rm = extract_model_from(dual_solver);
-                    if (coord.try_model(std::move(rm)) && coord.ub < ub_pre && !should_stop()) {
+                    bool r_imp = false;
+                    {
+                        ScopedVerifyCaller vc_rep(TelemetryStats::VC_REPAIR);
+                        r_imp = coord.try_model(std::move(rm));
+                    }
+                    if (r_imp && coord.ub < ub_pre && !should_stop()) {
+                        if (g_telemetry.enabled) ++g_telemetry.repair_imp;
                         export_units_to_nuwls();
                         local_search(8000000ULL, std::min(4.0, s2_sls_wall), false, 1.2, 2.0);
                     }
@@ -3867,13 +4223,20 @@ int main(int argc, char** argv) {
         if (init_obj.size() >= 600 && window_eligible && !should_stop() && !coord.optimal_by_bounds()) {
             for (int wl = 0; wl < 4 && !should_stop() && !coord.optimal_by_bounds(); ++wl) {
                 uint64_t ld = 0;
+                const auto w_ub0 = coord.ub;
                 if (all_init_unit) {
+                    ScopedVerifyCaller vc_win(TelemetryStats::VC_WINDOW);
                     ld = glassmax_v3::run_windowed_lns_totalizer(
                         dual_solver, dual_next_var, wcnf, coord, init_obj, var_adj_obj,
                         sat_calls, 4500, 1.8, static_cast<uint64_t>(++win_lns_builds) * 131ULL,
                         extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {}, &hot_core_lits,
                         g_telemetry.enabled ? &g_telemetry.cardinality_windows : nullptr);
+                    if (g_telemetry.enabled) {
+                        g_telemetry.obs_uw_warmup_ran[3] = true;
+                        if (coord.ub < w_ub0) g_telemetry.obs_uw_warmup_imp[3] = true;
+                    }
                 } else {
+                    ScopedVerifyCaller vc_win(TelemetryStats::VC_WINDOW);
                     ld = w_engine.run_heavy_window_lns(
                         dual_solver, dual_next_var, wcnf, coord, init_obj,
                         sat_calls, 4500, 1.8, static_cast<uint64_t>(++win_lns_builds) * 131ULL,
@@ -3884,11 +4247,19 @@ int main(int argc, char** argv) {
             }
         }
         if (!should_stop() && !coord.optimal_by_bounds()) {
-            glassmax_v3::run_warm_polosat(
-                dual_solver, wcnf, coord, init_obj, init_w_map, all_init_unit, false,
-                polosat_cursor, sat_calls, 4500, 1.20, 17ULL,
-                extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {},
-                nullptr, true, mutation_stats);
+            const auto p_ub0 = coord.ub;
+            {
+                ScopedVerifyCaller vc_pol(TelemetryStats::VC_POLOSAT);
+                glassmax_v3::run_warm_polosat(
+                    dual_solver, wcnf, coord, init_obj, init_w_map, all_init_unit, false,
+                    polosat_cursor, sat_calls, 4500, 1.20, 17ULL,
+                    extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {},
+                    nullptr, true, mutation_stats);
+            }
+            if (g_telemetry.enabled && all_init_unit) {
+                g_telemetry.obs_uw_warmup_ran[1] = true;
+                if (coord.ub < p_ub0) g_telemetry.obs_uw_warmup_imp[1] = true;
+            }
         }
     }
 
@@ -3964,16 +4335,55 @@ int main(int argc, char** argv) {
                 double sc = uw_yield[a] + exp_b + lsu_bonus;
                 if (sc > best_sc) { best_sc = sc; chosen = a; }
             }
+            if (g_telemetry.enabled && uw_epoch == 1 && !g_telemetry.obs_uw_recorded) {
+                g_telemetry.obs_uw_recorded = true;
+                g_telemetry.obs_uw_first_orig = chosen;
+                int sh_chosen = chosen;
+                double sh_best = -1.0;
+                for (int a = 0; a < UW_NUM; ++a) {
+                    if (!avail[a]) continue;
+                    // Shadow check: if warm-up already ran this arm without changing bound state, mark pull=1
+                    int sh_pulls = (a != UW_LSU && g_telemetry.obs_uw_warmup_ran[a]) ? 1 : 0;
+                    if (sh_pulls == 0 && (a != UW_OBV || !warm_tot_active)) { sh_chosen = a; break; }
+                    double sh_exp = (sh_pulls > 0) ? (0.12 * std::sqrt(std::log(3.0) / 1.0)) : 0.20;
+                    double sh_y = (a != UW_LSU && g_telemetry.obs_uw_warmup_ran[a] && !g_telemetry.obs_uw_warmup_imp[a])
+                                      ? 0.65 * uw_yield[a] : uw_yield[a];
+                    double sh_lsu = (a == UW_LSU && (compact_tot || mid_tot)) ? (compact_tot ? 0.35 : 0.32) : 0.0;
+                    double sh_sc = sh_y + sh_exp + sh_lsu;
+                    if (sh_sc > sh_best) { sh_best = sh_sc; sh_chosen = a; }
+                }
+                g_telemetry.obs_uw_first_shadow = sh_chosen;
+            }
 
             uint64_t gap_before = std::max<uint64_t>(1ULL, coord.gap_real());
             __uint128_t ub_before = coord.ub;
             if (trace) std::fprintf(stderr, "[t=%.3f] Phase 3A-UW ep=%d arm=%d ub=%s\n", elapsed_sec(t_start), uw_epoch, chosen, glassmax::u128_to_str(ub_before).c_str());
             auto arm_t0 = std::chrono::steady_clock::now();
             g_telemetry.arm_calls[chosen]++;
+            if (g_telemetry.enabled) g_telemetry.arm_entered[chosen]++;
             uw_pulls[chosen]++;
             double mult = std::min(32.0, uw_scale[chosen]);
             double work_spent = 1.0;
             bool arm_executed = true;
+            static const char* kUWArmKinds[UW_NUM] = {"uw_lsu", "uw_polosat", "uw_sls", "uw_win_lns", "uw_obv"};
+            int act_idx = -1;
+            const uint64_t act_acc0 = g_telemetry.verify_imp;
+            const uint64_t act_c0 = CaDiCaL::GlassBox::conflicts(dual_solver);
+            const uint64_t act_p0 = CaDiCaL::GlassBox::propagations(dual_solver);
+            if (g_telemetry.enabled && g_telemetry.action_count < TelemetryStats::kMaxActions) {
+                act_idx = static_cast<int>(g_telemetry.action_count++);
+                auto& ar = g_telemetry.actions[act_idx];
+                ar.kind = kUWArmKinds[chosen];
+                ar.parent = -1;
+                ar.t_enter = elapsed_sec(g_telemetry.origin);
+                ar.ub_start_valid = coord.has_model;
+                ar.ub_start_hi = coord.ub > std::numeric_limits<uint64_t>::max();
+                ar.ub_start_lo = static_cast<uint64_t>(coord.ub);
+                ar.lb_scope = coord.oll_lb_valid ? "oll+dual" : "dual";
+                ar.perm_bound = warm_tot_level0_committed;
+                ar.closed = false;
+                g_telemetry.open_action_idx = act_idx;
+            }
 
             if (chosen == UW_LSU) {
                 double w0 = solver_work_units(dual_solver);
@@ -3999,16 +4409,19 @@ int main(int argc, char** argv) {
                 int conf_b = static_cast<int>(4500.0 * eff_m);
                 double safety_w = (uw_empty[chosen] >= 2) ? 1.2 : std::min(5.0, 1.8 * std::sqrt(eff_m));
                 bool ps_opt = false;
-                glassmax_v3::run_warm_polosat(
-                    dual_solver, wcnf, coord, init_obj, init_w_map, true, warm_tot_level0_committed,
-                    polosat_cursor, sat_calls, conf_b, safety_w, static_cast<uint64_t>(uw_epoch) * 4099ULL,
-                    extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
-                        sync_warm_tot_bound();
-                        if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
-                            local_search(60000ULL, 0.40, true);
+                {
+                    ScopedVerifyCaller vc_pol(TelemetryStats::VC_POLOSAT);
+                    glassmax_v3::run_warm_polosat(
+                        dual_solver, wcnf, coord, init_obj, init_w_map, true, warm_tot_level0_committed,
+                        polosat_cursor, sat_calls, conf_b, safety_w, static_cast<uint64_t>(uw_epoch) * 4099ULL,
+                        extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
                             sync_warm_tot_bound();
-                        }
-                    }, &ps_opt, !compact_tot);
+                            if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
+                                local_search(60000ULL, 0.40, true);
+                                sync_warm_tot_bound();
+                            }
+                        }, &ps_opt, !compact_tot);
+                }
                 if (ps_opt || coord.optimal_by_bounds()) {
                     coord.claim_optimum("v3_cb_polosat_opt", true, format_stats("v3_cb_polosat").c_str());
                 }
@@ -4034,7 +4447,13 @@ int main(int argc, char** argv) {
                     coord.trace("repair", rr);
                     if (rr == 10) {
                         auto rm = extract_model_from(dual_solver);
-                        if (coord.try_model(std::move(rm))) {
+                        bool r_imp = false;
+                        {
+                            ScopedVerifyCaller vc_rep(TelemetryStats::VC_REPAIR);
+                            r_imp = coord.try_model(std::move(rm));
+                        }
+                        if (r_imp) {
+                            if (g_telemetry.enabled) ++g_telemetry.repair_imp;
                             sync_warm_tot_bound();
                             if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
                                 local_search(60000ULL, 0.12, true);
@@ -4051,11 +4470,15 @@ int main(int argc, char** argv) {
                 int conf_b = static_cast<int>(8000.0 * eff_lns_m);
                 double safety_w = (uw_empty[chosen] >= 2) ? 1.5 : std::min(7.0, 2.0 * std::sqrt(eff_lns_m));
                 uint64_t calls0 = sat_calls;
-                uint64_t win_d = glassmax_v3::run_windowed_lns_totalizer(
-                    dual_solver, dual_next_var, wcnf, coord, init_obj, var_adj_obj,
-                    sat_calls, std::min(conf_b, 8000), safety_w, static_cast<uint64_t>(++win_lns_builds) * 997ULL,
-                    extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_warm_tot_bound(); }, &hot_core_lits,
-                    g_telemetry.enabled ? &g_telemetry.cardinality_windows : nullptr);
+                uint64_t win_d = 0;
+                {
+                    ScopedVerifyCaller vc_win(TelemetryStats::VC_WINDOW);
+                    win_d = glassmax_v3::run_windowed_lns_totalizer(
+                        dual_solver, dual_next_var, wcnf, coord, init_obj, var_adj_obj,
+                        sat_calls, std::min(conf_b, 8000), safety_w, static_cast<uint64_t>(++win_lns_builds) * 997ULL,
+                        extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_warm_tot_bound(); }, &hot_core_lits,
+                        g_telemetry.enabled ? &g_telemetry.cardinality_windows : nullptr);
+                }
                 if (sat_calls == calls0) arm_executed = false;
                 if (win_d > 0 && nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
                     local_search(150000ULL, 0.25, true);
@@ -4067,10 +4490,14 @@ int main(int argc, char** argv) {
                 double eff_obv_m = (uw_empty[chosen] >= 2) ? 1.0 : std::min(4.0, mult);
                 int conf_b = static_cast<int>(6000.0 * eff_obv_m);
                 double safety_w = (uw_empty[chosen] >= 2) ? 1.5 : std::min(4.5, 2.0 * std::sqrt(eff_obv_m));
-                uint64_t obv_d = glassmax_v3::run_ums_obv_bs(
-                    dual_solver, wcnf, coord, init_obj, true,
-                    sat_calls, std::min(conf_b, 12000), safety_w, static_cast<uint64_t>(obv_wave_id++) * 7919ULL,
-                    extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_warm_tot_bound(); });
+                uint64_t obv_d = 0;
+                {
+                    ScopedVerifyCaller vc_obv(TelemetryStats::VC_OBV);
+                    obv_d = glassmax_v3::run_ums_obv_bs(
+                        dual_solver, wcnf, coord, init_obj, true,
+                        sat_calls, std::min(conf_b, 12000), safety_w, static_cast<uint64_t>(obv_wave_id++) * 7919ULL,
+                        extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_warm_tot_bound(); });
+                }
                 if (obv_d > 0 && nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
                     local_search(150000ULL, 0.25, true);
                     sync_warm_tot_bound();
@@ -4081,8 +4508,22 @@ int main(int argc, char** argv) {
             __uint128_t d_ub = (coord.has_model && coord.ub < ub_before) ? (ub_before - coord.ub) : 0;
             uint64_t gap_after = std::max<uint64_t>(1ULL, coord.gap_real());
             if (g_telemetry.enabled) {
+                g_telemetry.arm_returned[chosen]++;
                 g_telemetry.arm_sec[chosen] += elapsed_sec(arm_t0);
                 if (d_ub > 0) g_telemetry.arm_imp[chosen]++;
+                if (act_idx >= 0) {
+                    auto& ar = g_telemetry.actions[act_idx];
+                    ar.t_exit = elapsed_sec(g_telemetry.origin);
+                    ar.ub_end_valid = coord.has_model;
+                    ar.ub_end_hi = coord.ub > std::numeric_limits<uint64_t>::max();
+                    ar.ub_end_lo = static_cast<uint64_t>(coord.ub);
+                    ar.accepted = g_telemetry.verify_imp - act_acc0;
+                    ar.confs = CaDiCaL::GlassBox::conflicts(dual_solver) - act_c0;
+                    ar.props = CaDiCaL::GlassBox::propagations(dual_solver) - act_p0;
+                    ar.reason = (d_ub > 0) ? "gain" : "empty";
+                    ar.closed = true;
+                    g_telemetry.open_action_idx = -1;
+                }
             }
             double log_gain = (d_ub > 0 && gap_before > gap_after)
                 ? (std::log(static_cast<double>(gap_before) + 1.0) - std::log(static_cast<double>(gap_after) + 1.0))
@@ -4142,9 +4583,15 @@ int main(int argc, char** argv) {
         // If BMO exhausted and exact remainder encoding is compact relative to formula, activate immediately
         if (!should_stop() && !coord.optimal_by_bounds() && !w_engine.cur_bmo.active) {
             bool p_opt = false;
-            w_engine.try_activate_exact_rem(dual_solver, dual_next_var, wcnf, coord, init_obj,
+            auto pf_t0 = g_telemetry.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            if (g_telemetry.enabled) ++g_telemetry.w_preflight_calls;
+            bool w_act_ok = w_engine.try_activate_exact_rem(dual_solver, dual_next_var, wcnf, coord, init_obj,
                                             init_lb_scaled, w_gcd, std::min<uint64_t>(w_cl_budget, upfront_tot_cap),
                                             true, dual_halted_safely, stop_cb, p_opt, false, false);
+            if (g_telemetry.enabled) {
+                g_telemetry.w_preflight_sec += elapsed_sec(pf_t0);
+                if (!w_act_ok && !p_opt) ++g_telemetry.w_preflight_refusals;
+            }
             if (p_opt) coord.claim_optimum("v3_w_fixed_opt", true, format_stats("v3_w_fixed").c_str());
         }
 
@@ -4170,9 +4617,15 @@ int main(int argc, char** argv) {
                 bool sls_done = !nuwls.eligible() || nuwls.last_call_infeas_stall || w_empty[W_SLS] >= 1;
                 bool lns_done = sls_done && (w_no_imp_epochs >= 2 || w_empty[W_WIN_LNS] >= 1);
                 uint64_t dyn_w_cap = lns_done ? w_cl_budget : std::min<uint64_t>(w_cl_budget, upfront_tot_cap);
-                w_engine.try_activate_exact_rem(dual_solver, dual_next_var, wcnf, coord, init_obj,
+                auto pf_t0 = g_telemetry.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                if (g_telemetry.enabled) ++g_telemetry.w_preflight_calls;
+                bool w_act_ok = w_engine.try_activate_exact_rem(dual_solver, dual_next_var, wcnf, coord, init_obj,
                                                 init_lb_scaled, w_gcd, dyn_w_cap,
                                                 true, dual_halted_safely, stop_cb, p_opt, lns_done, sls_done);
+                if (g_telemetry.enabled) {
+                    g_telemetry.w_preflight_sec += elapsed_sec(pf_t0);
+                    if (!w_act_ok && !p_opt) ++g_telemetry.w_preflight_refusals;
+                }
                 if (p_opt) coord.claim_optimum("v3_w_fixed_opt", true, format_stats("v3_w_fixed").c_str());
             }
 
@@ -4210,6 +4663,7 @@ int main(int argc, char** argv) {
             if (trace) std::fprintf(stderr, "[t=%.3f] Phase 3B-W ep=%d arm=%d ub=%s\n", elapsed_sec(t_start), w_epoch, chosen, glassmax::u128_to_str(ub_before).c_str());
             auto arm_t0 = std::chrono::steady_clock::now();
             g_telemetry.arm_calls[chosen]++;
+            if (g_telemetry.enabled) g_telemetry.arm_entered[chosen]++;
             w_pulls[chosen]++;
             double mult = std::min(32.0, w_scale[chosen]);
             double work_spent = 1.0;
@@ -4224,24 +4678,53 @@ int main(int argc, char** argv) {
                                       : std::min(w_huge_boss ? 6.0 : (has_exact_w_enc ? 26.0 : 5.0),
                                                  (has_exact_w_enc ? 5.0 : 2.2) * std::sqrt(cap_mult));
                 if (w_engine.cur_bmo.active || !w_engine.bmo_exhausted) {
-                    if (w_engine.run_bmo_slice(dual_solver, dual_next_var, wcnf, coord, init_obj,
-                                               w_cl_budget, dual_halted_safely, sat_calls, conf_b, safety_w,
-                                               extract_cb, lit_sat_cb, stop_cb, make_wall_term, on_w_improve)) {
+                    const auto wbt0 = std::chrono::steady_clock::now();
+                    bool wb_opt = false;
+                    {
+                        ScopedVerifyCaller vc_bmo(TelemetryStats::VC_BMO);
+                        wb_opt = w_engine.run_bmo_slice(dual_solver, dual_next_var, wcnf, coord, init_obj,
+                                                   w_cl_budget, dual_halted_safely, sat_calls, conf_b, safety_w,
+                                                   extract_cb, lit_sat_cb, stop_cb, make_wall_term, on_w_improve);
+                    }
+                    if (g_telemetry.enabled) {
+                        auto& wb = g_telemetry.wback[TelemetryStats::WB_BMO];
+                        ++wb.calls; wb.sec += elapsed_sec(wbt0); if (coord.ub < ub_before) ++wb.imp;
+                    }
+                    if (wb_opt) {
                         coord.claim_optimum("v3_bmo_opt", true, format_stats("v3_bmo").c_str());
                     }
                 } else if (w_engine.exact_rem_active) {
-                    if (w_engine.run_exact_rem_lsu(dual_solver, dual_next_var, wcnf, coord, w_gcd,
-                                                   sat_calls, conf_b, safety_w,
-                                                   extract_cb, lit_sat_cb, stop_cb, make_wall_term, on_w_improve)) {
+                    const auto wbt0 = std::chrono::steady_clock::now();
+                    bool wb_opt = false;
+                    {
+                        ScopedVerifyCaller vc_lsu(TelemetryStats::VC_LSU);
+                        wb_opt = w_engine.run_exact_rem_lsu(dual_solver, dual_next_var, wcnf, coord, w_gcd,
+                                                       sat_calls, conf_b, safety_w,
+                                                       extract_cb, lit_sat_cb, stop_cb, make_wall_term, on_w_improve);
+                    }
+                    if (g_telemetry.enabled) {
+                        auto& wb = g_telemetry.wback[TelemetryStats::WB_EXACT];
+                        ++wb.calls; wb.sec += elapsed_sec(wbt0); if (coord.ub < ub_before) ++wb.imp;
+                    }
+                    if (wb_opt) {
                         coord.claim_optimum("v3_w_exact_opt", true, format_stats("v3_w_exact").c_str());
                     }
                 } else {
-                    uint64_t obv_d = glassmax_v3::run_ums_obv_bs(
-                        dual_solver, wcnf, coord, init_obj, false,
-                        sat_calls, conf_b, safety_w, static_cast<uint64_t>(obv_wave_id++) * 3571ULL,
-                        extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
-                            w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
-                        }, tiers);
+                    const auto wbt0 = std::chrono::steady_clock::now();
+                    uint64_t obv_d = 0;
+                    {
+                        ScopedVerifyCaller vc_obv(TelemetryStats::VC_OBV);
+                        obv_d = glassmax_v3::run_ums_obv_bs(
+                            dual_solver, wcnf, coord, init_obj, false,
+                            sat_calls, conf_b, safety_w, static_cast<uint64_t>(obv_wave_id++) * 3571ULL,
+                            extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
+                                w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
+                            }, tiers);
+                    }
+                    if (g_telemetry.enabled) {
+                        auto& wb = g_telemetry.wback[TelemetryStats::WB_OBV_FB];
+                        ++wb.calls; wb.sec += elapsed_sec(wbt0); if (coord.ub < ub_before) ++wb.imp;
+                    }
                     if (obv_d > 0) on_w_improve();
                 }
                 work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
@@ -4251,11 +4734,14 @@ int main(int argc, char** argv) {
                 int conf_b = static_cast<int>(4500.0 * eff_m);
                 double safety_w = (w_empty[chosen] >= 2) ? 1.2 : std::min(5.0, 1.8 * std::sqrt(eff_m));
                 bool ps_opt = false;
-                glassmax_v3::run_warm_polosat(
-                    dual_solver, wcnf, coord, init_obj, init_w_map, false, exact_bound_live,
-                    polosat_cursor, sat_calls, conf_b, safety_w, static_cast<uint64_t>(w_epoch) * 4099ULL,
-                    extract_cb, lit_sat_cb, stop_cb, make_wall_term, on_w_improve, &ps_opt,
-                    true, mutation_stats);
+                {
+                    ScopedVerifyCaller vc_pol(TelemetryStats::VC_POLOSAT);
+                    glassmax_v3::run_warm_polosat(
+                        dual_solver, wcnf, coord, init_obj, init_w_map, false, exact_bound_live,
+                        polosat_cursor, sat_calls, conf_b, safety_w, static_cast<uint64_t>(w_epoch) * 4099ULL,
+                        extract_cb, lit_sat_cb, stop_cb, make_wall_term, on_w_improve, &ps_opt,
+                        true, mutation_stats);
+                }
                 if (ps_opt || coord.optimal_by_bounds()) {
                     coord.claim_optimum("v3_w_polosat_opt", true, format_stats("v3_w_polosat").c_str());
                 }
@@ -4278,6 +4764,11 @@ int main(int argc, char** argv) {
                 // SLS Near-Feasible -> Warm CDCL Micro-Repair Handoff on Weighted!
                 if (nuwls.has_near_feas && !should_stop() && !coord.optimal_by_bounds()) {
                     coord.trace("hint");
+                    const auto rt0 = g_telemetry.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    if (g_telemetry.enabled) {
+                        ++g_telemetry.repair_calls;
+                        if (coord.has_model && nuwls.near_feas_cost >= coord.ub) ++g_telemetry.repair_stale_cost;
+                    }
                     CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, nuwls.near_feas_model, wcnf.orig_vars);
                     nuwls.has_near_feas = false;
                     nuwls.near_feas_cost = ~static_cast<__uint128_t>(0);
@@ -4288,9 +4779,23 @@ int main(int argc, char** argv) {
                     coord.trace("repair", rr);
                     dual_solver.limit("conflicts", -1);
                     ++sat_calls;
+                    if (g_telemetry.enabled) {
+                        g_telemetry.repair_sec += elapsed_sec(rt0);
+                        if (rr == 10) ++g_telemetry.repair_sat;
+                        else if (rr == 20) ++g_telemetry.repair_unsat;
+                        else ++g_telemetry.repair_unknown;
+                    }
                     if (rr == 10) {
                         auto rm = extract_model_from(dual_solver);
-                        if (coord.try_model(std::move(rm))) on_w_improve();
+                        bool r_imp = false;
+                        {
+                            ScopedVerifyCaller vc_rep(TelemetryStats::VC_REPAIR);
+                            r_imp = coord.try_model(std::move(rm));
+                        }
+                        if (r_imp) {
+                            if (g_telemetry.enabled) ++g_telemetry.repair_imp;
+                            on_w_improve();
+                        }
                     } else if (rr == 20 && exact_bound_live) {
                         coord.claim_optimum("v3_w_repair_opt", true, format_stats("v3_w_repair").c_str());
                     }
@@ -4302,19 +4807,35 @@ int main(int argc, char** argv) {
                 double safety_w = (w_empty[chosen] >= 2) ? 1.5 : std::min(7.0, 2.0 * std::sqrt(eff_lns_m));
                 uint64_t win_d = 0;
                 if ((++win_lns_builds & 3ULL) != 0ULL && (init_obj.size() - w_engine.peeled_end) <= 100000) {
-                    win_d = w_engine.run_heavy_window_lns(
-                        dual_solver, dual_next_var, wcnf, coord, init_obj,
-                        sat_calls, std::min(conf_b, 8000), safety_w, static_cast<uint64_t>(win_lns_builds) * 997ULL,
-                        extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
-                            w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
-                        }, &var_adj_obj, &hot_core_lits, g_telemetry.enabled ? &g_telemetry.weighted_windows : nullptr);
+                    const auto wbt0 = std::chrono::steady_clock::now();
+                    {
+                        ScopedVerifyCaller vc_win(TelemetryStats::VC_WINDOW);
+                        win_d = w_engine.run_heavy_window_lns(
+                            dual_solver, dual_next_var, wcnf, coord, init_obj,
+                            sat_calls, std::min(conf_b, 8000), safety_w, static_cast<uint64_t>(win_lns_builds) * 997ULL,
+                            extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
+                                w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
+                            }, &var_adj_obj, &hot_core_lits, g_telemetry.enabled ? &g_telemetry.weighted_windows : nullptr);
+                    }
+                    if (g_telemetry.enabled) {
+                        auto& wb = g_telemetry.wback[TelemetryStats::WB_WIN_HEAVY];
+                        ++wb.calls; wb.sec += elapsed_sec(wbt0); if (coord.ub < ub_before) ++wb.imp;
+                    }
                 } else {
-                    win_d = glassmax_v3::run_ums_obv_bs(
-                        dual_solver, wcnf, coord, init_obj, false,
-                        sat_calls, std::min(conf_b, 8000), std::min(safety_w, 2.5), static_cast<uint64_t>(obv_wave_id++) * 7919ULL,
-                        extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
-                            w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
-                        }, tiers);
+                    const auto wbt0 = std::chrono::steady_clock::now();
+                    {
+                        ScopedVerifyCaller vc_obv(TelemetryStats::VC_OBV);
+                        win_d = glassmax_v3::run_ums_obv_bs(
+                            dual_solver, wcnf, coord, init_obj, false,
+                            sat_calls, std::min(conf_b, 8000), std::min(safety_w, 2.5), static_cast<uint64_t>(obv_wave_id++) * 7919ULL,
+                            extract_cb, lit_sat_cb, stop_cb, make_wall_term, [&]() {
+                                w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
+                            }, tiers);
+                    }
+                    if (g_telemetry.enabled) {
+                        auto& wb = g_telemetry.wback[TelemetryStats::WB_WIN_OBV];
+                        ++wb.calls; wb.sec += elapsed_sec(wbt0); if (coord.ub < ub_before) ++wb.imp;
+                    }
                 }
                 if (win_d > 0) on_w_improve();
                 work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
@@ -4322,6 +4843,7 @@ int main(int argc, char** argv) {
 
             __uint128_t d_ub = (coord.has_model && coord.ub < ub_before) ? (ub_before - coord.ub) : 0;
             if (g_telemetry.enabled) {
+                g_telemetry.arm_returned[chosen]++;
                 g_telemetry.arm_sec[chosen] += elapsed_sec(arm_t0);
                 if (d_ub > 0) g_telemetry.arm_imp[chosen]++;
             }
