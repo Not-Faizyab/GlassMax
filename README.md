@@ -22,7 +22,21 @@ python3 fuzz/fuzz.py ./glassmax_dbg 500
 
 ## Versions
 
-The `dev` branch starts the **v4.2-dev** cycle after the v4.1 research checkpoint
-at `659e142`. Each new research cycle advances the minor version. Record the
-commit and build flags alongside the version when comparing experiments.
-Stable milestones on `main` use annotated tags without the `-dev` suffix.
+The `dev` branch starts the **v4.5-dev** cycle from the annotated **v4.4**
+tag (`58a0bc8`). Each new research cycle advances the minor version. Record the
+commit, binary hash, build flags, and launch command alongside the version when
+comparing experiments. Stable milestones on `main` use annotated tags without
+the `-dev` suffix.
+
+## Competition Launch Lines (60s Anytime)
+
+The 60-second external budget reserves 1 second internally for verified output
+and shutdown (`--time-limit 59`, with a 2-second external grace period):
+
+```bash
+# Unweighted anytime
+./glassmax --time-limit 59 --nuwls-incumbent-first <instance.wcnf[.gz|.xz]>
+
+# Weighted anytime
+./glassmax --time-limit 59 <instance.wcnf[.gz|.xz]>
+```
