@@ -100,6 +100,7 @@ struct NuWLSEngine {
     __uint128_t last_seen_ub = 0;
     bool last_call_infeas_stall = false;
     bool did_decim_diversify = false;
+    bool postflush_miss_mode = false;
     uint32_t consec_no_imp_calls = 0;
     uint32_t shadow_consec_no_imp = 0;
     bool pending_restart_disagree = false;
@@ -1488,10 +1489,13 @@ struct NuWLSEngine {
             }
         }
         if (initial_stats) initial_stats->feasible_flips += win_feas;
-        if (coord.has_model && best_in_call < entry_ub) consec_no_imp_calls = 0;
+        const bool post_flush_imp = coord.has_model && coord.ub < entry_ub;
+        const bool count_as_imp = postflush_miss_mode
+            ? post_flush_imp
+            : (coord.has_model && best_in_call < entry_ub);
+        if (count_as_imp) consec_no_imp_calls = 0;
         else if (!polish_only) ++consec_no_imp_calls;
         if (shadow_diag) {
-            const bool post_flush_imp = coord.has_model && coord.ub < entry_ub;
             if (polish_only) {
                 ++shadow_diag->polish_calls;
                 shadow_diag->polish_productive += post_flush_imp;

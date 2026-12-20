@@ -1259,6 +1259,7 @@ int main(int argc, char** argv) {
     bool use_beaver = true;
     bool force_lsu = false;
     bool nuwls_incumbent_first = false;
+    bool nuwls_postflush_miss = false;
     uint64_t replay_sprint = 0;
     bool force_native_prop = false;
     bool force_dual_split = false;
@@ -1336,6 +1337,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (std::strcmp(argv[i], "--nuwls-incumbent-first") == 0) nuwls_incumbent_first = true;
+        else if (std::strcmp(argv[i], "--nuwls-postflush-miss") == 0) nuwls_postflush_miss = true;
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
             return 1;
@@ -1500,6 +1502,7 @@ int main(int argc, char** argv) {
         return flips;
     };
     if (g_telemetry.enabled) nuwls.diversification_stats = &g_telemetry.diversification;
+    nuwls.postflush_miss_mode = nuwls_postflush_miss && original_unit;
 
     // 1. Pure MaxSAT (hard == 0): Persistent NuWLS seed + 64-bit Bitboard BnB
     if (wcnf.num_hard() == 0 && !force_lsu && !force_native_prop && !force_dual_split) {
