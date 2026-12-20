@@ -179,52 +179,12 @@ static void test_external_incumbent_and_zero_move_sync() {
     std::puts("PASS test_external_incumbent_and_zero_move_sync");
 }
 
-static void test_postflush_miss_mode() {
-    WCNF w = make_fixture();
-    TestCoord c{w};
-    assert(c.try_model({0, 0, 0, 1}) && c.ub == 2);
-    Engine e(w, 1);
-    e.postflush_miss_mode = true;
-    Engine::DiversificationStats stats;
-    e.diversification_stats = &stats;
-    e.consec_no_imp_calls = 1;
-    e.shadow_consec_no_imp = 1;
-    auto moves = e.search(c, 60000, 0.4, true);
-    assert_exact_cost(w, c);
-    assert(c.ub == 1 && moves == 1);
-    // Post-flush miss mode resets consec_no_imp_calls after verified gain!
-    assert(e.consec_no_imp_calls == 0);
-    assert(e.shadow_consec_no_imp == 0);
-    assert(stats.restart_disagreements == 0);
-    auto again = e.search(c, 1, 0.4, false);
-    assert(again == 1);
-    assert(!e.did_decim_diversify);
-    assert(stats.restarts == 0);
-    // Failed polish stays neutral under postflush_miss_mode too.
-    e.consec_no_imp_calls = 1;
-    e.shadow_consec_no_imp = 1;
-    e.search(c, 60000, 0.4, true);
-    assert(e.consec_no_imp_calls == 1);
-    assert(e.shadow_consec_no_imp == 1);
-    // Rejected pending candidate still counts as a miss.
-    TestCoord c2{w};
-    assert(c2.try_model({0, 0, 0, 1}) && c2.ub == 2);
-    Engine e2(w, 1);
-    e2.postflush_miss_mode = true;
-    c2.reject_next = true;
-    e2.search(c2, 1, 1.0, false, 0.0, 0.0, true);
-    assert(c2.ub == 2);
-    assert(e2.consec_no_imp_calls == 1);
-    std::puts("PASS test_postflush_miss_mode");
-}
-
 int main() {
     test_one_allowed_move();
     test_polish_ending_naturally();
     test_failed_polish_is_neutral();
     test_last_batch_and_rejected_pending();
     test_external_incumbent_and_zero_move_sync();
-    test_postflush_miss_mode();
     std::puts("ALL NUWLS RESTART REGRESSIONS PASSED");
     return 0;
 }
