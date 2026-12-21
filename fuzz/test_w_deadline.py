@@ -76,6 +76,80 @@ def test_large_draining_reader(binary, tmpdir):
         lines.append(f'h {v} -{v - 1} 0\n')
     lines.append(f'h -{nvars} 3 0\n')
     wpath.write_text(''.join(lines))
+
+    def verify_large_output(raw, expected_nvars):
+        out_lines = raw.decode().splitlines()
+        assert sum(l.startswith('s ') for l in out_lines) == 1, out_lines[-5:]
+        assert sum(l.startswith('v ') for l in out_lines) == 1, out_lines[-5:]
+        s_line = next(l for l in out_lines if l.startswith('s '))
+        assert s_line == 's SATISFIABLE', s_line
+        v_line = next(l for l in out_lines if l.startswith('v '))
+        assert len(v_line) == 2 + expected_nvars, len(v_line)
+        bits = v_line[2:]
+        assert set(bits).issubset({'0', '1'})
+        # Verify ALL hard clauses including the entire chain
+        assert bits[0] == '1' or bits[1] == '1', 'Failed h 1 2 0'
+        for idx in range(2, expected_nvars):
+            if bits[idx - 1] == '1':
+                assert bits[idx] == '1', f'Failed chain h {idx + 1} -{idx} 0'
+        if bits[expected_nvars - 1] == '1':
+            assert bits[2] == '1', f'Failed closing chain h -{expected_nvars} 3 0'
+        real_cost = (5 if bits[0] == '1' else 0) + (2 if bits[1] == '1' else 0)
+        o_lines = [l for l in out_lines if l.startswith('o ')]
+        assert o_lines, 'Missing o line'
+        last_o = int(o_lines[-1].split()[1])
+        assert last_o == real_cost, (last_o, real_cost)
+        return real_cost
+
+    # 1) Isolate the CLOCK_MONOTONIC snapshot timer with NO external SIGTERM and NO ::alarm(2).
+    #    hang-after-arm stalls immediately after arm_snapshot_deadline() is called on the first
+    #    published model. Only the CLOCK_MONOTONIC POSIX timer can unblock it and flush the 200 KiB model.
+    t0 = time.monotonic()
+    args = [binary, '--time-limit', '4.0', '--w-snapshot-deadline', '--telemetry',
+            '--test-abort-stage', 'hang-after-arm', str(wpath)]
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        chunks = []
+        try:
+            with selectors.DefaultSelector() as sel:
+                sel.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    ready = sel.select(timeout=0.05)
+                    if ready:
+                        blk = proc.stdout.read1(16384)
+                        if not blk:
+                            break
+                        chunks.append(blk)
+                    elif time.monotonic() - t0 > 9.0:
+                        proc.kill()
+                        raise AssertionError('large_monotonic_timer_no_sigterm: timed out')
+            proc.wait(timeout=2)
+            err = proc.stderr.read().decode(errors='replace')
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    dt = time.monotonic() - t0
+    assert proc.returncode == 0, ('large_monotonic_timer_no_sigterm', proc.returncode, err)
+    assert 'c snapshot_deadline_armed=1' in err, err
+    cost = verify_large_output(b''.join(chunks), nvars)
+    assert 3.9 <= dt < 4.9, ('large_monotonic_timer_no_sigterm', dt)
+    print(f'PASS large_monotonic_timer_no_sigterm nvars={nvars} dt={dt:.3f}s reserve_before_6s={6.0 - dt:.3f}s cost={cost}')
+
+    # Verify default-off control (no --w-snapshot-deadline, no SIGTERM) does NOT arm the snapshot timer
+    # and therefore remains stalled past the timer firing point (4.1s), confirming isolation.
+    args_off = [binary, '--time-limit', '4.0', '--telemetry', '--test-abort-stage', 'hang-after-arm', str(wpath)]
+    with subprocess.Popen(args_off, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        timed_out_as_expected = False
+        try:
+            proc.communicate(timeout=4.8)
+        except subprocess.TimeoutExpired:
+            timed_out_as_expected = True
+            proc.kill()
+            _, err_off = proc.communicate(timeout=2)
+        assert timed_out_as_expected, 'Default-off control exited without snapshot timer or SIGTERM'
+        assert b'snapshot_deadline_armed=1' not in err_off, err_off
+    print('PASS large_default_off_stays_stalled_past_timer')
+
+    # 2) Also retain concurrent draining-reader test with external SIGTERM.
     t0 = time.monotonic()
     args = [binary, '--time-limit', '4.0', '--w-snapshot-deadline', '--test-abort-stage', 'hang-in-solve', str(wpath)]
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
@@ -103,21 +177,55 @@ def test_large_draining_reader(binary, tmpdir):
             if proc.poll() is None:
                 proc.kill()
     dt = time.monotonic() - t0
-    raw = b''.join(chunks)
     assert proc.returncode == 0 and not err, (proc.returncode, err)
-    out_lines = raw.decode().splitlines()
-    assert sent_term, out_lines[-5:]
-    assert sum(l.startswith('s ') for l in out_lines) == 1
-    assert sum(l.startswith('v ') for l in out_lines) == 1
-    v_line = next(l for l in out_lines if l.startswith('v '))
-    assert len(v_line) == 2 + nvars, len(v_line)
-    bits = v_line[2:]
-    assert bits[0] == '1' or bits[1] == '1'
-    real_cost = (5 if bits[0] == '1' else 0) + (2 if bits[1] == '1' else 0)
-    last_o = int([l for l in out_lines if l.startswith('o ')][-1].split()[1])
-    assert last_o == real_cost, (last_o, real_cost)
+    assert sent_term
+    cost = verify_large_output(b''.join(chunks), nvars)
     assert 0.1 <= dt < 4.7, dt
-    print(f'PASS large_draining_reader nvars={nvars} dt={dt:.3f}s cost={real_cost}')
+    print(f'PASS large_draining_reader_sigterm nvars={nvars} dt={dt:.3f}s cost={cost}')
+
+
+def test_original_weighted_activation(binary, tmpdir):
+    # Verify exact original_weighted scope via --telemetry seam (never inferred from final cost alone).
+    cases = [
+        ('mixed.wcnf', 'h 1 2 0\n5 -1 0\n1 -2 0\n', ['--w-snapshot-deadline'], 1, 1),
+        ('uniform_gt1.wcnf', 'h 1 2 0\n5 -1 0\n5 -2 0\n', ['--w-snapshot-deadline'], 1, 1),
+        ('dup_units.wcnf', 'h 1 2 0\n1 -1 0\n1 -1 0\n', ['--w-snapshot-deadline'], 0, 0),
+        ('unit_plus_base.wcnf', 'h 1 2 0\n7 0\n1 -1 0\n1 -2 0\n', ['--w-snapshot-deadline'], 0, 0),
+        ('all_unit_w_launch.wcnf', 'h 1 2 0\n1 -1 0\n1 -2 0\n', ['--w-snapshot-deadline'], 0, 0),
+        ('all_unit_uw_launch.wcnf', 'h 1 2 0\n1 -1 0\n1 -2 0\n', ['--nuwls-incumbent-first', '--w-snapshot-deadline'], 0, 1),
+        ('no_hard.wcnf', '5 -1 0\n2 -2 0\n', ['--w-snapshot-deadline'], 0, 0),
+        ('no_soft.wcnf', 'h 1 2 0\n', ['--w-snapshot-deadline'], 0, 0),
+        ('exact_mode.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--track', 'exact', '--w-snapshot-deadline'], 0, 0),
+        ('replay_mode.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--replay-sprint', '10', '--w-snapshot-deadline'], 0, 0),
+        ('force_lsu.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--test-lsu', '--w-snapshot-deadline'], 0, 0),
+        ('force_native_prop.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--test-native-prop', '--w-snapshot-deadline'], 0, 0),
+        ('force_dual_split.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--test-dual-split', '--w-snapshot-deadline'], 0, 0),
+        ('flags_off_mixed.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', [], 1, 0),
+        ('p0b_only_mixed.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--w-init-r0-wall'], 1, 0),
+        ('both_flags_mixed.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--w-snapshot-deadline', '--w-init-r0-wall'], 1, 1),
+    ]
+    for name, content, flags, exp_ow, exp_arm in cases:
+        p = tmpdir / name
+        p.write_text(content)
+        r = subprocess.run([binary, '--time-limit', '5', '--telemetry', *flags, str(p)],
+                           capture_output=True, text=True, timeout=15)
+        assert r.returncode == 0, (name, r.returncode, r.stderr)
+        line = next((ln for ln in r.stderr.splitlines() if ln.startswith('c w_scope ')), None)
+        assert line is not None, (name, r.stderr)
+        expected_ow = f'original_weighted={exp_ow}'
+        expected_arm = f'arm_on_first_model={exp_arm}'
+        assert expected_ow in line and expected_arm in line, (name, line, expected_ow, expected_arm)
+        if exp_arm == 1 and '--w-snapshot-deadline' in flags and '--nuwls-incumbent-first' not in flags:
+            assert 'c snapshot_deadline_armed=1' in r.stderr, (name, r.stderr)
+    # Untimed run must NOT activate original_weighted or arm_on_first_model
+    p_ut = tmpdir / 'untimed.wcnf'
+    p_ut.write_text('h 1 2 0\n5 -1 0\n2 -2 0\n')
+    r_ut = subprocess.run([binary, '--telemetry', '--w-snapshot-deadline', str(p_ut)],
+                          capture_output=True, text=True, timeout=15)
+    assert r_ut.returncode == 0
+    line_ut = next((ln for ln in r_ut.stderr.splitlines() if ln.startswith('c w_scope ')), None)
+    assert line_ut is not None and 'original_weighted=0' in line_ut and 'arm_on_first_model=0' in line_ut, line_ut
+    print(f'PASS original_weighted_activation ({len(cases) + 1} cases)')
 
 
 def test_mid_publish_and_no_incumbent_and_closed_pipe(binary, wpath, hard, soft, nvars):
@@ -153,5 +261,6 @@ if __name__ == '__main__':
         soft = [(5, [-1]), (2, [-2])]
         test_timer_vs_default(binary, wpath, hard, soft, 2)
         test_large_draining_reader(binary, tmp)
+        test_original_weighted_activation(binary, tmp)
         test_mid_publish_and_no_incumbent_and_closed_pipe(binary, wpath, hard, soft, 2)
     print('ALL W DEADLINE FAULT TESTS PASSED')

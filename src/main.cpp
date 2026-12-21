@@ -70,7 +70,8 @@ enum class TestAbortStage {
     AFTER_FIRST_O,
     MID_PUBLISH,
     IN_SOLVE,
-    HANG_IN_SOLVE
+    HANG_IN_SOLVE,
+    HANG_AFTER_ARM
 };
 
 static std::string g_snap_buf[2];
@@ -496,7 +497,12 @@ static void arm_snapshot_deadline() {
     action.sa_mask = g_stop_sigmask;
     if (::sigaction(SIGALRM, &action, nullptr) == 0 &&
         ::timer_create(CLOCK_MONOTONIC, &event, &timer) == 0) {
-        if (::timer_settime(timer, 0, &spec, nullptr) == 0) return;
+        if (::timer_settime(timer, 0, &spec, nullptr) == 0) {
+            if (g_telemetry.enabled) {
+                std::fprintf(stderr, "c snapshot_deadline_armed=1\n");
+            }
+            return;
+        }
         ::timer_delete(timer);
     }
     std::fprintf(stderr, "c snapshot deadline unavailable\n");
@@ -937,6 +943,10 @@ struct Coordinator {
                 arm_on_first_model = false;
                 arm_snapshot_deadline();
             }
+            if (g_test_abort_stage == TestAbortStage::HANG_AFTER_ARM &&
+                !g_test_abort_fired.exchange(1, std::memory_order_acq_rel)) {
+                for (;;) ::pause();
+            }
             trace("published");
             if (overshoot_now) {
                 emit_anytime_and_exit();
@@ -1295,6 +1305,7 @@ int main(int argc, char** argv) {
             else if (std::strcmp(stg, "mid-publish") == 0) g_test_abort_stage = TestAbortStage::MID_PUBLISH;
             else if (std::strcmp(stg, "in-solve") == 0) g_test_abort_stage = TestAbortStage::IN_SOLVE;
             else if (std::strcmp(stg, "hang-in-solve") == 0) g_test_abort_stage = TestAbortStage::HANG_IN_SOLVE;
+            else if (std::strcmp(stg, "hang-after-arm") == 0) g_test_abort_stage = TestAbortStage::HANG_AFTER_ARM;
             else {
                 std::fprintf(stderr, "Invalid --test-abort-stage: %s\n", stg);
                 return 1;
@@ -1412,7 +1423,13 @@ int main(int argc, char** argv) {
     const bool timed_w = g_has_global_deadline && !nuwls_incumbent_first && !exact_track &&
         !replay_sprint && !force_lsu && !force_native_prop && !force_dual_split &&
         !force_bnb && !force_v3_cblsu && !force_v3_bmo_w;
-    const bool original_weighted = timed_w && wcnf.num_hard() && wcnf.num_soft();
+    // Check original non-empty positive soft clauses before preprocessing,
+    // duplicate aggregation, or GCD scaling. Avoid scanning when flags are off.
+    const bool original_weighted =
+        (w_snapshot_deadline || w_init_r0_wall || g_telemetry.enabled) &&
+        timed_w && wcnf.num_hard() && wcnf.num_soft() &&
+        std::any_of(wcnf.soft_weights.begin(), wcnf.soft_weights.end(),
+                    [](uint64_t weight) { return weight != 1; });
     std::unique_ptr<WCNF> audit_owner;
     glassmax_v3::PrepStats prep_st;
     if (g_strict_mode || wcnf.hard_lits.size() <= 10000000ULL) {
@@ -1460,6 +1477,13 @@ int main(int argc, char** argv) {
     Coordinator coord(wcnf, w_gcd);
     coord.arm_on_first_model = (original_unit || (w_snapshot_deadline && original_weighted)) &&
                                wcnf.num_hard() && ns_total;
+    if (g_telemetry.enabled) {
+        std::fprintf(stderr, "c w_scope original_weighted=%d snapshot_opt=%d init_r0_opt=%d arm_on_first_model=%d\n",
+                     original_weighted ? 1 : 0,
+                     w_snapshot_deadline ? 1 : 0,
+                     w_init_r0_wall ? 1 : 0,
+                     coord.arm_on_first_model ? 1 : 0);
+    }
     if (g_strict_mode && audit_owner) {
         coord.audit_wcnf = audit_owner.get();
     }
@@ -1781,6 +1805,11 @@ int main(int argc, char** argv) {
                     dual_solver.limit("conflicts", slice_conf);
                     init_res = dual_solver.solve();
                     dual_solver.limit("conflicts", -1);
+                    if (g_telemetry.enabled && round == 0) {
+                        std::fprintf(stderr, "c init_r0_cap active=%d res=%d dt=%.6f\n",
+                                     cap_r0 ? 1 : 0, init_res,
+                                     std::chrono::duration<double>(std::chrono::steady_clock::now() - st0).count());
+                    }
                     record_init_shot(k1DNames[round], target_phase, init_res, c0, p0, st0, false);
                     slice_conf *= 2;
                 } else {
