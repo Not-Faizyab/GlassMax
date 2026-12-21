@@ -1260,6 +1260,7 @@ int main(int argc, char** argv) {
     bool force_lsu = false;
     bool nuwls_incumbent_first = false;
     bool w_snapshot_deadline = false;
+    bool w_init_r0_wall = false;
     uint64_t replay_sprint = 0;
     bool force_native_prop = false;
     bool force_dual_split = false;
@@ -1338,6 +1339,7 @@ int main(int argc, char** argv) {
         }
         else if (std::strcmp(argv[i], "--nuwls-incumbent-first") == 0) nuwls_incumbent_first = true;
         else if (std::strcmp(argv[i], "--w-snapshot-deadline") == 0) w_snapshot_deadline = true;
+        else if (std::strcmp(argv[i], "--w-init-r0-wall") == 0) w_init_r0_wall = true;
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
             return 1;
@@ -1767,8 +1769,11 @@ int main(int argc, char** argv) {
                 int target_phase = (unit_neg_soft >= unit_pos_soft) ? (round % 2) : ((round + 1) % 2);
                 CaDiCaL::GlassBox::set_phase_option(dual_solver, target_phase);
                 if (should_stop()) break;
+                const bool cap_r0 = (w_init_r0_wall && original_weighted && round == 0);
                 SignalTerminator sig_t;
-                dual_solver.connect_terminator(&sig_t);
+                WallClockTerminator r0_term(12.0);
+                dual_solver.connect_terminator(cap_r0 ? static_cast<CaDiCaL::Terminator*>(&r0_term)
+                                                      : static_cast<CaDiCaL::Terminator*>(&sig_t));
                 const auto st0 = std::chrono::steady_clock::now();
                 const uint64_t c0 = CaDiCaL::GlassBox::conflicts(dual_solver);
                 const uint64_t p0 = CaDiCaL::GlassBox::propagations(dual_solver);
