@@ -1259,6 +1259,7 @@ int main(int argc, char** argv) {
     bool use_beaver = true;
     bool force_lsu = false;
     bool nuwls_incumbent_first = false;
+    bool w_snapshot_deadline = false;
     uint64_t replay_sprint = 0;
     bool force_native_prop = false;
     bool force_dual_split = false;
@@ -1336,6 +1337,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (std::strcmp(argv[i], "--nuwls-incumbent-first") == 0) nuwls_incumbent_first = true;
+        else if (std::strcmp(argv[i], "--w-snapshot-deadline") == 0) w_snapshot_deadline = true;
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
             return 1;
@@ -1405,6 +1407,10 @@ int main(int argc, char** argv) {
     const bool original_unit = timed_uw && wcnf.num_hard() && wcnf.num_soft() &&
         std::all_of(wcnf.soft_weights.begin(), wcnf.soft_weights.end(),
                     [](uint64_t weight) { return weight == 1; });
+    const bool timed_w = g_has_global_deadline && !nuwls_incumbent_first && !exact_track &&
+        !replay_sprint && !force_lsu && !force_native_prop && !force_dual_split &&
+        !force_bnb && !force_v3_cblsu && !force_v3_bmo_w;
+    const bool original_weighted = timed_w && wcnf.num_hard() && wcnf.num_soft();
     std::unique_ptr<WCNF> audit_owner;
     glassmax_v3::PrepStats prep_st;
     if (g_strict_mode || wcnf.hard_lits.size() <= 10000000ULL) {
@@ -1450,7 +1456,8 @@ int main(int argc, char** argv) {
     if (w_gcd == 0) w_gcd = 1;
 
     Coordinator coord(wcnf, w_gcd);
-    coord.arm_on_first_model = original_unit && wcnf.num_hard() && ns_total;
+    coord.arm_on_first_model = (original_unit || (w_snapshot_deadline && original_weighted)) &&
+                               wcnf.num_hard() && ns_total;
     if (g_strict_mode && audit_owner) {
         coord.audit_wcnf = audit_owner.get();
     }
