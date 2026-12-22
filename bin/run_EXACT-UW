@@ -1,3 +1,6 @@
 #!/bin/bash
+# Back the heap with huge pages where the kernel allows it. SAT search is limited
+# by memory latency, and identical work finishes about 15% sooner.
+export GLIBC_TUNABLES=glibc.malloc.hugetlb=1
 # exec keeps the solver as the process that receives SIGTERM.
 exec "$(dirname "$0")/glassmax" --track exact "$1"
