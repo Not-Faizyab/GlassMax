@@ -3,4 +3,4 @@
 # by memory latency, and identical work finishes about 15% sooner.
 export GLIBC_TUNABLES=glibc.malloc.hugetlb=1
 # exec keeps the solver as the process that receives SIGTERM.
-exec "$(dirname "$0")/glassmax" "$1" "$2"
+exec "$(dirname "$0")/glassmax" --simplify "$1" "$2"

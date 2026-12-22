@@ -37,6 +37,11 @@ binary next to them. `make test-submission` checks the whole convention.
 - **Arguments:** `glassmax <instance> [timeout]`. The solver stops one second
   before the given timeout, or halfway if it is under two seconds. An explicit
   `--time-limit` is used exactly as given and takes priority.
+- **Huge pages:** the scripts set `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`. Set it
+  as well when running the binary directly for a benchmark.
+- **Simplification:** weighted anytime uses `--simplify`, one round of variable
+  elimination, probing and vivification after the first model, capped at 15% of
+  the remaining time. Dev results at 60 s showed no gain on unweighted.
 - **Exit codes:** 30 optimum found, 20 unsatisfiable, 10 satisfiable, 0 unknown.
   Input errors return 1 and failed internal checks return 2.
 
@@ -50,5 +55,5 @@ and shutdown (`--time-limit 59`, with a 2-second external grace period):
 ./glassmax --time-limit 59 --nuwls-incumbent-first <instance.wcnf[.gz|.xz]>
 
 # Weighted anytime
-./glassmax --time-limit 59 <instance.wcnf[.gz|.xz]>
+./glassmax --time-limit 59 --simplify <instance.wcnf[.gz|.xz]>
 ```
