@@ -215,31 +215,21 @@ struct WCNF {
         total_soft_bound += static_cast<__uint128_t>(weight);
     }
 
-    bool verify_and_eval(const std::vector<int8_t>& model, __uint128_t& out_cost) const {
-        if (unsat_hard) return false;
-        const size_t msz = model.size();
-        const int8_t* mptr = model.data();
-        auto lit_true = [msz, mptr](int32_t lit) -> bool {
-            int v = std::abs(lit);
-            int8_t val = (static_cast<size_t>(v) < msz) ? mptr[v] : 0;
-            return (lit > 0) ? (val == 1) : (val == 0);
-        };
-        const size_t nh = num_hard();
-        for (size_t i = 0; i < nh; ++i) {
-            bool sat = false;
-            const uint64_t beg = hard_offsets[i], end = hard_offsets[i + 1];
-            for (uint64_t idx = beg; idx < end; ++idx) {
-                if (lit_true(hard_lits[idx])) { sat = true; break; }
-            }
-            if (!sat) return false;
-        }
+    static bool lit_true(const std::vector<int8_t>& model, int32_t lit) {
+        const size_t v = static_cast<size_t>(std::abs(lit));
+        const int8_t val = (v < model.size()) ? model[v] : 0;
+        return (lit > 0) ? (val == 1) : (val == 0);
+    }
+
+    // Objective value alone. Says nothing about the hard clauses.
+    bool eval_cost(const std::vector<int8_t>& model, __uint128_t& out_cost) const {
         __uint128_t cost = base_cost;
         const size_t ns = num_soft();
         for (size_t i = 0; i < ns; ++i) {
             bool sat = false;
             const uint64_t beg = soft_offsets[i], end = soft_offsets[i + 1];
             for (uint64_t idx = beg; idx < end; ++idx) {
-                if (lit_true(soft_lits[idx])) { sat = true; break; }
+                if (lit_true(model, soft_lits[idx])) { sat = true; break; }
             }
             if (!sat) {
                 __uint128_t w = static_cast<__uint128_t>(soft_weights[i]);
@@ -249,6 +239,20 @@ struct WCNF {
         }
         out_cost = cost;
         return true;
+    }
+
+    bool verify_and_eval(const std::vector<int8_t>& model, __uint128_t& out_cost) const {
+        if (unsat_hard) return false;
+        const size_t nh = num_hard();
+        for (size_t i = 0; i < nh; ++i) {
+            bool sat = false;
+            const uint64_t beg = hard_offsets[i], end = hard_offsets[i + 1];
+            for (uint64_t idx = beg; idx < end; ++idx) {
+                if (lit_true(model, hard_lits[idx])) { sat = true; break; }
+            }
+            if (!sat) return false;
+        }
+        return eval_cost(model, out_cost);
     }
 
     bool verify_and_eval(const std::vector<int8_t>& model, uint64_t& out_cost) const {

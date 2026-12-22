@@ -356,7 +356,7 @@ uint64_t run_warm_polosat(
             auto m = extract_model(solver);
             __uint128_t m_cost = 0;
             bool m_feas = false;
-            if (coord.try_model(m, &m_cost, &m_feas)) {
+            if (coord.try_model_or_tie(m, &m_cost, &m_feas)) {
                 ++drops;
                 on_improve();
                 if (coord.optimal_by_bounds() || stop_fn()) break;
@@ -482,7 +482,7 @@ uint64_t run_warm_polosat(
                 auto m = extract_model(solver);
                 __uint128_t m_cost = 0;
                 bool m_feas = false;
-                if (coord.try_model(m, &m_cost, &m_feas)) {
+                if (coord.try_model_or_tie(m, &m_cost, &m_feas)) {
                     ++drops;
                     on_improve();
                     cur_m = coord.best_model;

@@ -103,6 +103,7 @@ struct TelemetryStats {
     double t_loop = 0.0;
     double t_verify = 0.0;
     uint64_t verify_calls = 0;
+    uint64_t cost_rejects = 0;
     uint64_t verify_feas = 0;
     uint64_t verify_imp = 0;
     glassmax_v3::MutationStats mutations;
@@ -222,6 +223,7 @@ struct TelemetryStats {
     void dump() {
         if (enabled) {
             enter(phase);
+            std::fprintf(stderr, "c cost_rejects=%llu\n", static_cast<unsigned long long>(cost_rejects));
             std::fprintf(stderr, "c phases startup=%.6f initial=%.6f dual=%.6f second=%.6f loop=%.6f total=%.6f",
                          t_startup, t_initial, t_dual, t_s2, t_loop, elapsed_sec(origin));
             for (unsigned i = 0; i < 5; ++i)
@@ -816,9 +818,20 @@ struct Coordinator {
     }
 
     // Invariant I1: sole authority that verifies on untouched WCNF and lowers ub
+    // A model that costs more than the incumbent is rejected on its cost alone,
+    // without scanning the hard clauses, when the caller cannot tell the
+    // difference. Everything that is accepted still gets the full check.
     template <typename Vec>
-    bool try_model_core(Vec&& m, __uint128_t* out_cost = nullptr, bool* out_feas = nullptr) {
+    bool try_model_core(Vec&& m, __uint128_t* out_cost = nullptr, bool* out_feas = nullptr,
+                        bool worse_is_infeasible = false) {
         if (out_feas) *out_feas = false;
+        if (has_model && audit_wcnf == nullptr && (worse_is_infeasible || (!out_cost && !out_feas))) {
+            __uint128_t quick = 0;
+            if (!wcnf.eval_cost(m, quick) || quick > ub) {
+                if (g_telemetry.enabled) ++g_telemetry.cost_rejects;
+                return false;
+            }
+        }
         std::chrono::steady_clock::time_point vt0;
         const unsigned vc_id = static_cast<unsigned>(g_telemetry.verify_caller);
         bool is_exact_dup = false;
@@ -972,6 +985,12 @@ struct Coordinator {
     }
     bool try_model(std::vector<int8_t>&& m, __uint128_t* out_cost = nullptr, bool* out_feas = nullptr) {
         return try_model_core(std::move(m), out_cost, out_feas);
+    }
+
+    // For callers that only use a rejected model when it ties the incumbent.
+    // out_feas is false for every model that costs more.
+    bool try_model_or_tie(const std::vector<int8_t>& m, __uint128_t* out_cost, bool* out_feas) {
+        return try_model_core(m, out_cost, out_feas, true);
     }
 
     // Invariant I3: fail-closed OPTIMUM FOUND certification
@@ -1286,6 +1305,7 @@ int main(int argc, char** argv) {
     bool nuwls_incumbent_first = false;
     bool w_snapshot_deadline = false;
     bool w_init_r0_wall = false;
+    bool simplify_first = false;
     uint64_t replay_sprint = 0;
     bool force_native_prop = false;
     bool force_dual_split = false;
@@ -1364,6 +1384,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--nuwls-incumbent-first") == 0) nuwls_incumbent_first = true;
         else if (std::strcmp(argv[i], "--w-snapshot-deadline") == 0) w_snapshot_deadline = true;
         else if (std::strcmp(argv[i], "--w-init-r0-wall") == 0) w_init_r0_wall = true;
+        else if (std::strcmp(argv[i], "--simplify") == 0) simplify_first = true;
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
             return 1;
@@ -1885,6 +1906,41 @@ int main(int argc, char** argv) {
 
     // Restore CaDiCaL post-INITSAT settings (keep walk=0; leave heavy inprobe passes untouched for nh <= 2.5M)
     CaDiCaL::GlassBox::set_search_inproc(dual_solver, false, false, false, false, false);
+
+    // Shrink the formula once, before the long search. Variable elimination
+    // removes most of a circuit-like encoding, and every later SAT call then
+    // works on the smaller clause set. Objective literals are frozen because
+    // encodings, assumptions and hardening keep referring to them. Eliminated
+    // variables get their values back when a model is extended.
+    if (simplify_first && coord.has_model && nh > 0 && !coord.optimal_by_bounds() && !should_stop()) {
+        const auto t_simp = std::chrono::steady_clock::now();
+        const double remaining = g_has_global_deadline
+            ? std::chrono::duration<double>(g_global_deadline - t_simp).count()
+            : 600.0;
+        const int64_t clauses_before = dual_solver.irredundant();
+        for (const auto& [w, b] : init_obj) {
+            (void)w;
+            dual_solver.freeze(std::abs(b));
+        }
+        int res = 0;
+        {
+            WallClockTerminator term(std::clamp(0.15 * remaining, 0.05, 60.0));
+            ScopedTerminator guard(dual_solver, &term);
+            CaDiCaL::GlassBox::set_search_inproc(dual_solver, false, false, true, true, true);
+            res = dual_solver.simplify(2);
+            CaDiCaL::GlassBox::set_search_inproc(dual_solver, false, false, false, false, false);
+        }
+        if (res == 20) {
+            std::fprintf(stderr, "FATAL: simplification refuted a formula with a verified model!\n");
+            std::exit(2);
+        }
+        if (g_telemetry.enabled) {
+            std::fprintf(stderr, "c simplify seconds=%.3f clauses=%lld->%lld active=%d\n", elapsed_sec(t_simp),
+                         static_cast<long long>(clauses_before),
+                         static_cast<long long>(dual_solver.irredundant()), dual_solver.active());
+        }
+        if (should_stop()) coord.emit_anytime_and_exit();
+    }
 
     // Harvest U-valid level-0 units from INITSAT
     std::vector<int> shared_u_units;
