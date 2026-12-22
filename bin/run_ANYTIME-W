@@ -1,0 +1,3 @@
+#!/bin/bash
+# exec keeps the solver as the process that receives SIGTERM.
+exec "$(dirname "$0")/glassmax" "$1" "$2"

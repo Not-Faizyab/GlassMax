@@ -7,6 +7,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from exit_codes import exit_ok
+
 
 def parse_and_check_output(raw_bytes, expected_vars, hard_clauses, soft_clauses):
     lines = raw_bytes.decode().splitlines()
@@ -61,7 +63,7 @@ def test_timer_vs_default(binary, wpath, hard, soft, nvars):
                 if proc.poll() is None:
                     proc.kill()
         dt = time.monotonic() - t0
-        assert proc.returncode == 0 and not err, (desc, proc.returncode, err)
+        assert exit_ok(proc.returncode, buf + rest) and not err, (desc, proc.returncode, err)
         cost = parse_and_check_output(buf + rest, nvars, hard, soft)
         assert lo <= dt < hi, (desc, dt, lo, hi)
         print(f'PASS {desc} dt={dt:.3f}s cost={cost}')
@@ -128,7 +130,7 @@ def test_large_draining_reader(binary, tmpdir):
             if proc.poll() is None:
                 proc.kill()
     dt = time.monotonic() - t0
-    assert proc.returncode == 0, ('large_monotonic_timer_no_sigterm', proc.returncode, err)
+    assert exit_ok(proc.returncode, b''.join(chunks)), ('large_monotonic_timer_no_sigterm', proc.returncode, err)
     assert 'c snapshot_deadline_armed=1' in err, err
     cost = verify_large_output(b''.join(chunks), nvars)
     assert 3.9 <= dt < 4.9, ('large_monotonic_timer_no_sigterm', dt)
@@ -177,7 +179,7 @@ def test_large_draining_reader(binary, tmpdir):
             if proc.poll() is None:
                 proc.kill()
     dt = time.monotonic() - t0
-    assert proc.returncode == 0 and not err, (proc.returncode, err)
+    assert exit_ok(proc.returncode, b''.join(chunks)) and not err, (proc.returncode, err)
     assert sent_term
     cost = verify_large_output(b''.join(chunks), nvars)
     assert 0.1 <= dt < 4.7, dt
@@ -209,7 +211,7 @@ def test_original_weighted_activation(binary, tmpdir):
         p.write_text(content)
         r = subprocess.run([binary, '--time-limit', '5', '--telemetry', *flags, str(p)],
                            capture_output=True, text=True, timeout=15)
-        assert r.returncode == 0, (name, r.returncode, r.stderr)
+        assert exit_ok(r.returncode, r.stdout), (name, r.returncode, r.stderr)
         line = next((ln for ln in r.stderr.splitlines() if ln.startswith('c w_scope ')), None)
         assert line is not None, (name, r.stderr)
         expected_ow = f'original_weighted={exp_ow}'
@@ -222,7 +224,7 @@ def test_original_weighted_activation(binary, tmpdir):
     p_ut.write_text('h 1 2 0\n5 -1 0\n2 -2 0\n')
     r_ut = subprocess.run([binary, '--telemetry', '--w-snapshot-deadline', str(p_ut)],
                           capture_output=True, text=True, timeout=15)
-    assert r_ut.returncode == 0
+    assert exit_ok(r_ut.returncode, r_ut.stdout)
     line_ut = next((ln for ln in r_ut.stderr.splitlines() if ln.startswith('c w_scope ')), None)
     assert line_ut is not None and 'original_weighted=0' in line_ut and 'arm_on_first_model=0' in line_ut, line_ut
     print(f'PASS original_weighted_activation ({len(cases) + 1} cases)')
@@ -232,14 +234,14 @@ def test_mid_publish_and_no_incumbent_and_closed_pipe(binary, wpath, hard, soft,
     # Mid-publish SIGALRM
     r = subprocess.run([binary, '--time-limit', '5', '--w-snapshot-deadline', '--test-abort-stage', 'mid-publish', str(wpath)],
                        capture_output=True, timeout=5)
-    assert r.returncode == 0
+    assert exit_ok(r.returncode, r.stdout)
     parse_and_check_output(r.stdout, nvars, hard, soft)
     print('PASS mid_publish_weighted')
 
     # No incumbent at parse abort
     r2 = subprocess.run([binary, '--time-limit', '5', '--w-snapshot-deadline', '--test-abort-stage', 'parse', str(wpath)],
                         capture_output=True, timeout=5)
-    assert r2.returncode == 0
+    assert exit_ok(r2.returncode, r2.stdout)
     assert r2.stdout.decode().strip().endswith('s UNKNOWN'), r2.stdout
     print('PASS no_incumbent_parse_abort')
 

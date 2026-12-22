@@ -28,6 +28,18 @@ commit, binary hash, build flags, and launch command alongside the version when
 comparing experiments. Stable milestones on `main` use annotated tags without
 the `-dev` suffix.
 
+## Evaluation Submission
+
+`bin/` holds the run script for each MSE main track (`run_ANYTIME-UW`,
+`run_ANYTIME-W`, `run_EXACT-UW`, `run_EXACT-W`). Copy the static `glassmax`
+binary next to them. `make test-submission` checks the whole convention.
+
+- **Arguments:** `glassmax <instance> [timeout]`. The solver stops one second
+  before the given timeout, or halfway if it is under two seconds. An explicit
+  `--time-limit` is used exactly as given and takes priority.
+- **Exit codes:** 30 optimum found, 20 unsatisfiable, 10 satisfiable, 0 unknown.
+  Input errors return 1 and failed internal checks return 2.
+
 ## Competition Launch Lines (60s Anytime)
 
 The 60-second external budget reserves 1 second internally for verified output

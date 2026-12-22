@@ -53,6 +53,11 @@ static std::atomic<CaDiCaL::Solver*> g_active_solver{nullptr};
 static bool g_has_global_deadline = false;
 static std::chrono::steady_clock::time_point g_global_deadline;
 static bool g_strict_mode = false;
+
+// Exit codes required by the MaxSAT Evaluation. Input errors return 1 and
+// failed internal checks return 2.
+enum ExitCode : int { EXIT_UNKNOWN = 0, EXIT_SAT = 10, EXIT_UNSAT = 20, EXIT_OPTIMUM = 30 };
+
 static bool g_test_inject_overshoot = false;
 static std::atomic<bool> g_terminal_overshoot{false};
 
@@ -457,8 +462,10 @@ static void handle_stop_signal(int) {
 
 static void handle_alarm_signal(int) {
     if (g_stdout_exiting.exchange(1, std::memory_order_acq_rel) != 0) return;
+    int code = EXIT_UNKNOWN;
     int idx = g_snap_active.load(std::memory_order_acquire);
     if (idx == 0 || idx == 1) {
+        code = EXIT_SAT;
         const SnapSlot& slot = g_snap_view[idx];
         if (slot.o_emitted.load(std::memory_order_acquire) == 0 && slot.o_ptr && slot.o_len > 0) {
             write_all_stdout(slot.o_ptr, slot.o_len);
@@ -470,7 +477,7 @@ static void handle_alarm_signal(int) {
         static const char kUnknown[] = "s UNKNOWN\n";
         write_all_stdout(kUnknown, sizeof(kUnknown) - 1);
     }
-    ::_exit(0);
+    ::_exit(code);
 }
 
 // A single SAT call can go longer than the shutdown reserve without
@@ -518,7 +525,7 @@ static void arm_snapshot_deadline() {
     static const char kUnknown[] = "s UNKNOWN\n";
     std::fflush(stdout);
     write_all_stdout(kUnknown, sizeof(kUnknown) - 1);
-    std::_Exit(0);
+    std::_Exit(EXIT_UNKNOWN);
 }
 
 [[noreturn]] static void emit_unsat_and_exit() {
@@ -531,7 +538,7 @@ static void arm_snapshot_deadline() {
     static const char kUnsat[] = "s UNSATISFIABLE\n";
     std::fflush(stdout);
     write_all_stdout(kUnsat, sizeof(kUnsat) - 1);
-    std::_Exit(0);
+    std::_Exit(EXIT_UNSAT);
 }
 
 static inline bool should_stop() {
@@ -796,16 +803,16 @@ struct Coordinator {
                 if (slot.sv_ptr && slot.sv_len > 0) {
                     write_all_stdout(slot.sv_ptr, slot.sv_len);
                 }
-                std::_Exit(0);
+                std::_Exit(EXIT_SAT);
             }
             std::string oline = "o " + glassmax::u128_to_str(ub) + "\n";
             write_all_stdout(oline.data(), oline.size());
             print_status_and_model("s SATISFIABLE", best_model, wcnf.orig_vars);
-            std::_Exit(0);
+            std::_Exit(EXIT_SAT);
         }
         static const char kUnknown[] = "s UNKNOWN\n";
         write_all_stdout(kUnknown, sizeof(kUnknown) - 1);
-        std::_Exit(0);
+        std::_Exit(EXIT_UNKNOWN);
     }
 
     // Invariant I1: sole authority that verifies on untouched WCNF and lowers ub
@@ -1017,7 +1024,7 @@ struct Coordinator {
         }
         out.push_back('\n');
         write_all_stdout(out.data(), out.size());
-        std::_Exit(0);
+        std::_Exit(EXIT_OPTIMUM);
     }
 };
 
@@ -1255,6 +1262,14 @@ static void solve_bitboard_bnb(const WCNF& wcnf, Coordinator& coord) {
 
 static constexpr char solver_version[] = "GlassMax v4.5-dev";
 
+static bool parse_seconds(const char* arg, double& out) {
+    char* endptr = nullptr;
+    const double v = std::strtod(arg, &endptr);
+    if (endptr == arg || *endptr != '\0' || !std::isfinite(v) || v <= 0.0) return false;
+    out = v;
+    return true;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
         std::puts(solver_version);
@@ -1280,6 +1295,7 @@ int main(int argc, char** argv) {
     bool exact_track = false;
     bool trace = false;
     double time_limit_sec = 0.0;
+    double external_timeout_sec = 0.0;  // Second positional argument: <instance> <timeout>
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--no-min") == 0) use_min = false;
@@ -1317,13 +1333,10 @@ int main(int argc, char** argv) {
                 return 1;
             }
             const char* arg = argv[++i];
-            char* endptr = nullptr;
-            double v = std::strtod(arg, &endptr);
-            if (endptr == arg || *endptr != '\0' || !std::isfinite(v) || v <= 0.0) {
+            if (!parse_seconds(arg, time_limit_sec)) {
                 std::fprintf(stderr, "Invalid --time-limit value: %s\n", arg);
                 return 1;
             }
-            time_limit_sec = v;
         } else if (std::strcmp(argv[i], "--track") == 0) {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --track\n");
@@ -1355,11 +1368,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
             return 1;
         } else {
-            if (!wcnf_path.empty()) {
-                std::fprintf(stderr, "Multiple input files specified: %s and %s\n", wcnf_path.c_str(), argv[i]);
+            if (wcnf_path.empty()) {
+                wcnf_path = argv[i];
+            } else if (external_timeout_sec > 0.0 || !parse_seconds(argv[i], external_timeout_sec)) {
+                std::fprintf(stderr, "Expected <instance> [timeout in seconds], got extra argument: %s\n", argv[i]);
                 return 1;
             }
-            wcnf_path = argv[i];
         }
     }
 
@@ -1385,6 +1399,11 @@ int main(int argc, char** argv) {
         sa_alrm.sa_flags = SA_RESETHAND;
         sigaction(SIGALRM, &sa_alrm, nullptr);
     }
+    // The evaluation passes its own limit. Stop one second earlier to leave room
+    // for the final output. An explicit --time-limit is used exactly as given.
+    if (time_limit_sec <= 0.0 && external_timeout_sec > 0.0) {
+        time_limit_sec = std::max(external_timeout_sec - 1.0, 0.5 * external_timeout_sec);
+    }
     if (time_limit_sec > 0.0) {
         g_has_global_deadline = true;
         g_global_deadline = t_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -1392,7 +1411,7 @@ int main(int argc, char** argv) {
     }
 
     if (wcnf_path.empty()) {
-        std::fprintf(stderr, "Usage: %s [--no-min] [--no-amo] [--no-exhaust] [--no-beaver] [--test-lsu] [--test-native-prop] [--test-dual-split] [--trace] <instance.wcnf>\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s [--no-min] [--no-amo] [--no-exhaust] [--no-beaver] [--test-lsu] [--test-native-prop] [--test-dual-split] [--trace] <instance.wcnf> [timeout]\n", argv[0]);
         return 1;
     }
 

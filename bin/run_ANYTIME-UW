@@ -1,0 +1,3 @@
+#!/bin/bash
+# exec keeps the solver as the process that receives SIGTERM.
+exec "$(dirname "$0")/glassmax" --nuwls-incumbent-first "$1" "$2"

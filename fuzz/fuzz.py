@@ -5,6 +5,8 @@ import sys
 import tempfile
 import os
 
+from exit_codes import exit_ok
+
 BIN = sys.argv[1] if len(sys.argv) > 1 else "./glassmax_dbg"
 N_TESTS = int(sys.argv[2]) if len(sys.argv) > 2 else 300
 SEED = 20270515
@@ -88,8 +90,8 @@ def main():
             write_wcnf(wpath, nvars, hard, soft, legacy)
 
             proc = subprocess.run([BIN, wpath], capture_output=True, text=True, timeout=15)
-            if proc.returncode != 0:
-                print(f"[FAIL #{t}] Non-zero exit {proc.returncode}\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
+            if not exit_ok(proc.returncode, proc.stdout):
+                print(f"[FAIL #{t}] Wrong exit code {proc.returncode}\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
                 sys.exit(1)
 
             status = None

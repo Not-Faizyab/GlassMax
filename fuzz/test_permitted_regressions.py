@@ -7,6 +7,8 @@ import sys
 import tempfile
 from typing import List, Optional, Tuple
 
+from exit_codes import exit_ok
+
 
 def parse_wcnf_plain(path: str) -> Tuple[int, List[List[int]], List[Tuple[int, List[int]]]]:
     hard: List[List[int]] = []
@@ -69,7 +71,7 @@ def test_wide_19e18(bin_path: str) -> None:
             f.write("999999999999999999 2 0\n")
         for extra in ([], ["--strict"], ["--track", "exact"], ["--test-lsu"], ["--test-native-prop"], ["--test-v3-bmo-w"]):
             r = subprocess.run([bin_path] + extra + [p], capture_output=True, text=True, timeout=20)
-            assert r.returncode == 0, f"{bin_path} {extra} failed rc={r.returncode}\n{r.stderr}"
+            assert exit_ok(r.returncode, r.stdout), f"{bin_path} {extra} failed rc={r.returncode}\n{r.stderr}"
             ok, cost, st = verify_model(p, r.stdout)
             assert ok, f"verify failed {extra}: {st}\n{r.stdout}"
             assert st == "s OPTIMUM FOUND" and cost == 999999999999999999, f"bad opt {extra}: st={st} cost={cost}"
@@ -80,7 +82,7 @@ def test_parser_and_overflow_limits(bin_path: str) -> None:
     with tempfile.TemporaryDirectory() as td:
         # Missing file & duplicate arg
         r_miss = subprocess.run([bin_path, os.path.join(td, "absent.wcnf")], capture_output=True, text=True, timeout=10)
-        assert r_miss.returncode != 0
+        assert r_miss.returncode == 1
 
         # Duplicate total weight exceeding MAX_TOTAL_COST (1<<126) rejected cleanly
         over_p = os.path.join(td, "overflow_126.wcnf")
@@ -88,14 +90,14 @@ def test_parser_and_overflow_limits(bin_path: str) -> None:
         with open(over_p, "w") as f:
             f.write(f"{w_big} 1 0\n{w_big} 2 0\n")
         r_over = subprocess.run([bin_path, over_p], capture_output=True, text=True, timeout=10)
-        assert r_over.returncode != 0
+        assert r_over.returncode == 1
 
         # Invalid zero / non-terminated clause rejected cleanly
         bad_p = os.path.join(td, "bad_lit.wcnf")
         with open(bad_p, "w") as f:
             f.write("h -0 0\n")
         r_bad = subprocess.run([bin_path, bad_p], capture_output=True, text=True, timeout=10)
-        assert r_bad.returncode != 0
+        assert r_bad.returncode == 1
 
         # 64-bit MAX boundary weight split & recombination
         u64max_p = os.path.join(td, "u64max_split.wcnf")
@@ -105,7 +107,7 @@ def test_parser_and_overflow_limits(bin_path: str) -> None:
             f.write(f"{u64max} 1 0\n{u64max} 1 0\n")
             f.write(f"{u64max - 5} 2 0\n")
         r_u64 = subprocess.run([bin_path, "--strict", u64max_p], capture_output=True, text=True, timeout=15)
-        assert r_u64.returncode == 0
+        assert exit_ok(r_u64.returncode, r_u64.stdout)
         ok, cost, st = verify_model(u64max_p, r_u64.stdout)
         assert ok and st == "s OPTIMUM FOUND" and cost == u64max - 5
     print(f"PASS parser_and_overflow_limits on {bin_path}")
@@ -122,7 +124,7 @@ def test_budget_refusal_and_overshoot(bin_path: str, expect_ndebug_fallback: boo
         env = dict(os.environ)
         env["GLASSMAX_TEST_MEM_LIMIT_MB"] = "1"
         r_ds = subprocess.run([bin_path, "--test-dual-split", ds_p], capture_output=True, text=True, env=env, timeout=15)
-        assert r_ds.returncode == 0, f"--test-dual-split mem refusal failed rc={r_ds.returncode}\n{r_ds.stderr}"
+        assert exit_ok(r_ds.returncode, r_ds.stdout), f"--test-dual-split mem refusal failed rc={r_ds.returncode}\n{r_ds.stderr}"
         ok, _, st = verify_model(ds_p, r_ds.stdout)
         assert ok and st in ("s OPTIMUM FOUND", "s SATISFIABLE")
 
@@ -133,17 +135,17 @@ def test_budget_refusal_and_overshoot(bin_path: str, expect_ndebug_fallback: boo
             for v in range(1, 30):
                 f.write(f"1 -{v} 0\n")
         r_cb = subprocess.run([bin_path, "--test-v3-cblsu", cb_p], capture_output=True, text=True, env=env, timeout=15)
-        assert r_cb.returncode == 0
+        assert exit_ok(r_cb.returncode, r_cb.stdout)
         ok2, _, _ = verify_model(cb_p, r_cb.stdout)
         assert ok2
 
-        # 3. --test-inject-overshoot (no signals): strict/debug exits rc=2; -DNDEBUG release emits valid anytime model and exits 0!
+        # 3. --test-inject-overshoot (no signals): strict/debug exits rc=2; -DNDEBUG release emits a valid anytime model and exits 10!
         ov_p = os.path.join(td, "overshoot.wcnf")
         with open(ov_p, "w") as f:
             f.write("h 1 2 0\n1 -1 0\n1 -2 0\n")
         r_ov = subprocess.run([bin_path, "--test-inject-overshoot", ov_p], capture_output=True, text=True, timeout=15)
         if expect_ndebug_fallback:
-            assert r_ov.returncode == 0, f"ndebug overshoot failed rc={r_ov.returncode}\n{r_ov.stderr}"
+            assert exit_ok(r_ov.returncode, r_ov.stdout), f"ndebug overshoot failed rc={r_ov.returncode}\n{r_ov.stderr}"
             ok3, _, st3 = verify_model(ov_p, r_ov.stdout)
             assert ok3 and st3 == "s SATISFIABLE"
         else:

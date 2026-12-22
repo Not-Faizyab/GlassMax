@@ -1,13 +1,15 @@
 CXX := g++
 CXXFLAGS := -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Iinclude -Ithird_party/cadical/src
 DBGFLAGS := -std=c++20 -g -O1 -fsanitize=address,undefined -Wall -Wextra -Iinclude -Ithird_party/cadical/src
+# Submitted binaries must be static. Sanitizer builds cannot be.
+LDFLAGS := -static
 CADICAL := third_party/cadical/build/libcadical.a
 TESTS := test_frontier2 test_glassbox_invariants test_encodings_invariants \
          test_oll_and_prop_invariants test_encodings_diff test_nuwls_diff test_nuwls_restart
 TEST_BINS := $(addprefix build/,$(TESTS))
 DEPFLAGS = -MMD -MP -MF build/$(@F).d
 
-.PHONY: all debug test-frontier2 test-invariants test-regressions test-regressions-permitted clean
+.PHONY: all debug test-frontier2 test-invariants test-regressions test-regressions-permitted test-submission clean
 
 all: glassmax
 
@@ -17,7 +19,7 @@ $(CADICAL): $(wildcard third_party/cadical/src/*.hpp third_party/cadical/src/*.c
 
 glassmax: src/main.cpp $(CADICAL)
 	mkdir -p build
-	$(CXX) $(DEPFLAGS) $(CXXFLAGS) src/main.cpp $(CADICAL) -o glassmax
+	$(CXX) $(DEPFLAGS) $(CXXFLAGS) src/main.cpp $(CADICAL) $(LDFLAGS) -o glassmax
 
 debug: glassmax_dbg
 
@@ -42,6 +44,10 @@ test-regressions: glassmax glassmax_dbg
 test-regressions-permitted: glassmax glassmax_dbg
 	python3 -u fuzz/test_permitted_regressions.py ./glassmax --ndebug-overshoot
 	python3 -u fuzz/test_permitted_regressions.py ./glassmax_dbg
+
+test-submission: glassmax glassmax_dbg
+	python3 -u fuzz/test_submission.py ./glassmax --static
+	python3 -u fuzz/test_submission.py ./glassmax_dbg
 
 DEPFILES := $(addsuffix .d,$(addprefix build/,glassmax glassmax_dbg $(TESTS)))
 -include $(DEPFILES)

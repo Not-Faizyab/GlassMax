@@ -8,6 +8,8 @@ import sys
 import tempfile
 from typing import List, Optional, Tuple
 
+from exit_codes import exit_ok
+
 
 def gen_random_wcnf(
     rng: random.Random,
@@ -171,7 +173,7 @@ def run_batch(
             oracle = exact_oracle(nvars, hard, soft)
             cmd = [solver_bin, "--strict"] + extra_flags + [wcnf_path]
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-            if r.returncode != 0:
+            if not exit_ok(r.returncode, r.stdout):
                 print(f"FAIL flags={extra_flags} idx={i} seed={seed_base+i} rc={r.returncode}\nSTDERR:\n{r.stderr}\nSTDOUT:\n{r.stdout}", file=sys.stderr)
                 return 1
             ok, msg = verify_solver_output(nvars, hard, soft, r.stdout, oracle, require_opt=True)
@@ -194,7 +196,7 @@ def check_branch_hits(solver_bin: str) -> int:
         write_wcnf(bnb_p, hard_b, soft_b)
         opt_b = exact_oracle(10, hard_b, soft_b)
         rb = subprocess.run([solver_bin, "--strict", "--test-bnb", bnb_p], capture_output=True, text=True, timeout=30)
-        assert rb.returncode == 0
+        assert exit_ok(rb.returncode, rb.stdout)
         ok, msg = verify_solver_output(10, hard_b, soft_b, rb.stdout, opt_b, require_opt=True)
         assert ok, f"bnb hit verify: {msg}"
 
@@ -210,7 +212,7 @@ def check_branch_hits(solver_bin: str) -> int:
         write_wcnf(php_p, hard_php, soft_php)
         rcb = subprocess.run([solver_bin, "--strict", "--test-v3-cblsu", "--trace", "--time-limit", "10", php_p],
                              capture_output=True, text=True, timeout=30)
-        assert rcb.returncode == 0, f"--test-v3-cblsu branch check failed rc={rcb.returncode}\n{rcb.stderr}"
+        assert exit_ok(rcb.returncode, rcb.stdout), f"--test-v3-cblsu branch check failed rc={rcb.returncode}\n{rcb.stderr}"
         ok, msg = verify_solver_output(P * H, hard_php, soft_php, rcb.stdout, 1, require_opt=True)
         assert ok, f"--test-v3-cblsu PHP verify: {msg}"
         comb_cb = rcb.stdout + "\n" + rcb.stderr
@@ -239,7 +241,7 @@ def check_branch_hits(solver_bin: str) -> int:
             (["--track", "exact", "--trace"], ["mode=oll", "core#"]),
         ]:
             r = subprocess.run([solver_bin, "--strict"] + flags + [uw_p], capture_output=True, text=True, timeout=30)
-            assert r.returncode == 0, f"{flags} failed rc={r.returncode}\n{r.stderr}"
+            assert exit_ok(r.returncode, r.stdout), f"{flags} failed rc={r.returncode}\n{r.stderr}"
             ok, msg = verify_solver_output(n_uw, hard_uw, soft_uw, r.stdout, None, require_opt=True, check_oracle_opt=False)
             assert ok, f"{flags} verify: {msg}\n{r.stdout}"
             costs = [int(l[2:]) for l in r.stdout.splitlines() if l.startswith("o ")]
@@ -263,7 +265,7 @@ def check_branch_hits(solver_bin: str) -> int:
         write_wcnf(w_p, hard_w, soft_w)
         opt_w = exact_oracle(10, hard_w, soft_w)
         rw = subprocess.run([solver_bin, "--strict", "--test-v3-bmo-w", "--trace", w_p], capture_output=True, text=True, timeout=30)
-        assert rw.returncode == 0, f"--test-v3-bmo-w failed rc={rw.returncode}\n{rw.stderr}"
+        assert exit_ok(rw.returncode, rw.stdout), f"--test-v3-bmo-w failed rc={rw.returncode}\n{rw.stderr}"
         ok, msg = verify_solver_output(10, hard_w, soft_w, rw.stdout, opt_w, require_opt=True)
         assert ok, f"--test-v3-bmo-w verify: {msg}"
         comb_w = rw.stdout + "\n" + rw.stderr

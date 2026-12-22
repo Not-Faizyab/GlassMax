@@ -7,6 +7,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from exit_codes import exit_ok
+
 
 def check(binary, path, limit, flags, expect_timer):
     start = time.monotonic()
@@ -29,7 +31,7 @@ def check(binary, path, limit, flags, expect_timer):
                 proc.kill()
     elapsed = time.monotonic() - start
     lines = (prefix + rest).decode().splitlines()
-    assert proc.returncode == 0 and not err, (proc.returncode, err)
+    assert exit_ok(proc.returncode, prefix + rest) and not err, (proc.returncode, err)
     assert sum(l.startswith('s ') for l in lines) == sum(l.startswith('v ') for l in lines) == 1
     assert lines[-2] == 's SATISFIABLE' and lines[-1] in ('v 10', 'v 01', 'v 11'), lines
     assert lines[-3] == f'o {lines[-1].count("1")}', lines
