@@ -1011,8 +1011,9 @@ public:
 
             CaDiCaL::GlassBox::set_saved_model_phases(solver, coord.best_model, n);
             CaDiCaL::GlassBox::set_saved_objective_phases(solver, obj_lits);
+            // Assuming an eliminated variable would bring its clauses back.
             for (int v = 1; v <= n; ++v) {
-                if (!is_free[static_cast<size_t>(v)] && !solver.fixed(v))
+                if (!is_free[static_cast<size_t>(v)] && CaDiCaL::GlassBox::is_live(solver, v))
                     solver.assume(coord.best_model[static_cast<size_t>(v)] == 1 ? v : -v);
             }
             if (bound_lit) solver.assume(bound_lit);

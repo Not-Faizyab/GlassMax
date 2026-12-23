@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -565,6 +566,15 @@ public:
 class SingleWarmWeightedEngine {
 public:
     TorcController* torc_ctrl = nullptr;
+
+    // After a stalled chunk: search one region with the given bound literal
+    // (0 if the bound is already permanent). Returns true if the cost improved.
+    std::function<bool(const std::vector<int>&, int, double)> region_hook;
+
+    bool region_always = false;  // Tests only: also search before every chunk.
+
+    // Mode of each step in a cycle of three (see run_warm_tot_lsu).
+    const int* lsu_cycle = nullptr;
     // Peeling cursor on init_obj (which is sorted descending by scaled weight w_sc)
     size_t peeled_end = 0;               // [0 .. peeled_end) are proven-optimal BMO tiers!
     __uint128_t bmo_locked_lb_sc = 0;    // Exact scaled LB locked from completed BMO tiers
@@ -922,9 +932,27 @@ public:
 
             double rem = safety_wall - elapsed_s(t0);
             if (rem <= 0.03) break;
+            const auto try_region = [&]() -> bool {
+                if (!region_hook || (cur_bmo.uniform && t_cost > cur_bmo.tot.root_size())) return false;
+                int bound = 0;
+                if (cur_bmo.uniform) {
+                    bound = cur_bmo.tot.at_most_lit(static_cast<uint64_t>(t_cost - 1));
+                } else {
+                    bound = next_var++;
+                    cur_bmo.adder.add_leq(s, bound, t_cost - 1);
+                }
+                const bool improved = region_hook(tier_obj_lits, bound, safety_wall - elapsed_s(t0));
+                if (!cur_bmo.uniform) { s.add(-bound); s.add(0); }
+                if (!improved) return false;
+                on_improve();
+                CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
+                bmo_lsu_step = 0;
+                return true;
+            };
+            if (region_always && try_region()) continue;
             auto term = make_term(rem);
 
-            const int mode = bmo_lsu_step % 3;
+            const int mode = lsu_cycle[bmo_lsu_step];
             const bool use_torc = (mode != 2);
             CaDiCaL::GlassBox::set_stabilize_only(s, mode == 0);
             std::unique_ptr<ScopedForcedPhases> forced_guard;
@@ -987,7 +1015,6 @@ public:
                 if (coord.try_model(std::move(extracted_m))) {
                     on_improve();
                     CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
-                    bmo_lsu_step = mode;
                 } else {
                     break;
                 }
@@ -1003,7 +1030,10 @@ public:
                     return true;
                 }
             } else {
-                if (chunk_confs >= 8000ULL) bmo_lsu_step = (mode + 1) % 3;
+                if (chunk_confs >= 8000ULL) {
+                    bmo_lsu_step = (bmo_lsu_step + 1) % 3;
+                    try_region();
+                }
                 int used_now = static_cast<int>(CaDiCaL::GlassBox::conflicts(s) - conf_start);
                 if (used_now >= conf_budget_total || elapsed_s(t0) + 0.05 >= safety_wall || stop_fn()) {
                     break;
@@ -1296,9 +1326,27 @@ public:
 
             double rem = safety_wall - elapsed_s(t0);
             if (rem <= 0.03) break;
+            const auto try_region = [&]() -> bool {
+                if (!region_hook) return false;
+                int bound = 0;
+                if (!exact_rem_level0_committed) {
+                    bound = next_var++;
+                    add_exact_rem_leq(s, bound, K);
+                }
+                const bool improved = region_hook(exact_rem_obj_lits, bound, safety_wall - elapsed_s(t0));
+                if (bound) { s.add(-bound); s.add(0); }
+                if (!improved) return false;
+                sync_exact_rem_bound(s, wcnf, coord, w_gcd);
+                on_improve();
+                sync_exact_rem_bound(s, wcnf, coord, w_gcd);
+                CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
+                exact_lsu_step = 0;
+                return true;
+            };
+            if (region_always && try_region()) continue;
             auto term = make_term(rem);
 
-            const int mode = exact_lsu_step % 3;
+            const int mode = lsu_cycle[exact_lsu_step];
             const bool use_torc = (mode != 2);
             CaDiCaL::GlassBox::set_stabilize_only(s, mode == 0);
             std::unique_ptr<ScopedForcedPhases> forced_guard;
@@ -1359,7 +1407,7 @@ public:
                     on_improve();
                     sync_exact_rem_bound(s, wcnf, coord, w_gcd);
                     CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
-                    exact_lsu_step = mode;  // Keep riding whichever mode broke through
+                    // Stay on this step: keep riding whichever mode broke through.
                 } else {
                     break;
                 }
@@ -1367,7 +1415,10 @@ public:
                 CaDiCaL::GlassBox::clear_forced_phases(s);
                 return true;  // PROVEN GLOBAL OPTIMUM!
             } else {
-                if (chunk_confs >= 8000ULL) exact_lsu_step = (mode + 1) % 3;  // Advance mode only after real conflict stall
+                if (chunk_confs >= 8000ULL) {
+                    exact_lsu_step = (exact_lsu_step + 1) % 3;  // Advance only after a real conflict stall
+                    try_region();
+                }
                 int used_now = static_cast<int>(CaDiCaL::GlassBox::conflicts(s) - conf_start);
                 if (used_now >= conf_budget_total || elapsed_s(t0) + 0.05 >= safety_wall || stop_fn()) {
                     break;

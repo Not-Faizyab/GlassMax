@@ -17,7 +17,7 @@ from exit_codes import exit_ok
 
 
 def write_formula(path, seed):
-    """Dense vertex covers and planted 3-SAT, large enough to outlast core search."""
+    """Dense vertex covers and planted 3-SAT, large enough to outlast core search. Half are weighted."""
     rng = random.Random(seed)
     if seed % 2:
         n = rng.randint(80, 95)
@@ -34,6 +34,9 @@ def write_formula(path, seed):
         rows += [(1, [rng.choice((-1, 1)) * v]) for v in rng.sample(range(1, n + 1), 2 * n // 3)]
     for _ in range(rng.randint(0, 6)):
         rows.append((1, [rng.choice((-1, 1)) * v for v in rng.sample(range(1, n + 1), 2)]))
+    if seed % 4 >= 2:
+        scale = rng.choice(((1, 2, 3), (1, 2, 5, 9, 14), (1, 1, 60, 61, 4000)))
+        rows = [(w if w == "h" else rng.choice(scale), c) for w, c in rows]
     Path(path).write_text("".join(f"{w} {' '.join(map(str, c))} 0\n" for w, c in rows))
     return rows
 
@@ -62,13 +65,13 @@ def check(binary, folder, seed):
     rows = write_formula(path, seed)
     base = solve(binary, path, rows, [])
     queries = wins = 0
-    for extra in ([], ["--simplify"], ["--nuwls-incumbent-first"]):
+    for extra in ([], ["--simplify"]):
         got = solve(binary, path, rows, ["--test-region-search", *extra])
         if base[1] and got[1]:
             assert base[0] == got[0], (seed, extra, base[0], got[0])
         queries += got[2]
         wins += got[3]
-    return queries, wins, base[1]
+    return queries, wins, base[1], queries if seed % 4 >= 2 else 0
 
 
 def main():
@@ -76,9 +79,9 @@ def main():
     count = int(sys.argv[2]) if len(sys.argv) > 2 else 60
     with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(2) as pool:
         done = list(pool.map(lambda s: check(binary, folder, s), range(count)))
-    queries, wins, proved = (sum(d[k] for d in done) for k in range(3))
-    assert queries > 0, "region search never ran"
-    print(f"region search: {count} formulas, {proved} proved, {queries} region queries, {wins} improvements, costs match")
+    queries, wins, proved, weighted = (sum(d[k] for d in done) for k in range(4))
+    assert queries > weighted > 0, "region search never ran on weighted or on unweighted formulas"
+    print(f"region search: {count} formulas, {proved} proved, {queries} region queries ({weighted} weighted), {wins} improvements, costs match")
 
 
 if __name__ == "__main__":

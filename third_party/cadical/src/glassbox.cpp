@@ -86,6 +86,10 @@ uint64_t GlassBox::propagations(const Solver& s) {
     return static_cast<uint64_t>(std::max<int64_t>(0, s.internal->stats.propagations));
 }
 
+bool GlassBox::is_live(Solver& s, int var) {
+    return lookup_live_ilit(s.external, s.internal, var) != 0;
+}
+
 void GlassBox::set_inprobing(Solver& s, bool on) {
     s.internal->opts.inprobing = on ? 1 : 0;
 }

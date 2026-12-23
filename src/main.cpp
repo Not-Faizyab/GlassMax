@@ -4087,20 +4087,23 @@ int main(int argc, char** argv) {
     // Repeats from the same incumbent almost never succeed.
     glassmax_v3::RegionSearch regions;
     __uint128_t region_tried_ub = std::numeric_limits<__uint128_t>::max();
-    auto run_region_search = [&](uint64_t conf_budget, double safety_wall) -> bool {
-        uint64_t K = 0;
-        if (!coord.has_model || coord.ub == region_tried_ub || !compute_warm_K(K) || K >= warm_tot.root_size()) return false;
+    auto search_region = [&](const std::vector<int>& obj_lits, int bound_lit, uint64_t conf_budget, double safety_wall) -> bool {
+        if (!coord.has_model || coord.ub == region_tried_ub || should_stop()) return false;
         region_tried_ub = coord.ub;
         const auto t_r = std::chrono::steady_clock::now();
         const bool improved = regions.run(
-            dual_solver, wcnf, coord, init_obj_lits_vec, reif_soft_idx,
-            warm_tot_level0_committed ? 0 : warm_tot.at_most_lit(K), sat_calls, conf_budget, safety_wall,
+            dual_solver, wcnf, coord, obj_lits, reif_soft_idx, bound_lit, sat_calls, conf_budget, safety_wall,
             extract_cb, lit_sat_cb, stop_cb, make_wall_term);
         if (trace) std::fprintf(stderr, "  [t=%.3f] region ub=%s improved=%d sat=%d refuted=%d unknown=%d size=%d dt=%.3fs\n",
                                 elapsed_sec(t_start), glassmax::u128_to_str(region_tried_ub).c_str(), improved ? 1 : 0,
                                 regions.sat, regions.refuted, regions.unknown, regions.target(), elapsed_sec(t_r));
         CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, coord.best_model, wcnf.orig_vars);
-        if (!improved) return false;
+        return improved;
+    };
+    auto run_region_search = [&](uint64_t conf_budget, double safety_wall) -> bool {
+        uint64_t K = 0;
+        if (!coord.has_model || !compute_warm_K(K) || K >= warm_tot.root_size()) return false;
+        if (!search_region(init_obj_lits_vec, warm_tot_level0_committed ? 0 : warm_tot.at_most_lit(K), conf_budget, safety_wall)) return false;
         sync_warm_tot_bound();
         if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) {
             local_search(80000ULL, 0.40, true);
@@ -4249,6 +4252,13 @@ int main(int argc, char** argv) {
     // Single-Warm Weighted Engine (Milestone 3B: GlobalHardener + BMO Peeler + Exact/Clustered Adder + Heavy-Window LNS)
     glassmax_v3::SingleWarmWeightedEngine w_engine;
     w_engine.torc_ctrl = &torc_ctrl;
+    w_engine.lsu_cycle = lsu_cycle;
+    w_engine.region_always = test_region_search;
+    if (region_search && !exact_track) {
+        w_engine.region_hook = [&](const std::vector<int>& obj_lits, int bound_lit, double wall) {
+            return search_region(obj_lits, bound_lit, 8000, std::min(2.5, wall));
+        };
+    }
 
     // Fuzzer stress mode: --test-v3-bmo-w (exercises GlobalHardener + BMOPeeler + ClusteredWave + ExactAdder + Torc!)
     if (force_v3_bmo_w && coord.has_model && !coord.optimal_by_bounds()) {
