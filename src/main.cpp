@@ -1460,6 +1460,8 @@ int main(int argc, char** argv) {
         emit_unknown_and_exit();
     }
     // Check before simplification and GCD scaling can erase weight differences.
+    // A smaller formula speeds up every later SAT call, and proofs need many of them.
+    if (exact_track) simplify_first = true;
     const bool timed_uw = g_has_global_deadline && nuwls_incumbent_first && !exact_track &&
         !replay_sprint && !force_lsu && !force_native_prop && !force_dual_split &&
         !force_bnb && !force_v3_cblsu && !force_v3_bmo_w;
