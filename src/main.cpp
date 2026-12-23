@@ -4378,7 +4378,7 @@ int main(int argc, char** argv) {
         // Few falsified clauses in a soft-only formula mean few cores. One call that
         // satisfies all remaining clauses can then close the whole gap, so let it finish.
         if (soft_only && coord.ub - wcnf.base_cost < static_cast<__uint128_t>(ns_total / 20)) {
-            cb_wall = g_has_global_deadline ? std::max(cb_wall, 0.25 * seconds_to_deadline()) : 15.0;
+            cb_wall = g_has_global_deadline ? std::max(cb_wall, 0.60 * seconds_to_deadline()) : 15.0;
             cb_conf = 1000000;
         }
         uint64_t cores0 = cores_found;
