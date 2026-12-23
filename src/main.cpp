@@ -52,6 +52,9 @@ static volatile sig_atomic_t g_stop_requested = 0;
 static std::atomic<CaDiCaL::Solver*> g_active_solver{nullptr};
 static bool g_has_global_deadline = false;
 static std::chrono::steady_clock::time_point g_global_deadline;
+static double seconds_to_deadline() {
+    return std::chrono::duration<double>(g_global_deadline - std::chrono::steady_clock::now()).count();
+}
 static bool g_strict_mode = false;
 
 // Exit codes required by the MaxSAT Evaluation. Input errors return 1 and
@@ -1306,6 +1309,7 @@ int main(int argc, char** argv) {
     bool w_snapshot_deadline = false;
     bool w_init_r0_wall = false;
     bool simplify_first = false;
+    bool reuse_trail = false;
     bool region_search = false;
     bool test_region_search = false;
     uint64_t replay_sprint = 0;
@@ -1387,6 +1391,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--w-snapshot-deadline") == 0) w_snapshot_deadline = true;
         else if (std::strcmp(argv[i], "--w-init-r0-wall") == 0) w_init_r0_wall = true;
         else if (std::strcmp(argv[i], "--simplify") == 0) simplify_first = true;
+        else if (std::strcmp(argv[i], "--reuse-trail") == 0) reuse_trail = true;
         else if (std::strcmp(argv[i], "--region-search") == 0) region_search = true;
         else if (std::strcmp(argv[i], "--test-region-search") == 0) region_search = test_region_search = true;
         else if (argv[i][0] == '-') {
@@ -1601,6 +1606,8 @@ int main(int argc, char** argv) {
     coord.dual = &dual_solver;
     if (use_neg_default_phase) dual_solver.set("phase", 0);
     dual_solver.set("terminateint", 1);
+    // Keep the shared part of the assumptions assigned between similar SAT calls.
+    if (reuse_trail) dual_solver.set("ilb", 1);
     CaDiCaL::GlassBox::configure_maxsat(dual_solver, false);
     g_active_solver.store(&dual_solver, std::memory_order_relaxed);
     struct ActiveSolverGuard {
@@ -1769,7 +1776,11 @@ int main(int argc, char** argv) {
         sh.got_model = got_m;
         sh.cost = got_m ? coord.ub : 0;
     };
-    if (!coord.has_model && nh > 0) {
+    // Without hard clauses any assignment is feasible, so the opening local search
+    // always has a model. A SAT call that tries to satisfy all soft clauses at once
+    // is still worth it: such formulas are often satisfiable up to a few clauses.
+    const bool soft_only = nh == 0 && non_unit_softs > 0;
+    if ((!coord.has_model && nh > 0) || soft_only) {
         ScopedVerifyCaller vc_init(TelemetryStats::VC_INITSAT);
         double w0 = solver_work_units(dual_solver);
         int init_res = 0;
@@ -4386,6 +4397,12 @@ int main(int argc, char** argv) {
             ? std::clamp(static_cast<int>(first_model_work * 2.0 + 4500.0), 4500, 16000)
             : 2500;
         double cb_wall = exact_track ? 5.00 : 2.50;
+        // Few falsified clauses in a soft-only formula mean few cores. One call that
+        // satisfies all remaining clauses can then close the whole gap, so let it finish.
+        if (soft_only && coord.ub - wcnf.base_cost < static_cast<__uint128_t>(ns_total / 20)) {
+            cb_wall = g_has_global_deadline ? std::max(cb_wall, 0.25 * seconds_to_deadline()) : 15.0;
+            cb_conf = 1000000;
+        }
         uint64_t cores0 = cores_found;
         run_dual_oll_slice(cb_conf, cb_wall);
         coord.trace("oll");
