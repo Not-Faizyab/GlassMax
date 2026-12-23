@@ -7,6 +7,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -817,6 +818,11 @@ struct Coordinator {
         std::_Exit(EXIT_UNKNOWN);
     }
 
+    // Incumbents that were later improved, oldest first. All are feasible.
+    static constexpr size_t kMaxPastModels = 8;
+    bool keep_past_models = false;
+    std::deque<std::vector<int8_t>> past_models;
+
     // Invariant I1: sole authority that verifies on untouched WCNF and lowers ub
     // A model that costs more than the incumbent is rejected on its cost alone,
     // without scanning the hard clauses, when the caller cannot tell the
@@ -890,6 +896,11 @@ struct Coordinator {
                 ++g_telemetry.verify_imp;
                 ++g_telemetry.vcaller[vc_id].imp;
                 ++g_telemetry.accepted[static_cast<unsigned>(g_telemetry.phase)];
+            }
+            // Copy, never move: a stop signal here must still find a best model.
+            if (keep_past_models && has_model) {
+                if (past_models.size() >= kMaxPastModels) past_models.pop_front();
+                past_models.push_back(best_model);
             }
             ub = cost;
             best_model = std::forward<Vec>(m);
@@ -1306,6 +1317,7 @@ int main(int argc, char** argv) {
     bool w_snapshot_deadline = false;
     bool w_init_r0_wall = false;
     bool simplify_first = false;
+    bool stall_guides = false;
     uint64_t replay_sprint = 0;
     bool force_native_prop = false;
     bool force_dual_split = false;
@@ -1385,6 +1397,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--w-snapshot-deadline") == 0) w_snapshot_deadline = true;
         else if (std::strcmp(argv[i], "--w-init-r0-wall") == 0) w_init_r0_wall = true;
         else if (std::strcmp(argv[i], "--simplify") == 0) simplify_first = true;
+        else if (std::strcmp(argv[i], "--stall-guides") == 0) stall_guides = true;
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
             return 1;
@@ -1515,6 +1528,7 @@ int main(int argc, char** argv) {
     if (w_gcd == 0) w_gcd = 1;
 
     Coordinator coord(wcnf, w_gcd);
+    coord.keep_past_models = true;
     coord.arm_on_first_model = (original_unit || (w_snapshot_deadline && original_weighted)) &&
                                wcnf.num_hard() && ns_total;
     if (g_telemetry.enabled) {
@@ -1770,7 +1784,47 @@ int main(int argc, char** argv) {
         double w0 = solver_work_units(dual_solver);
         int init_res = 0;
 
-        if (init_obj.size() <= 50000) {
+        // The better default phase varies by formula, and a poor one can cost
+        // seconds. Unweighted runs take turns with growing time slices: both
+        // defaults with optimistic objective phases, and in the short round
+        // also without them. Learned clauses carry over between turns. Long
+        // inprocessing passes wait until there is a model.
+        if (all_init_unit) {
+            struct Turn { double sec; bool other_default; bool optimistic; };
+            static constexpr Turn kTurns[] = {
+                {0.35, false, true}, {0.35, true, false}, {0.35, false, false},
+                {1.00, false, true}, {1.00, true, true}, {2.50, false, true}, {2.50, true, true}};
+            std::vector<int> obj_lits;
+            obj_lits.reserve(init_obj.size());
+            for (const auto& [w, b] : init_obj) obj_lits.push_back(b);
+            const int own_default = use_neg_default_phase ? 0 : 1;
+            CaDiCaL::GlassBox::set_inprobing(dual_solver, false);
+            for (const Turn& turn : kTurns) {
+                if (init_res != 0 || should_stop()) break;
+                const int phase = turn.other_default ? 1 - own_default : own_default;
+                const bool force = turn.optimistic && init_obj.size() <= 50000;
+                CaDiCaL::GlassBox::set_phase_option(dual_solver, phase);
+                CaDiCaL::GlassBox::reset_saved_phases(dual_solver, phase);
+                if (turn.optimistic) CaDiCaL::GlassBox::set_saved_objective_phases(dual_solver, obj_lits);
+                if (force) for (int b : obj_lits) dual_solver.phase(-b);
+                WallClockTerminator term(turn.sec);
+                const auto st0 = std::chrono::steady_clock::now();
+                const uint64_t c0 = CaDiCaL::GlassBox::conflicts(dual_solver);
+                const uint64_t p0 = CaDiCaL::GlassBox::propagations(dual_solver);
+                bool got_m = false;
+                {
+                    ScopedTerminator guard(dual_solver, &term);
+                    init_res = dual_solver.solve();
+                    if (init_res == 10) got_m = coord.try_model(extract_model_from(dual_solver));
+                }
+                record_init_shot(turn.optimistic ? "turn_optimistic" : "turn_plain", phase, init_res, c0, p0, st0, got_m);
+                if (force) for (int b : obj_lits) dual_solver.unphase(b);
+            }
+            CaDiCaL::GlassBox::set_inprobing(dual_solver, true);
+            CaDiCaL::GlassBox::set_phase_option(dual_solver, own_default);
+        }
+
+        if (init_res == 0 && !all_init_unit && init_obj.size() <= 50000) {
             for (const auto& [w, b] : init_obj) dual_solver.phase(-b);
             WallClockTerminator term(2.00);
             dual_solver.connect_terminator(&term);
@@ -1789,7 +1843,7 @@ int main(int argc, char** argv) {
             for (const auto& [w, b] : init_obj) dual_solver.unphase(b);
         }
 
-        if (init_res == 0) {
+        if (init_res == 0 && !all_init_unit) {
             std::vector<int> obj_lits; obj_lits.reserve(std::min<size_t>(50000, init_obj.size()));
             for (size_t i = 0; i < std::min<size_t>(50000, init_obj.size()); ++i) obj_lits.push_back(init_obj[i].second);
             CaDiCaL::GlassBox::set_saved_objective_phases(dual_solver, obj_lits);
@@ -1805,7 +1859,7 @@ int main(int argc, char** argv) {
             record_init_shot("1B_saved", use_neg_default_phase ? 0 : 1, init_res, c0, p0, st0, false);
         }
 
-        if (init_res == 0 && use_neg_default_phase) {
+        if (init_res == 0 && !all_init_unit && use_neg_default_phase) {
             CaDiCaL::GlassBox::set_phase_option(dual_solver, 1);
             WallClockTerminator term(2.00);
             dual_solver.connect_terminator(&term);
@@ -2164,7 +2218,7 @@ int main(int argc, char** argv) {
             }
             for (int u : shared_u_units) nuwls.import_fixed_lit(u);
             uint64_t sprint_flips = (size_scale > 4.0) ? 2500000ULL : 10000000ULL;
-            double sprint_wall = (size_scale > 4.0) ? 2.20 : 4.50;
+            double sprint_wall = (size_scale > 4.0) ? (all_init_unit ? 6.00 : 2.20) : 4.50;
             const auto t_sprint = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
             const __uint128_t before_sprint = coord.ub;
             glassmax_v3::NuWLSEngine::InitialSearchStats initial_stats;
@@ -4032,6 +4086,95 @@ int main(int argc, char** argv) {
     for (const auto& [w, b] : init_obj) init_obj_lits_vec.push_back(b);
     int uw_lsu_step = 0;
 
+    // Forcing every phase to the incumbent can pin the search to one basin. Once a
+    // forced chunk stalls, half of the following ones, in both modes, follow an
+    // earlier incumbent instead. The bound still comes from the best solution.
+    int lsu_forced_stalls = 0;
+    __uint128_t lsu_stall_ub = 0;
+    // LAB: solve one region at a time, everything outside it fixed to the incumbent.
+    std::vector<uint64_t> occ_off; std::vector<uint32_t> occ;
+    int region_target[2] = {std::max(64, wcnf.orig_vars / 50), std::max(64, wcnf.orig_vars / 50)};
+    std::mt19937 region_rng(12345);
+    auto region_search = [&](bool connected, double wall, int& n10, int& n20, int& n0) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int nv = wcnf.orig_vars;
+        const size_t mh = wcnf.num_hard();
+        if (occ_off.empty()) {
+            occ_off.assign(static_cast<size_t>(nv) + 2, 0);
+            for (int pass = 0; pass < 2; ++pass) {
+                for (size_t c = 0; c < mh; ++c) {
+                    const uint64_t b = wcnf.hard_offsets[c], e = wcnf.hard_offsets[c + 1];
+                    if (e - b > 32 || e - b < 2) continue;
+                    for (uint64_t i = b; i < e; ++i) {
+                        const size_t v = static_cast<size_t>(std::abs(wcnf.hard_lits[i]));
+                        if (pass == 0) ++occ_off[v + 1]; else occ[occ_off[v]++] = static_cast<uint32_t>(c);
+                    }
+                }
+                if (pass == 0) { for (size_t v = 1; v < occ_off.size(); ++v) occ_off[v] += occ_off[v - 1]; occ.resize(occ_off.back()); }
+                else { for (size_t v = occ_off.size() - 1; v > 0; --v) occ_off[v] = occ_off[v - 1]; occ_off[0] = 0; }
+            }
+        }
+        std::vector<int> fals;
+        for (const auto& [w, b] : init_obj) if (!lit_satisfied_in_model(b, coord.best_model)) fals.push_back(b);
+        if (fals.empty()) return;
+        std::vector<uint8_t> is_free(static_cast<size_t>(nv) + 1, 0);
+        std::vector<int> q;
+        int& target = region_target[connected];
+        while (!should_stop() && elapsed_sec(t0) < wall) {
+            for (int v : q) is_free[v] = 0;
+            q.clear();
+            auto mark = [&](int v) { if (v > 0 && v <= nv && !is_free[v] && !dual_solver.fixed(v)) { is_free[v] = 1; q.push_back(v); } };
+            const int seeds = connected ? 1 + static_cast<int>(region_rng() % 2) : 1 + static_cast<int>(region_rng() % 12);
+            for (int k = 0; k < seeds; ++k) {
+                const int b = fals[region_rng() % fals.size()];
+                if (std::abs(b) <= nv) mark(std::abs(b));
+                else {
+                    const size_t j = static_cast<size_t>(std::abs(b) - nv - 1);
+                    if (j < reif_soft_idx.size()) for (uint64_t i = wcnf.soft_offsets[reif_soft_idx[j]]; i < wcnf.soft_offsets[reif_soft_idx[j] + 1]; ++i) mark(std::abs(wcnf.soft_lits[i]));
+                }
+            }
+            if (connected) {
+                for (size_t h = 0; h < q.size() && static_cast<int>(q.size()) < target; ++h) {
+                    const size_t v = static_cast<size_t>(q[h]);
+                    const uint64_t deg = occ_off[v + 1] - occ_off[v];
+                    const uint64_t take = std::min<uint64_t>(deg, 24);
+                    for (uint64_t k = 0; k < take && static_cast<int>(q.size()) < target; ++k) {
+                        const uint32_t c = occ[occ_off[v] + (deg <= 24 ? k : region_rng() % deg)];
+                        for (uint64_t i = wcnf.hard_offsets[c]; i < wcnf.hard_offsets[c + 1]; ++i) mark(std::abs(wcnf.hard_lits[i]));
+                    }
+                }
+            } else {
+                for (int tries = 0; static_cast<int>(q.size()) < target && tries < 3 * target; ++tries) mark(1 + static_cast<int>(region_rng() % static_cast<uint32_t>(nv)));
+            }
+            CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, coord.best_model, nv);
+            CaDiCaL::GlassBox::set_saved_objective_phases(dual_solver, init_obj_lits_vec);
+            for (int v = 1; v <= nv; ++v) if (!is_free[v] && !dual_solver.fixed(v)) dual_solver.assume(coord.best_model[v] ? v : -v);
+            if (!warm_tot_level0_committed) { uint64_t K = 0; if (compute_warm_K(K)) dual_solver.assume(warm_tot.at_most_lit(K)); }
+            WallClockTerminator term(std::max(0.02, wall - elapsed_sec(t0)));
+            int r = 0;
+            { ScopedTerminator guard(dual_solver, &term); dual_solver.limit("conflicts", 1500); r = dual_solver.solve(); dual_solver.limit("conflicts", -1); }
+            ++sat_calls;
+            if (r == 10) { ++n10; auto m = extract_model_from(dual_solver); if (coord.try_model(std::move(m))) return; }
+            else if (r == 20) { ++n20; target = std::min(nv / 2 + 64, static_cast<int>(target * 1.3) + 8); }
+            else { ++n0; target = std::max(32, static_cast<int>(target * 0.7)); }
+        }
+    };
+
+    // LAB: after a stall, draw the next move at random and log what happened.
+    std::mt19937 coin_rng(std::getenv("LAB_COIN") ? std::atoi(std::getenv("LAB_COIN")) : 0);
+    int coin_opt = -1, coin_back = 0, coin_stalls = 0; __uint128_t coin_ub = 0;
+    auto lsu_phase_model = [&]() -> const std::vector<int8_t>& {
+        return coord.best_model;
+        if (lsu_stall_ub != coord.ub) {
+            lsu_stall_ub = coord.ub;
+            lsu_forced_stalls = 0;
+        }
+        const int turn = lsu_forced_stalls % 4;
+        if (coord.past_models.empty() || turn == 0 || turn == 3) return coord.best_model;
+        const size_t back = static_cast<size_t>(lsu_forced_stalls / 4 * 2 + turn - 1) % coord.past_models.size();
+        return coord.past_models[coord.past_models.size() - 1 - back];
+    };
+
     glassmax_v3::TorcController torc_ctrl;
     torc_ctrl.init(dual_solver, init_obj_lits_vec);
 
@@ -4063,13 +4206,42 @@ int main(int argc, char** argv) {
 
             auto& stats = g_telemetry.lsu;
             const bool measure = stats.epoch != 0;
+            if (coin_ub != coord.ub) { coin_ub = coord.ub; coin_stalls = 0; }
+            coin_opt = -1;
+            if (coin_stalls > 0) {
+                coin_opt = static_cast<int>(coin_rng() % 3);  // 0,1 incumbent stable/focused  2 connected region
+                uw_lsu_step = coin_opt % 2;
+                if (coin_opt >= 2) {
+                    CaDiCaL::GlassBox::clear_forced_phases(dual_solver);
+                    CaDiCaL::GlassBox::set_stabilize_only(dual_solver, false);
+                    const __uint128_t before = coord.ub;
+                    const auto t_r = std::chrono::steady_clock::now();
+                    const uint64_t c_r = CaDiCaL::GlassBox::conflicts(dual_solver);
+                    int n10 = 0, n20 = 0, n0 = 0;
+                    region_search(coin_opt == 2, std::min(4.0, rem), n10, n20, n0);
+                    const bool won = coord.ub < before;
+                    std::fprintf(stderr, "coin t=%.2f opt=%d back=0 stalls=%d mode=9 ub=%llu r=%d confs=%llu dt=%.3f sat=%d unsat=%d unk=%d free=%d\n", elapsed_sec(t_start), coin_opt,
+                                 coin_stalls, static_cast<unsigned long long>(before), won ? 10 : 0,
+                                 static_cast<unsigned long long>(CaDiCaL::GlassBox::conflicts(dual_solver) - c_r), elapsed_sec(t_r), n10, n20, n0, region_target[coin_opt == 2]);
+                    if (won) {
+                        sync_warm_tot_bound();
+                        if (nuwls.eligible() && !coord.optimal_by_bounds() && !should_stop()) { local_search(80000ULL, 0.40, true); sync_warm_tot_bound(); }
+                        uw_lsu_step = 0;
+                    } else ++coin_stalls;
+                    CaDiCaL::GlassBox::set_saved_model_phases(dual_solver, coord.best_model, wcnf.orig_vars);
+                    continue;
+                }
+            }
             const int mode = uw_lsu_step % 3;
             const bool use_torc = (mode != 2);
             CaDiCaL::GlassBox::set_stabilize_only(dual_solver, mode == 0);
             std::unique_ptr<glassmax_v3::ScopedForcedPhases> forced_guard;
+            bool guided = false;
             if (use_torc) {
                 torc_ctrl.on_new_incumbent(dual_solver, coord.ub, wcnf.orig_vars, init_obj, coord.best_model, lit_sat_cb);
-                forced_guard = std::make_unique<glassmax_v3::ScopedForcedPhases>(dual_solver, init_obj_lits_vec, coord.best_model, wcnf.orig_vars);
+                const auto& guide = lsu_phase_model();
+                guided = &guide != &coord.best_model;
+                forced_guard = std::make_unique<glassmax_v3::ScopedForcedPhases>(dual_solver, init_obj_lits_vec, guide, wcnf.orig_vars);
             } else {
                 CaDiCaL::GlassBox::clear_forced_phases(dual_solver);
             }
@@ -4093,6 +4265,9 @@ int main(int argc, char** argv) {
                 r = dual_solver.solve();
                 if (measure) stats.solve += elapsed_sec(t_c);
                 chunk_confs = CaDiCaL::GlassBox::conflicts(dual_solver) - c0;
+                std::fprintf(stderr, "coin t=%.2f opt=%d back=%d stalls=%d mode=%d ub=%llu r=%d confs=%llu dt=%.3f\n", elapsed_sec(t_start), coin_opt, coin_back,
+                             coin_stalls, mode, static_cast<unsigned long long>(coord.ub), r, static_cast<unsigned long long>(chunk_confs), elapsed_sec(t_c));
+                if (r == 0) ++coin_stalls;
                 dual_solver.limit("conflicts", -1);
                 ++sat_calls;
                 if (measure) {
@@ -4111,8 +4286,8 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "c uw_chunk epoch=%d mode=%d stable_after=%d committed=%d props=%llu\n",
                         stats.epoch, mode, CaDiCaL::GlassBox::is_stable(dual_solver), warm_tot_level0_committed,
                         static_cast<unsigned long long>(CaDiCaL::GlassBox::propagations(dual_solver) - p0));
-                    std::fprintf(stderr, "  [t=%.3f] warm_lsu torc=%d K=%llu r=%d dc=%llu dt=%.3fs\n",
-                                 elapsed_sec(t_start), use_torc ? 1 : 0, static_cast<unsigned long long>(K),
+                    std::fprintf(stderr, "  [t=%.3f] warm_lsu torc=%d guided=%d K=%llu r=%d dc=%llu dt=%.3fs\n",
+                                 elapsed_sec(t_start), use_torc ? 1 : 0, guided ? 1 : 0, static_cast<unsigned long long>(K),
                                  r, static_cast<unsigned long long>(chunk_confs),
                                  elapsed_sec(t_c));
                 }
@@ -4149,7 +4324,10 @@ int main(int argc, char** argv) {
                 CaDiCaL::GlassBox::clear_forced_phases(dual_solver);
                 return true;  // UNSAT under exact (res_sum <= K) -> PROVEN OPTIMUM!
             } else {
-                if (chunk_confs >= 8000ULL) uw_lsu_step = (mode + 1) % 3;  // Advance mode only after real conflict stall
+                if (chunk_confs >= 8000ULL) {
+                    uw_lsu_step = (mode + 1) % 3;  // Advance mode only after real conflict stall
+                    lsu_forced_stalls += use_torc;
+                }
                 int used_now = static_cast<int>(CaDiCaL::GlassBox::conflicts(dual_solver) - conf_start);
                 if (used_now >= conf_budget_total || elapsed_sec(t_wl) + 0.05 >= safety_wall || should_stop()) {
                     break;

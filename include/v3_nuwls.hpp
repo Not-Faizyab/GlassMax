@@ -18,7 +18,8 @@ namespace glassmax_v3 {
 //   - Hard-priority decimation init (with clean fallback to incumbent model)
 //   - Exact linear mean-normalized soft weights (s_real_w / avg_sw), no distortion
 //   - Partial MaxSAT O(1) uniform soft scaling (s_mult * base_s_score):
-//       h_w[hard] = 1.0, s_mult = 0.0 (weighted) / 1.0 (unweighted)
+//       h_w[hard] = 1.0, s_mult = 0.0, so search restores feasibility first and
+//       soft pressure grows only at feasible local optima
 //       On local optima: unsat_h += h_inc, and when unsat_h.empty(),
 //       s_mult = soft_inc_ratio * (s_mult + 1.0) preserving exact obj ratios
 //   - Goodvar = {v : unit_fixed[v] == 0 && tot_score(v) > 0} + BMS (k=11 W / 48 UW)
@@ -386,7 +387,7 @@ struct NuWLSEngine {
         h_xor.assign(nh, 0);
         s_xor.assign(ns, 0);
         h_w.assign(nh, 1.0);
-        s_mult = (nh > 0 && is_weighted) ? 0.0 : 1.0;
+        s_mult = (nh > 0) ? 0.0 : 1.0;
         if (nh == 0) {
             s_w_np.assign(ns, 1.0);
             max_s_w_np = 1.0;
@@ -806,7 +807,7 @@ struct NuWLSEngine {
             if (unit_fixed[v] != 0) val[v] = (unit_fixed[v] > 0) ? 1 : 0;
         if (s_mult > 50.0) {
             std::fill(h_w.begin(), h_w.end(), 1.0);
-            s_mult = (nh > 0 && is_weighted) ? 0.0 : 1.0;
+            s_mult = (nh > 0) ? 0.0 : 1.0;
         }
         rebuild_eval_keeping_weights();
         if (local_times > 0) bandit_discontinuity = true;
@@ -983,7 +984,7 @@ struct NuWLSEngine {
             const double restart_started = diag ? elapsed_s() : 0.0;
             did_decim_diversify = true;
             std::fill(h_w.begin(), h_w.end(), 1.0);
-            s_mult = is_weighted ? 0.0 : 1.0;
+            s_mult = 0.0;
             std::vector<uint8_t> keep_mask;
             if (elite_pool.size() >= 2U) {
                 keep_mask.assign(static_cast<size_t>(n) + 1ULL, 0U);
@@ -1137,7 +1138,11 @@ struct NuWLSEngine {
                         h_boost = 1.0;
                     }
                 }
-                if (futility_sec > 0.0 && best_in_call >= entry_ub && dt_now >= futility_sec) {
+                // A huge formula makes few moves per second. Give unweighted search
+                // two moves per variable, within limits, before calling it futile.
+                const bool explored = is_weighted || total_flips - flips_start >= 2ULL * static_cast<uint64_t>(n) ||
+                                      dt_now >= 4.0 * futility_sec;
+                if (futility_sec > 0.0 && best_in_call >= entry_ub && dt_now >= futility_sec && explored) {
                     exit_reason = "futile";
                     if (diag) ++diag->futile;
                     break;
