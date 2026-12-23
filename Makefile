@@ -9,7 +9,7 @@ TESTS := test_frontier2 test_glassbox_invariants test_encodings_invariants \
 TEST_BINS := $(addprefix build/,$(TESTS))
 DEPFLAGS = -MMD -MP -MF build/$(@F).d
 
-.PHONY: all debug test-frontier2 test-invariants test-regressions test-regressions-permitted test-simplify test-submission clean
+.PHONY: all debug test-frontier2 test-invariants test-regressions test-regressions-permitted test-simplify test-soft-only test-core-proofs test-submission clean
 
 all: glassmax
 
@@ -48,6 +48,14 @@ test-regressions-permitted: glassmax glassmax_dbg
 test-simplify: glassmax glassmax_dbg
 	python3 -u fuzz/test_simplify.py ./glassmax 120
 	python3 -u fuzz/test_simplify.py ./glassmax_dbg 60
+
+test-soft-only: glassmax glassmax_dbg
+	python3 -u fuzz/test_soft_only.py ./glassmax 24
+	python3 -u fuzz/test_soft_only.py ./glassmax_dbg 6
+
+test-core-proofs: glassmax glassmax_dbg
+	python3 -u fuzz/test_core_proofs.py ./glassmax 24
+	python3 -u fuzz/test_core_proofs.py ./glassmax_dbg 6
 
 test-submission: glassmax glassmax_dbg
 	python3 -u fuzz/test_submission.py ./glassmax --static

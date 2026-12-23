@@ -28,6 +28,7 @@
 #include "v3_weighted.hpp"
 #include "v3_prep.hpp"
 #include "v3_nuwls.hpp"
+#include "v3_cliques.hpp"
 #include "v3_oll_prop.hpp"
 #include "wcnf.hpp"
 
@@ -1602,8 +1603,10 @@ int main(int argc, char** argv) {
     coord.dual = &dual_solver;
     if (use_neg_default_phase) dual_solver.set("phase", 0);
     dual_solver.set("terminateint", 1);
-    // Keep the shared part of the assumptions assigned between similar SAT calls.
-    if (reuse_trail) dual_solver.set("ilb", 1);
+    // Without hard clauses every query assumes almost all soft clauses. Keep the shared
+    // part of the assumptions assigned between calls instead of redoing it each time.
+    const bool soft_only = wcnf.num_hard() == 0 && non_unit_softs > 0;
+    if (soft_only || reuse_trail) dual_solver.set("ilb", 1);
     CaDiCaL::GlassBox::configure_maxsat(dual_solver, false);
     g_active_solver.store(&dual_solver, std::memory_order_relaxed);
     struct ActiveSolverGuard {
@@ -1775,7 +1778,6 @@ int main(int argc, char** argv) {
     // Without hard clauses any assignment is feasible, so the opening local search
     // always has a model. A SAT call that tries to satisfy all soft clauses at once
     // is still worth it: such formulas are often satisfiable up to a few clauses.
-    const bool soft_only = nh == 0 && non_unit_softs > 0;
     if ((!coord.has_model && nh > 0) || soft_only) {
         ScopedVerifyCaller vc_init(TelemetryStats::VC_INITSAT);
         double w0 = solver_work_units(dual_solver);
@@ -2877,6 +2879,8 @@ int main(int argc, char** argv) {
 
     // 5. Pre-OLL Purely U-Valid Probing: Free Units + AtMost1 Mutexes + Conflict Clique Lifting (I2/I7)
     std::unordered_map<int, std::unordered_set<int>> mutex_adj;
+    // Soft clauses too heavy to be violated act as hard clauses in the probing below.
+    if (exact_track) harden_above_gap();
     if (!force_lsu && !force_native_prop && !active_w.empty() && !coord.optimal_by_bounds()) {
         auto t_probe = std::chrono::steady_clock::now();
         std::vector<int> probe_lits;
@@ -2888,13 +2892,18 @@ int main(int argc, char** argv) {
         });
 
         size_t max_up_probes = (size_scale > 3.0) ? 450 : 2200;
+        double max_up_seconds = 0.16;
+        if (exact_track) {
+            max_up_probes = 8000;
+            max_up_seconds = 2.0;
+        }
         if (probe_lits.size() > max_up_probes) probe_lits.resize(max_up_probes);
 
         std::unordered_map<int, std::unordered_set<int>> conflict_adj;
         std::vector<int> imp;
 
         for (int b : probe_lits) {
-            if (should_stop() || elapsed_sec(t_probe) > 0.16) break;
+            if (should_stop() || elapsed_sec(t_probe) > max_up_seconds) break;
             auto it = active_w.find(b);
             if (it == active_w.end()) continue;
 
@@ -2911,7 +2920,7 @@ int main(int argc, char** argv) {
                 ++forced_units;
                 continue;
             }
-            if (use_amo && size_scale <= 3.0) {
+            if (use_amo && (size_scale <= 3.0 || exact_track)) {
                 imp.clear();
                 dual_solver.implied(imp);
                 for (int lit : imp) {
@@ -2942,7 +2951,7 @@ int main(int argc, char** argv) {
                 ++forced_units;
                 continue;
             }
-            if (use_amo && size_scale <= 3.0) {
+            if (use_amo && (size_scale <= 3.0 || exact_track)) {
                 imp.clear();
                 dual_solver.implied(imp);
                 for (int other : imp) {
@@ -2969,17 +2978,45 @@ int main(int argc, char** argv) {
                 return (wa != wb) ? (wa > wb) : (a < b);
             });
 
-            for (int seed : cands) {
-                if (!active_w.count(seed) || coord.optimal_by_bounds()) continue;
-                std::vector<int> clique;
-                clique.push_back(seed);
-                for (int nb : conflict_adj[seed]) {
-                    if (!active_w.count(nb)) continue;
-                    bool fits = true;
-                    for (int m : clique) {
-                        if (conflict_adj[nb].find(m) == conflict_adj[nb].end()) { fits = false; break; }
+            // The exact track searches for a good clique cover first and then takes
+            // its cliques in order. Otherwise each seed grows one greedy clique.
+            std::vector<std::vector<int>> planned;
+            if (exact_track) {
+                std::vector<glassmax_v3::CliqueCover::Weight> weights;
+                std::unordered_map<int, int> index;
+                std::sort(cands.begin(), cands.end());
+                for (int b : cands) { index[b] = static_cast<int>(weights.size()); weights.push_back(active_w[b]); }
+                glassmax_v3::CliqueCover cover(std::move(weights));
+                for (int b : cands) {
+                    for (int nb : conflict_adj[b]) {
+                        auto it = index.find(nb);
+                        if (it != index.end()) cover.add_edge(index[b], it->second);
                     }
-                    if (fits) clique.push_back(nb);
+                }
+                const __uint128_t gap = coord.has_model ? coord.oll_gap_scaled_128() : std::numeric_limits<__uint128_t>::max();
+                for (const auto& c : cover.solve(1.0, gap, 12345, [&]() { return should_stop(); })) {
+                    planned.emplace_back();
+                    for (int v : c.members) planned.back().push_back(cands[static_cast<size_t>(v)]);
+                }
+                cands.assign(planned.size(), 0);
+            }
+            for (size_t ci = 0; ci < cands.size(); ++ci) {
+                if (coord.optimal_by_bounds()) break;
+                std::vector<int> clique;
+                if (exact_track) {
+                    for (int b : planned[ci]) if (active_w.count(b)) clique.push_back(b);
+                } else {
+                    const int seed = cands[ci];
+                    if (!active_w.count(seed)) continue;
+                    clique.push_back(seed);
+                    for (int nb : conflict_adj[seed]) {
+                        if (!active_w.count(nb)) continue;
+                        bool fits = true;
+                        for (int m : clique) {
+                            if (conflict_adj[nb].find(m) == conflict_adj[nb].end()) { fits = false; break; }
+                        }
+                        if (fits) clique.push_back(nb);
+                    }
                 }
                 if (clique.size() < 2) continue;
 
@@ -3039,10 +3076,30 @@ int main(int argc, char** argv) {
 
     // 6. Shuffled Trimming + Single-Pass Deletion Minimization (Fable Section 4!)
     std::mt19937 trim_rng(20270801U);
+    double minimize_seconds = 0.0, core_seconds = 0.0;
     auto minimize_core = [&](std::vector<int>& core, uint64_t core_confs) {
         if (!use_min || core.size() <= 1 || should_stop()) return;
         SignalTerminator min_term;
         ScopedTerminator min_guard(dual_solver, &min_term);
+        const auto min_start = std::chrono::steady_clock::now();
+        struct Charge {
+            double& total;
+            std::chrono::steady_clock::time_point since;
+            ~Charge() { total += elapsed_sec(since); }
+        } charge{minimize_seconds, min_start};
+        auto limited_solve = [&](int confs) {
+            dual_solver.limit("conflicts", confs);
+            const int res = dual_solver.solve();
+            dual_solver.limit("conflicts", -1);
+            return res;
+        };
+        // A literal that cannot be dropped shows up as a satisfiable query. On a large
+        // formula its full assignment costs far more than finding the core did, so the
+        // exact track shrinks with a share of the time that core extraction takes.
+        constexpr double min_share = 0.5;
+        auto over_budget = [&]() {
+            return exact_track && minimize_seconds + elapsed_sec(min_start) > 0.5 + min_share * core_seconds;
+        };
         
         int trim_budget = std::clamp(static_cast<int>(core_confs / 4 + 35), 40, 180);
         for (int tr = 0; tr < 4 && core.size() > 1 && !should_stop(); ++tr) {
@@ -3050,9 +3107,7 @@ int main(int argc, char** argv) {
             else std::shuffle(core.begin(), core.end(), trim_rng);
 
             for (int b : core) dual_solver.assume(-b);
-            dual_solver.limit("conflicts", trim_budget);
-            int tres = dual_solver.solve();
-            dual_solver.limit("conflicts", -1);
+            int tres = limited_solve(trim_budget);
             if (tres == 20) {
                 std::vector<int> shrunk; shrunk.reserve(core.size());
                 for (int b : core) if (dual_solver.failed(-b)) shrunk.push_back(b);
@@ -3062,6 +3117,24 @@ int main(int argc, char** argv) {
                 if (!improved && tr >= 1) break;
             } else {
                 break;
+            }
+        }
+
+        // Drop what unit propagation alone proves unnecessary. This never builds a full
+        // assignment, so it stays cheap on large formulas and for large cores.
+        if (exact_track && core.size() > 2) {
+            std::sort(core.begin(), core.end(), [&](int a, int b) {
+                auto ia = active_w.find(a), ib = active_w.find(b);
+                const __uint128_t wa = ia == active_w.end() ? 0 : ia->second, wb = ib == active_w.end() ? 0 : ib->second;
+                return (wa != wb) ? (wa < wb) : (a < b);
+            });
+            size_t tries = std::min<size_t>(core.size(), 200000 / core.size() + 1);
+            for (size_t i = 0; i < core.size() && core.size() > 2 && tries > 0 && !should_stop(); --tries) {
+                for (size_t j = 0; j < core.size(); ++j) if (j != i) dual_solver.assume(-core[j]);
+                const bool conflict = dual_solver.propagate() == 20;
+                if (conflict) core.erase(core.begin() + static_cast<std::ptrdiff_t>(i));
+                else ++i;
+                dual_solver.reset_assumptions();
             }
         }
 
@@ -3080,14 +3153,12 @@ int main(int argc, char** argv) {
         if (core.size() > 20) {
             size_t chunk = std::max<size_t>(4, core.size() / 8);
             size_t pos = 0;
-            while (pos < core.size() && core.size() > 12 && !should_stop()) {
+            while (pos < core.size() && core.size() > 12 && !should_stop() && !over_budget()) {
                 size_t end = std::min(core.size(), pos + chunk);
                 for (size_t j = 0; j < core.size(); ++j) {
                     if (j < pos || j >= end) dual_solver.assume(-core[j]);
                 }
-                dual_solver.limit("conflicts", conf_budget);
-                int mres = dual_solver.solve();
-                dual_solver.limit("conflicts", -1);
+                int mres = limited_solve(conf_budget);
                 if (mres == 20) {
                     std::vector<int> shrunk; shrunk.reserve(core.size() - (end - pos));
                     for (size_t j = 0; j < core.size(); ++j) {
@@ -3105,14 +3176,12 @@ int main(int argc, char** argv) {
         std::unordered_set<int> essential;
         int attempts = 0;
         size_t i = 0;
-        while (i < core.size() && core.size() > 2 && attempts < 24 && !should_stop()) {
+        while (i < core.size() && core.size() > 2 && attempts < 24 && !should_stop() && !over_budget()) {
             int cand = core[i];
             if (essential.count(cand)) { ++i; continue; }
             ++attempts;
             for (size_t j = 0; j < core.size(); ++j) if (j != i) dual_solver.assume(-core[j]);
-            dual_solver.limit("conflicts", conf_budget);
-            int mres = dual_solver.solve();
-            dual_solver.limit("conflicts", -1);
+            int mres = limited_solve(conf_budget);
             if (mres == 20) {
                 std::vector<int> shrunk; shrunk.reserve(core.size() - 1);
                 for (size_t j = 0; j < core.size(); ++j) {
@@ -3369,6 +3438,7 @@ int main(int argc, char** argv) {
                 }
 
                 uint64_t core_confs = CaDiCaL::GlassBox::conflicts(dual_solver) - call_c0;
+                core_seconds += elapsed_sec(t_start) - t_call;
 
                 if (trace) {
                     std::fprintf(stderr, "[t=%.3f] call=%llu dt=%.3fs conf=%llu res=%d assump=%zu lb=%s ub=%s active=%zu tots=%zu strat=%s\n",
@@ -3427,6 +3497,8 @@ int main(int argc, char** argv) {
                     }
 
                     minimize_core(core, core_confs);
+                    // Shrinking the core can prove some of its literals false. They add nothing to it.
+                    std::erase_if(core, [&](int b) { return hardened_lits.count(b) || dual_solver.fixed(b) == -1; });
                     if (core.empty()) {
                         if (coord.has_model) {
                             coord.claim_optimum("oll_b_unsat", true, format_stats("oll_b_unsat").c_str());
@@ -3561,8 +3633,9 @@ int main(int argc, char** argv) {
                             while (bound <= tots[new_tid].size()) {
                                 int out_k = checked_tot_output(tots[new_tid], dual_solver, dual_next_var, bound);
                                 if (!use_exhaust) {
-                                    if (!hardened_lits.count(out_k) && !primal_fixed_obj.count(out_k) &&
-                                        dual_solver.fixed(out_k) != -1 &&
+                                    if (hardened_lits.count(out_k) || dual_solver.fixed(out_k) == -1) {
+                                        tot_res_added = true;  // Never costs anything: nothing to track.
+                                    } else if (!primal_fixed_obj.count(out_k) &&
                                         tot_owner.find(out_k) == tot_owner.end() &&
                                         active_w.find(out_k) == active_w.end()) {
                                         active_w[out_k] += w_min;
@@ -3600,8 +3673,9 @@ int main(int argc, char** argv) {
                                             sync_primal_bound();
                                         }
                                     }
-                                    if (!hardened_lits.count(out_k) && !primal_fixed_obj.count(out_k) &&
-                                        dual_solver.fixed(out_k) != -1 &&
+                                    if (hardened_lits.count(out_k) || dual_solver.fixed(out_k) == -1) {
+                                        tot_res_added = true;  // Never costs anything: nothing to track.
+                                    } else if (!primal_fixed_obj.count(out_k) &&
                                         tot_owner.find(out_k) == tot_owner.end() &&
                                         active_w.find(out_k) == active_w.end()) {
                                         active_w[out_k] += w_min;
@@ -5008,6 +5082,8 @@ int main(int argc, char** argv) {
     int arm_pulls[NUM_ARMS] = {0, 0, 0, 0, 0};
     double arm_work_scale[NUM_ARMS] = {1.0, 1.0, 1.0, 1.0, 1.0};
 
+    double arm_seconds[NUM_ARMS] = {0.0, 0.0, 0.0, 0.0, 0.0};
+
     bool warm_tot_refused = false;
     int epoch = 0;
     while (!coord.optimal_by_bounds()) {
@@ -5031,7 +5107,23 @@ int main(int argc, char** argv) {
 
         int chosen = -1;
         double best_score = -1.0;
-        for (int a = 0; a < NUM_ARMS; ++a) {
+        // The exact track is about the proof. Core-guided search and the
+        // upper-bound search get fixed shares of the time, and the steps that only
+        // look for better solutions get the rest. Pick the arm furthest behind.
+        if (exact_track) {
+            static constexpr double kShare[NUM_ARMS] = {0.06, 0.05, 0.04, 0.25, 0.60};
+            double total = 0.0, avail_share = 0.0;
+            for (int a = 0; a < NUM_ARMS; ++a) {
+                if (!avail[a]) continue;
+                total += arm_seconds[a];
+                avail_share += kShare[a];
+            }
+            for (int a = 0; a < NUM_ARMS; ++a) {
+                if (!avail[a]) continue;
+                const double behind = kShare[a] / avail_share * (total + 1.0) - arm_seconds[a];
+                if (chosen < 0 || behind > best_score) { best_score = behind; chosen = a; }
+            }
+        } else for (int a = 0; a < NUM_ARMS; ++a) {
             if (!avail[a]) continue;
             if (arm_pulls[a] == 0) { chosen = a; break; }
             double explore = 0.14 * std::sqrt(std::log(static_cast<double>(epoch + 2)) /
@@ -5046,6 +5138,9 @@ int main(int argc, char** argv) {
         __uint128_t ub_before = coord.ub;
         __uint128_t lb_before = coord.real_lb_128();
         arm_pulls[chosen]++;
+        const auto arm_start = std::chrono::steady_clock::now();
+        if (trace) std::fprintf(stderr, "[t=%.3f] exact loop epoch=%d arm=%d lb=%s ub=%s\n", elapsed_sec(t_start), epoch, chosen,
+                                glassmax::u128_to_str(lb_before).c_str(), glassmax::u128_to_str(ub_before).c_str());
 
         double mult = std::min(32.0, arm_work_scale[chosen]);
         double work_spent = 1.0;
@@ -5127,6 +5222,7 @@ int main(int argc, char** argv) {
         __uint128_t d_ub = (coord.has_model && coord.ub < ub_before) ? (ub_before - coord.ub) : 0;
         __uint128_t d_lb = (coord.real_lb_128() > lb_before) ? (coord.real_lb_128() - lb_before) : 0;
         bool productive = (d_ub > 0 || d_lb > 0);
+        arm_seconds[chosen] += elapsed_sec(arm_start);
 
         double lb_weight = exact_track ? 1.0 : 0.02;
         double frac_closed = (static_cast<double>(d_ub) + lb_weight * static_cast<double>(d_lb)) / static_cast<double>(gap_before);
