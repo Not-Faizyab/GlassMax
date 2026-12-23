@@ -24,6 +24,8 @@ struct GlassBox {
     static void set_phase_option(Solver& s, int phase_val);
     static void set_search_inproc(Solver& s, bool lucky, bool walk, bool elim, bool probe, bool vivify);
     static void disable_heavy_inproc(Solver& s);
+    static void set_inprobing(Solver& s, bool on);
+    static void reset_saved_phases(Solver& s, int phase_val);
     static void set_saved_objective_phases(Solver& s, const std::vector<int>& obj_lits);
     static void bias_objective_variables(Solver& s, const std::vector<int>& obj_lits,
                                          const std::vector<uint64_t>& weights);

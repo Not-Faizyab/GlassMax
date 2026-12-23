@@ -966,4 +966,153 @@ uint64_t run_ums_obv_bs(
     return drops;
 }
 
+// ============================================================================
+// 5. Region search: free one connected region, fix the rest to the incumbent
+//    and ask for a better solution. Each query is small, so SAT can settle it.
+//    Regions grow while they are refuted and shrink when they are too hard.
+//    The caller must already enforce a strictly improving bound.
+// ============================================================================
+class RegionSearch {
+public:
+    int sat = 0, refuted = 0, unknown = 0;
+
+    template <typename CoordT, typename ExtractFn, typename SatLitFn, typename StopFn, typename TermFactory>
+    bool run(CaDiCaL::Solver& solver, const glassmax::WCNF& wcnf, CoordT& coord,
+             const std::vector<int>& obj_lits, const std::vector<size_t>& reif_soft_idx, int bound_lit,
+             uint64_t& sat_calls, uint64_t conf_budget, double safety_wall, ExtractFn&& extract_model,
+             SatLitFn&& lit_sat, StopFn&& stop_fn, TermFactory&& make_term) {
+        sat = refuted = unknown = 0;
+        const int n = wcnf.orig_vars;
+        if (!coord.has_model || n < 1 || static_cast<int>(coord.best_model.size()) <= n) return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!build_index(wcnf, stop_fn)) return false;
+
+        std::vector<int> falsified;
+        for (int b : obj_lits) if (!lit_sat(b, coord.best_model)) falsified.push_back(b);
+        if (falsified.empty()) return false;
+
+        // Beyond half of the formula this is no longer a neighbourhood.
+        const int cap = std::max(kMinRegion, n / 2);
+        target_ = std::clamp(target_ > 0 ? target_ : n / 50, kMinRegion, cap);
+        std::vector<uint8_t> is_free(static_cast<size_t>(n) + 1, 0);
+        std::vector<int> region;
+        const uint64_t c0 = CaDiCaL::GlassBox::conflicts(solver);
+        CaDiCaL::GlassBox::clear_forced_phases(solver);
+        bool improved = false;
+
+        while (!stop_fn()) {
+            const uint64_t used = CaDiCaL::GlassBox::conflicts(solver) - c0;
+            const double rem = safety_wall - elapsed_s(t0);
+            if (used >= conf_budget || rem <= 0.02) break;
+
+            for (int v : region) is_free[static_cast<size_t>(v)] = 0;
+            region.clear();
+            grow(solver, wcnf, reif_soft_idx, falsified, is_free, region);
+
+            CaDiCaL::GlassBox::set_saved_model_phases(solver, coord.best_model, n);
+            CaDiCaL::GlassBox::set_saved_objective_phases(solver, obj_lits);
+            for (int v = 1; v <= n; ++v) {
+                if (!is_free[static_cast<size_t>(v)] && !solver.fixed(v))
+                    solver.assume(coord.best_model[static_cast<size_t>(v)] == 1 ? v : -v);
+            }
+            if (bound_lit) solver.assume(bound_lit);
+            auto term = make_term(rem);
+            solver.connect_terminator(term.get());
+            solver.limit("conflicts", static_cast<int>(std::min<uint64_t>(kQueryConflicts, conf_budget - used)));
+            const int r = solver.solve();
+            solver.limit("conflicts", -1);
+            solver.disconnect_terminator();
+            ++sat_calls;
+
+            if (r == 10) {
+                ++sat;
+                improved = coord.try_model(extract_model(solver));
+                break;
+            }
+            if (r == 20) {
+                ++refuted;
+                if (target_ >= cap) break;  // Nothing larger to try from here.
+                target_ = std::min(cap, target_ + target_ / 3 + 8);
+            } else {
+                ++unknown;
+                target_ = std::max(kMinRegion, target_ - target_ / 3);
+            }
+        }
+        return improved;
+    }
+
+    int target() const { return target_; }
+
+private:
+    static constexpr int kMinRegion = 32;
+    static constexpr uint64_t kQueryConflicts = 1500;
+    static constexpr uint64_t kMaxClause = 32;    // Longer clauses connect nearly everything.
+    static constexpr uint64_t kMaxExpand = 24;    // Clauses followed per variable.
+    bool built_ = false, usable_ = false;
+    int target_ = 0;
+    std::mt19937_64 rng_{0x9E3779B97F4A7C15ULL};
+    std::vector<uint64_t> offset_;
+    std::vector<uint32_t> clause_;
+
+    template <typename StopFn>
+    bool build_index(const glassmax::WCNF& wcnf, StopFn&& stop_fn) {
+        if (built_) return usable_;
+        built_ = true;
+        const size_t m = wcnf.num_hard();
+        const size_t need_mb = (wcnf.hard_lits.size() * sizeof(uint32_t) +
+                                static_cast<size_t>(wcnf.orig_vars) * sizeof(uint64_t)) >> 20;
+        if (m == 0 || m > std::numeric_limits<uint32_t>::max() || !glassmax::rss_budget_ok(need_mb + 16, 900)) return false;
+        const auto linked = [&](size_t c) {
+            const uint64_t len = wcnf.hard_offsets[c + 1] - wcnf.hard_offsets[c];
+            return len >= 2 && len <= kMaxClause;
+        };
+        offset_.assign(static_cast<size_t>(wcnf.orig_vars) + 2, 0);
+        for (size_t c = 0; c < m; ++c) {
+            if ((c & 65535U) == 0 && stop_fn()) return false;
+            if (!linked(c)) continue;
+            for (uint64_t i = wcnf.hard_offsets[c]; i < wcnf.hard_offsets[c + 1]; ++i)
+                ++offset_[static_cast<size_t>(std::abs(wcnf.hard_lits[i])) + 1];
+        }
+        for (size_t v = 1; v < offset_.size(); ++v) offset_[v] += offset_[v - 1];
+        clause_.resize(offset_.back());
+        std::vector<uint64_t> next(offset_.begin(), offset_.end() - 1);
+        for (size_t c = 0; c < m; ++c) {
+            if ((c & 65535U) == 0 && stop_fn()) return false;
+            if (!linked(c)) continue;
+            for (uint64_t i = wcnf.hard_offsets[c]; i < wcnf.hard_offsets[c + 1]; ++i)
+                clause_[next[static_cast<size_t>(std::abs(wcnf.hard_lits[i]))]++] = static_cast<uint32_t>(c);
+        }
+        usable_ = true;
+        return true;
+    }
+
+    void grow(CaDiCaL::Solver& solver, const glassmax::WCNF& wcnf, const std::vector<size_t>& reif_soft_idx,
+              const std::vector<int>& falsified, std::vector<uint8_t>& is_free, std::vector<int>& region) {
+        const int n = wcnf.orig_vars;
+        const auto release = [&](int v) {
+            if (v < 1 || v > n || is_free[static_cast<size_t>(v)] || solver.fixed(v)) return;
+            is_free[static_cast<size_t>(v)] = 1;
+            region.push_back(v);
+        };
+        const int seeds = 1 + static_cast<int>(rng_() % 2);
+        for (int k = 0; k < seeds; ++k) {
+            const int v = std::abs(falsified[rng_() % falsified.size()]);
+            if (v <= n) { release(v); continue; }
+            const size_t j = static_cast<size_t>(v - n - 1);
+            if (j >= reif_soft_idx.size()) continue;
+            const size_t s = reif_soft_idx[j];
+            for (uint64_t i = wcnf.soft_offsets[s]; i < wcnf.soft_offsets[s + 1]; ++i) release(std::abs(wcnf.soft_lits[i]));
+        }
+        for (size_t h = 0; h < region.size() && static_cast<int>(region.size()) < target_; ++h) {
+            const size_t v = static_cast<size_t>(region[h]);
+            const uint64_t deg = offset_[v + 1] - offset_[v];
+            const uint64_t take = std::min(deg, kMaxExpand);
+            for (uint64_t k = 0; k < take && static_cast<int>(region.size()) < target_; ++k) {
+                const size_t c = clause_[offset_[v] + (deg <= kMaxExpand ? k : rng_() % deg)];
+                for (uint64_t i = wcnf.hard_offsets[c]; i < wcnf.hard_offsets[c + 1]; ++i) release(std::abs(wcnf.hard_lits[i]));
+            }
+        }
+    }
+};
+
 }  // namespace glassmax_v3

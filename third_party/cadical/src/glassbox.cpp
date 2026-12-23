@@ -86,6 +86,18 @@ uint64_t GlassBox::propagations(const Solver& s) {
     return static_cast<uint64_t>(std::max<int64_t>(0, s.internal->stats.propagations));
 }
 
+void GlassBox::set_inprobing(Solver& s, bool on) {
+    s.internal->opts.inprobing = on ? 1 : 0;
+}
+
+void GlassBox::reset_saved_phases(Solver& s, int phase_val) {
+    auto& phases = s.internal->phases;
+    const signed char value = phase_val ? 1 : -1;
+    std::fill(phases.saved.begin(), phases.saved.end(), value);
+    std::fill(phases.target.begin(), phases.target.end(), static_cast<signed char>(0));
+    std::fill(phases.best.begin(), phases.best.end(), static_cast<signed char>(0));
+}
+
 void GlassBox::set_saved_objective_phases(Solver& s, const std::vector<int>& obj_lits) {
     External* ext = s.external;
     Internal* in = s.internal;
