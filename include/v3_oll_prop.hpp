@@ -64,12 +64,12 @@ struct OllResidualBook {
         const int peek = tots[tid].peek_output(next_bound);
         if (peek != 0) {
             if (peek <= 0 || peek >= dual_next_var) return false;
-            if (hardened_lits.count(peek) || primal_fixed_obj.count(peek) || dual_solver.fixed(peek) == -1) return false;
+            // An output that is already false never costs anything: nothing to track.
+            if (hardened_lits.count(peek) || dual_solver.fixed(peek) == -1) return true;
+            if (primal_fixed_obj.count(peek)) return false;
             auto it_n = tot_owner.find(peek);
             if (it_n != tot_owner.end()) {
                 if (it_n->second.tot_id != tid || it_n->second.bound_1idx != next_bound) return false;
-                auto ait = active_w.find(peek);
-                if (ait == active_w.end() || ait->second == 0) return false;
             } else {
                 if (active_w.count(peek)) return false;
             }
@@ -99,15 +99,14 @@ struct OllResidualBook {
             const int next_lit = checked_tot_output(tots[tid], dual_solver, dual_next_var, next_bound);
             if (next_lit <= 0 || next_lit >= dual_next_var) return false;
             if (tots[tid].peek_output(next_bound) != next_lit) return false;
-            if (hardened_lits.count(next_lit) || primal_fixed_obj.count(next_lit) || dual_solver.fixed(next_lit) == -1) {
-                return false;
-            }
+            if (hardened_lits.count(next_lit) || dual_solver.fixed(next_lit) == -1) return true;
+            if (primal_fixed_obj.count(next_lit)) return false;
             auto it_n = tot_owner.find(next_lit);
             if (it_n != tot_owner.end()) {
                 if (it_n->second.tot_id != tid || it_n->second.bound_1idx != next_bound) return false;
-                auto ait = active_w.find(next_lit);
-                if (ait == active_w.end() || ait->second == 0) return false;
-                ait->second += delta;
+                // Earlier cores may have used up all weight of this output. The weight
+                // moved to it now makes it active again.
+                active_w[next_lit] += delta;
             } else {
                 if (active_w.count(next_lit)) return false;
                 active_w[next_lit] = delta;
