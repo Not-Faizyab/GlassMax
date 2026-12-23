@@ -17,6 +17,21 @@ def solve(binary, path, rows, flags):
     return status, value
 
 
+def circuit(rng):
+    """Gates over earlier variables, every clause soft, one wrong output: following
+    the numbering satisfies almost everything."""
+    n = rng.randint(80, 160)
+    inputs, clauses, value = rng.randint(8, 20), [], {}
+    for v in range(1, inputs + 1):
+        value[v] = False
+    for v in range(inputs + 1, n + 1):
+        a, b = (x if rng.random() < 0.5 else -x for x in rng.sample(range(1, v), 2))
+        clauses += [[-v, a], [-v, b], [v, -a, -b]]
+        value[v] = all(value[abs(x)] == (x > 0) for x in (a, b))
+    clauses.append([-n if value[n] else n])
+    return n, [(1, c) for c in clauses]
+
+
 def main():
     binary, count = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 60
     proven = 0
@@ -34,9 +49,16 @@ def main():
                     c[0] = -c[0]
                 rows.append((rng.randint(1, 9) if weighted else 1, c))
             rows += rng.sample(rows, 3)
+            is_circuit = seed % 4 == 1
+            if is_circuit:
+                n, rows = circuit(rng)
             path = pathlib.Path(d) / "x.wcnf"
             path.write_text("".join(f"{w} {' '.join(map(str, c))} 0\n" for w, c in rows))
             runs = [solve(binary, path, rows, f) for f in (["--track", "exact"], [], ["--reuse-trail"], ["--nuwls-incumbent-first", "--reuse-trail"])]
+            if is_circuit:
+                t = subprocess.run([binary, "--trace", "--time-limit", "20", str(path)], capture_output=True, text=True, timeout=40)
+                first = int(next(l for l in t.stdout.splitlines() if l.startswith("o "))[2:])
+                assert "order init" in t.stderr and first <= 5, (seed, first, t.stderr[:300])
             best = {v for s, v in runs if s == "OPTIMUM FOUND"}
             assert len(best) <= 1, (seed, runs)
             if best:

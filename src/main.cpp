@@ -29,6 +29,7 @@
 #include "v3_prep.hpp"
 #include "v3_nuwls.hpp"
 #include "v3_cliques.hpp"
+#include "v3_order_init.hpp"
 #include "v3_oll_prop.hpp"
 #include "wcnf.hpp"
 
@@ -1585,6 +1586,22 @@ int main(int argc, char** argv) {
     // 1. Pure MaxSAT (hard == 0): Persistent NuWLS seed + 64-bit Bitboard BnB
     if (wcnf.num_hard() == 0 && !force_lsu && !force_native_prop && !force_dual_split) {
         if (!force_bnb) {
+            if (wcnf.orig_vars > 64) {
+                glassmax_v3::OrderPropagation order(wcnf);
+                for (const auto& [ascending, phase] : {std::pair<bool, int8_t>{true, 0}, {true, 1}, {false, 0}}) {
+                    if (should_stop()) break;
+                    auto model = order.build(ascending, phase, [&]() { return should_stop(); });
+                    if (model.empty()) break;
+                    // Only a nearly satisfying start helps. Otherwise local search does
+                    // better from its own starting point.
+                    __uint128_t cost = 0, total = 0;
+                    for (const auto& w : wcnf.soft_weights) total += static_cast<__uint128_t>(w);
+                    if (!wcnf.eval_cost(model, cost) || (cost - wcnf.base_cost) > total / 20) continue;
+                    const bool better = coord.try_model(std::move(model));
+                    if (trace) std::fprintf(stderr, "[t=%.3f] order init ascending=%d phase=%d cost=%s better=%d ub=%s\n", elapsed_sec(t_start),
+                                            ascending ? 1 : 0, phase, glassmax::u128_to_str(cost).c_str(), better ? 1 : 0, glassmax::u128_to_str(coord.ub).c_str());
+                }
+            }
             local_search(250000ULL, 0.30, false);
         }
         if (should_stop()) coord.emit_anytime_and_exit();
