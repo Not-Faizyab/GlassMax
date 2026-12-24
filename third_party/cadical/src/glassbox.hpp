@@ -28,6 +28,8 @@ struct GlassBox {
     static void bias_objective_variables(Solver& s, const std::vector<int>& obj_lits,
                                          const std::vector<uint64_t>& weights);
     static void set_saved_model_phases(Solver& s, const std::vector<int8_t>& model, int orig_vars);
+    // Copy the clauses and witnesses of 's' into the new solver 'to', which keeps its own options.
+    static void copy_formula(const Solver& s, Solver& to);
     static uint64_t conflicts(const Solver& s);
     static uint64_t propagations(const Solver& s);
     static void bump_core_literals_weighted(Solver& s, const std::vector<int>& core, double lb_share_ratio);

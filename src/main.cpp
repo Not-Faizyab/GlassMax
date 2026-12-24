@@ -29,6 +29,7 @@
 #include "v3_prep.hpp"
 #include "v3_nuwls.hpp"
 #include "v3_cliques.hpp"
+#include "v3_heavy_softs.hpp"
 #include "v3_order_init.hpp"
 #include "v3_oll_prop.hpp"
 #include "wcnf.hpp"
@@ -1315,6 +1316,7 @@ int main(int argc, char** argv) {
     uint64_t replay_sprint = 0;
     bool force_native_prop = false;
     bool force_dual_split = false;
+    bool force_tight_bound = false;
     bool force_bnb = false;
     bool force_v3_cblsu = false;
     bool force_v3_bmo_w = false;
@@ -1331,6 +1333,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--test-lsu") == 0) force_lsu = true;
         else if (std::strcmp(argv[i], "--test-native-prop") == 0) force_native_prop = true;
         else if (std::strcmp(argv[i], "--test-dual-split") == 0) force_dual_split = true;
+        else if (std::strcmp(argv[i], "--test-tight-bound") == 0) force_tight_bound = true;
         else if (std::strcmp(argv[i], "--test-bnb") == 0) force_bnb = true;
         else if (std::strcmp(argv[i], "--test-v3-cblsu") == 0) force_v3_cblsu = true;
         else if (std::strcmp(argv[i], "--test-v3-bmo-w") == 0) force_v3_bmo_w = true;
@@ -1463,6 +1466,18 @@ int main(int argc, char** argv) {
     // Check before simplification and GCD scaling can erase weight differences.
     // A smaller formula speeds up every later SAT call, and proofs need many of them.
     if (exact_track) simplify_first = true;
+    std::unique_ptr<WCNF> audit_owner;
+    if (g_strict_mode) audit_owner = std::make_unique<WCNF>(wcnf);
+    // Files without hard clauses often hide them as very heavy soft clauses.
+    if (exact_track || wcnf.num_hard() == 0) {
+        const auto t_heavy = std::chrono::steady_clock::now();
+        WallClockTerminator term(g_has_global_deadline ? 0.10 * seconds_to_deadline() : 60.0);
+        const size_t moved = glassmax_v3::promote_heavy_softs(wcnf, term);
+        if (moved > 0 && g_telemetry.enabled) {
+            std::fprintf(stderr, "c heavy softs made hard=%zu seconds=%.3f\n", moved, elapsed_sec(t_heavy));
+        }
+        if (should_stop()) emit_unknown_and_exit();
+    }
     const bool timed_uw = g_has_global_deadline && nuwls_incumbent_first && !exact_track &&
         !replay_sprint && !force_lsu && !force_native_prop && !force_dual_split &&
         !force_bnb && !force_v3_cblsu && !force_v3_bmo_w;
@@ -1479,12 +1494,8 @@ int main(int argc, char** argv) {
         timed_w && wcnf.num_hard() && wcnf.num_soft() &&
         std::any_of(wcnf.soft_weights.begin(), wcnf.soft_weights.end(),
                     [](uint64_t weight) { return weight != 1; });
-    std::unique_ptr<WCNF> audit_owner;
     glassmax_v3::PrepStats prep_st;
     if (g_strict_mode || wcnf.hard_lits.size() <= 10000000ULL) {
-        if (g_strict_mode) {
-            audit_owner = std::make_unique<WCNF>(wcnf);
-        }
         auto t_p0 = std::chrono::steady_clock::now();
         prep_st = glassmax_v3::preprocess_wcnf(wcnf, should_stop);
         g_telemetry.t_prep = elapsed_sec(t_p0);
@@ -3347,6 +3358,55 @@ int main(int argc, char** argv) {
     std::vector<int> hot_core_lits;
     std::unordered_set<int> hot_core_seen;
 
+    // A long call that assumes every penalty away hints that the lower bound is already
+    // exact. Assumptions keep the solver from simplifying with them, so also solve a copy
+    // that has the penalties fixed to false. A model of the copy costs exactly the lower
+    // bound. Beyond a short first try, the copy gets no more time than the long calls took.
+    // It carries on where it stopped until a new core changes the penalties.
+    double stalled_seconds = 0.0, tight_seconds = 0.0;
+    double tight_credit = g_has_global_deadline ? std::clamp(0.05 * seconds_to_deadline(), 0.0, 10.0) : 10.0;
+    std::unique_ptr<CaDiCaL::Solver> tight_copy;
+    uint64_t tight_cores = 0, tight_refuted_cores = std::numeric_limits<uint64_t>::max();
+    auto try_tight_bound = [&]() -> void {
+        const double limit = std::min(tight_credit + stalled_seconds - tight_seconds,
+                                      g_has_global_deadline ? seconds_to_deadline() : 1e9);
+        if (tight_refuted_cores == cores_found || limit < 0.05 || !glassmax::rss_budget_ok(256, 1024)) return;
+        const auto t_tight = std::chrono::steady_clock::now();
+        if (!tight_copy || tight_cores != cores_found) {
+            tight_copy = std::make_unique<CaDiCaL::Solver>();
+            CaDiCaL::GlassBox::copy_formula(dual_solver, *tight_copy);
+            tight_cores = cores_found;
+        }
+        CaDiCaL::Solver& copy = *tight_copy;
+        __uint128_t w_min = std::numeric_limits<__uint128_t>::max();
+        for (const auto& [b, w] : active_w) {
+            w_min = std::min<__uint128_t>(w_min, w);
+            if (copy.fixed(b) == -1) continue;
+            copy.add(-b);
+            copy.add(0);
+        }
+        WallClockTerminator term(limit);
+        copy.connect_terminator(&term);
+        const int res = copy.solve();
+        copy.disconnect_terminator();
+        tight_seconds += elapsed_sec(t_tight);
+        if (g_telemetry.enabled) {
+            std::fprintf(stderr, "c tight bound t=%.3f limit=%.3f seconds=%.3f result=%d cores=%llu\n", elapsed_sec(t_start),
+                         limit, elapsed_sec(t_tight), res, static_cast<unsigned long long>(cores_found));
+        }
+        if (res == 10) {
+            coord.try_model(extract_model_from(copy));
+            sync_primal_bound();
+        } else if (res == 20) {
+            tight_refuted_cores = cores_found;
+            tight_copy.reset();
+            // Any solution pays at least one more penalty than the lower bound counts.
+            if (coord.oll_gap_scaled_128() <= w_min) {
+                coord.claim_optimum("tight_bound", true, format_stats("tight_bound").c_str());
+            }
+        }
+    };
+
     auto run_dual_oll_slice = [&](int conf_budget, double safety_wall) -> void {
         if (dual_halted_safely || !oll_residual_complete || !coord.oll_lb_valid || coord.optimal_by_bounds()) return;
         ScopedVerifyCaller vc_oll(TelemetryStats::VC_OLL);
@@ -3433,6 +3493,11 @@ int main(int argc, char** argv) {
                     if (!excluded.count(b) && active_w.count(b)) round_assump.push_back(b);
                 }
                 if (round_assump.empty() && extracted_any_core) break;
+                if (force_tight_bound && coord.has_model && round_assump.size() == active_w.size()) {
+                    stalled_seconds += 1.0;
+                    try_tight_bound();
+                    if (coord.optimal_by_bounds()) return;
+                }
 
                 for (int b : round_assump) dual_solver.assume(-b);
 
@@ -3470,6 +3535,10 @@ int main(int argc, char** argv) {
                 }
 
                 if (res == 0) {
+                    if (exact_track && coord.has_model && round_assump.size() == active_w.size() && !should_stop()) {
+                        stalled_seconds += elapsed_sec(t_start) - t_call;
+                        try_tight_bound();
+                    }
                     return;  // I8: interrupted call yields nothing
                 } else if (res == 10) {
                     auto model = extract_model_from(dual_solver);

@@ -75,7 +75,7 @@ def main():
                             "".join(f"{w} {' '.join(map(str, c))} 0\n" for w, c in soft))
             best, exact = upper_bound_search(binary, path) if large else (brute(n, hard, soft), True)
             compared += exact
-            for flags in ([], ["--no-exhaust"]):
+            for flags in ([], ["--no-exhaust"], ["--test-tight-bound", "--telemetry"]):
                 p = subprocess.run([binary, "--strict", "--trace", "--track", "exact", "--time-limit", "20", *flags, str(path)],
                                    capture_output=True, text=True, timeout=60)
                 out = p.stdout.splitlines()

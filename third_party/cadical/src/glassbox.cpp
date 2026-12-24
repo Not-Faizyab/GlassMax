@@ -78,6 +78,12 @@ void GlassBox::disable_heavy_inproc(Solver& s) {
     in->opts.condition = 0;
 }
 
+void GlassBox::copy_formula(const Solver& s, Solver& to) {
+    const Options own = to.internal->opts;
+    s.copy(to);
+    own.copy(to.internal->opts);
+}
+
 uint64_t GlassBox::conflicts(const Solver& s) {
     return static_cast<uint64_t>(std::max<int64_t>(0, s.internal->stats.conflicts));
 }
