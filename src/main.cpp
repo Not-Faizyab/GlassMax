@@ -33,6 +33,7 @@
 #include "v3_heavy_softs.hpp"
 #include "v3_ub_prover.hpp"
 #include "v3_order_init.hpp"
+#include "v3_soft_search.hpp"
 #include "v3_oll_prop.hpp"
 #include "wcnf.hpp"
 
@@ -1556,6 +1557,34 @@ int main(int argc, char** argv) {
     }
     NuWLSEngine nuwls(wcnf, w_gcd, should_stop);
     coord.local = &nuwls;
+    // Without hard clauses the timed tracks have a search of their own for small formulas.
+    // It keeps most of the time for as long as it holds the best solution.
+    glassmax_v3::SoftOnlySearch soft_search(20270801ULL);
+    bool soft_search_leads = false;
+    double soft_search_seconds = 0.0;
+    auto run_soft_search = [&](double seconds) -> uint64_t {
+        ScopedVerifyCaller vc(TelemetryStats::VC_NUWLS);
+        const auto start = std::chrono::steady_clock::now();
+        const bool had_model = coord.has_model;
+        const __uint128_t before = coord.ub;
+        const uint64_t flips = soft_search.run(coord, seconds, [&]() { return should_stop(); });
+        if (coord.has_model && (!had_model || coord.ub < before)) soft_search_leads = true;
+        soft_search_seconds += elapsed_sec(start);
+        if (trace) std::fprintf(stderr, "[t=%.3f] soft search flips=%llu rounds=%llu ub=%s\n", elapsed_sec(t_start),
+                                static_cast<unsigned long long>(flips), static_cast<unsigned long long>(soft_search.rounds()),
+                                glassmax::u128_to_str(coord.ub).c_str());
+        return flips;
+    };
+    __uint128_t soft_search_ub = 0;
+    auto soft_search_turns = [&]() {
+        if (!soft_search.ready()) return;
+        if (coord.ub < soft_search_ub) soft_search_leads = false;  // Another search found something better.
+        while (soft_search_seconds < (soft_search_leads ? 0.80 : 0.15) * elapsed_sec(t_start) &&
+               !should_stop() && !coord.optimal_by_bounds()) {
+            run_soft_search(g_has_global_deadline ? std::clamp(0.05 * seconds_to_deadline(), 0.2, 10.0) : 3.0);
+        }
+        soft_search_ub = coord.ub;
+    };
     auto local_search = [&](auto... args) {
         if (trace_search) {
             ++coord.search_call;
@@ -1621,6 +1650,10 @@ int main(int argc, char** argv) {
                 }
             }
             local_search(250000ULL, 0.30, false);
+            if (!exact_track && !should_stop() && soft_search.build(wcnf)) {
+                // Tiny formulas go on to a complete search that needs only a good start.
+                run_soft_search(wcnf.orig_vars <= 64 ? 0.2 : g_has_global_deadline ? std::clamp(0.05 * seconds_to_deadline(), 0.5, 10.0) : 3.0);
+            }
         }
         if (should_stop()) coord.emit_anytime_and_exit();
         if (wcnf.orig_vars <= 64) {
@@ -4690,6 +4723,7 @@ int main(int argc, char** argv) {
         int uw_no_imp_epochs = 0;
 
         while (!coord.optimal_by_bounds()) {
+            soft_search_turns();
             if (should_stop()) coord.emit_anytime_and_exit();
             ++uw_epoch;
             if (g_telemetry.enabled) g_telemetry.lsu.epoch = uw_epoch;
@@ -5006,6 +5040,7 @@ int main(int argc, char** argv) {
         int w_no_imp_epochs = 0;
 
         while (!coord.optimal_by_bounds()) {
+            soft_search_turns();
             if (should_stop()) coord.emit_anytime_and_exit();
             ++w_epoch;
 
