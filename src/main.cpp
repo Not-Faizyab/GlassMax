@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <string>
 #include <sys/resource.h>
@@ -699,6 +700,7 @@ struct Coordinator {
     __uint128_t ub = 0;
     std::vector<int8_t> best_model;
     __uint128_t oll_lb_scaled = 0;       // Exact OLL reformulation offset (I4 only!)
+    __uint128_t parked_lb_scaled = 0;    // Offset of the second core-guided proof while it is parked
     bool oll_lb_valid = true;            // Poisoned to false if I4 guard ever trips
     bool terminal_overshoot = false;     // Halts search cleanly in release after emitting feasible incumbent
     __uint128_t dual_orig_lb_scaled = 0; // Independent dual-ascent lower bound (I7 only!)
@@ -752,7 +754,7 @@ struct Coordinator {
     }
 
     __uint128_t best_lb_scaled() const {
-        __uint128_t o_lb = oll_lb_valid ? oll_lb_scaled : 0;
+        __uint128_t o_lb = oll_lb_valid ? std::max(oll_lb_scaled, parked_lb_scaled) : 0;
         return std::max<__uint128_t>(o_lb, dual_orig_lb_scaled);
     }
 
@@ -1318,6 +1320,7 @@ int main(int argc, char** argv) {
     bool force_native_prop = false;
     bool force_dual_split = false;
     bool force_tight_bound = false;
+    bool force_switch_proof = false;
     bool force_bound_prover = false;
     bool force_bnb = false;
     bool force_v3_cblsu = false;
@@ -1337,6 +1340,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--test-dual-split") == 0) force_dual_split = true;
         else if (std::strcmp(argv[i], "--test-tight-bound") == 0) force_tight_bound = true;
         else if (std::strcmp(argv[i], "--test-bound-prover") == 0) force_bound_prover = true;
+        else if (std::strcmp(argv[i], "--test-switch-proof") == 0) force_switch_proof = true;
         else if (std::strcmp(argv[i], "--test-bnb") == 0) force_bnb = true;
         else if (std::strcmp(argv[i], "--test-v3-cblsu") == 0) force_v3_cblsu = true;
         else if (std::strcmp(argv[i], "--test-v3-bmo-w") == 0) force_v3_bmo_w = true;
@@ -3249,6 +3253,23 @@ int main(int argc, char** argv) {
     }
     max_active_w = strat_thresh;
 
+    // The exact track keeps two core-guided proofs on one solver: one lowers the weights
+    // level by level, the other mixes them early. Which one closes the gap depends on the
+    // formula. Counters only define new variables and all units hold for every solution
+    // that is no worse than the incumbent, so what one proof learns is valid in the other.
+    struct ParkedProof {
+        decltype(active_w) weights;
+        std::vector<Totalizer> tots;
+        std::unordered_map<int, TotRef> owner;
+        __uint128_t threshold, harden_gap;
+    };
+    bool mix_weights = false, levels_matter = false;
+    std::optional<ParkedProof> parked;
+    if (exact_track && tots.empty() && (!all_init_unit || force_switch_proof)) {
+        parked.emplace(ParkedProof{active_w, {}, {}, strat_thresh, last_harden_gap});
+        coord.parked_lb_scaled = coord.oll_lb_scaled;
+    }
+
     // Separable Lexicographic + Diversity-Aware Stratification (Fable Section 1 & 4)
     auto lower_strat = [&]() {
         std::vector<__uint128_t> wts;
@@ -3269,7 +3290,7 @@ int main(int argc, char** argv) {
             while (j < wts.size() && wts[j] == w) { prefix_sum += wts[j]; ++j; }
             __uint128_t suffix_sum = total_below - prefix_sum;
             if (w > suffix_sum && j < wts.size()) {
-                if (exact_track) { lexicographic = w; break; }
+                if (exact_track && !mix_weights) { lexicographic = w; break; }
                 strat_thresh = w;  // Exact lexicographic tier!
                 return;
             }
@@ -3288,6 +3309,7 @@ int main(int argc, char** argv) {
         // A lexicographic tier far down the list would skip every level above it, and
         // cores of mixed weights raise the bound only by their lightest member.
         strat_thresh = std::max<__uint128_t>({1, lexicographic, std::min<__uint128_t>(wts[0], std::max<__uint128_t>(cand, strat_thresh / 2))});
+        if (lexicographic > 0 && strat_thresh > lexicographic) levels_matter = true;
     };
 
     double exhaust_hit_rate = 0.5;
@@ -3425,6 +3447,19 @@ int main(int argc, char** argv) {
         }
     };
 
+    auto switch_proof = [&]() {
+        std::swap(active_w, parked->weights);
+        std::swap(tots, parked->tots);
+        std::swap(tot_owner, parked->owner);
+        std::swap(strat_thresh, parked->threshold);
+        std::swap(last_harden_gap, parked->harden_gap);
+        std::swap(coord.oll_lb_scaled, coord.parked_lb_scaled);
+        mix_weights = !mix_weights;
+        tight_copy.reset();
+        tight_refuted_cores = std::numeric_limits<uint64_t>::max();
+        if (trace) std::fprintf(stderr, "[t=%.3f] switch proof: mixed=%d\n", elapsed_sec(t_start), mix_weights);
+    };
+
     auto run_dual_oll_slice = [&](int conf_budget, double safety_wall) -> void {
         if (dual_halted_safely || !oll_residual_complete || !coord.oll_lb_valid || coord.optimal_by_bounds()) return;
         ScopedVerifyCaller vc_oll(TelemetryStats::VC_OLL);
@@ -3443,6 +3478,7 @@ int main(int argc, char** argv) {
             int used_conf = static_cast<int>(CaDiCaL::GlassBox::conflicts(dual_solver) - conf_start);
             if (used_conf >= conf_budget) return;
 
+            if (force_switch_proof && parked) switch_proof();
             harden_above_gap();
             if (coord.optimal_by_bounds()) return;
 
@@ -5240,7 +5276,11 @@ int main(int argc, char** argv) {
     double arm_work_scale[NUM_ARMS] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
 
     double arm_seconds[NUM_ARMS] = {};
+    double dual_gain = 0.0;
     double dual_eta = std::numeric_limits<double>::infinity();  // Time to close the gap at the latest rate.
+
+    double proof_seconds[2] = {};  // Time spent on each of the two proofs.
+    const double proof_trial = g_has_global_deadline ? std::max(10.0, 0.15 * seconds_to_deadline()) : 60.0;
 
     bool warm_tot_refused = false;
     int epoch = 0;
@@ -5386,7 +5426,9 @@ int main(int argc, char** argv) {
             double w0 = solver_work_units(dual_solver);
             int conf_b = static_cast<int>(10000.0 * mult);
             double safety_w = std::min(22.0, 3.5 * std::sqrt(mult));
+            const __uint128_t own_before = coord.oll_lb_scaled;
             run_dual_oll_slice(conf_b, safety_w);
+            dual_gain = static_cast<double>(coord.oll_lb_scaled - own_before);
             work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
         }
 
@@ -5396,8 +5438,18 @@ int main(int argc, char** argv) {
         const double arm_time = elapsed_sec(arm_start);
         arm_seconds[chosen] += arm_time;
         if (chosen == ARM_DUAL) {
-            const double gap_left = coord.ub > coord.real_lb_128() ? static_cast<double>(coord.ub - coord.real_lb_128()) : 0.0;
-            dual_eta = d_lb > 0 ? gap_left * arm_time / static_cast<double>(d_lb) : std::numeric_limits<double>::infinity();
+            dual_eta = dual_gain > 0 ? static_cast<double>(coord.oll_gap_scaled_128()) * arm_time / dual_gain
+                                     : std::numeric_limits<double>::infinity();
+            // A proof that is off course hands over to the other one. Both get equal turns that
+            // double each round, so neither is given up.
+            double& spent = proof_seconds[mix_weights];
+            const double other = proof_seconds[!mix_weights];
+            spent += arm_time;
+            if (parked && levels_matter && !coord.optimal_by_bounds() &&
+                dual_eta > (g_has_global_deadline ? seconds_to_deadline() : 600.0) &&
+                spent >= (mix_weights ? other : std::max(proof_trial, 2.0 * other))) {
+                switch_proof();
+            }
         }
 
         double lb_weight = exact_track ? 1.0 : 0.02;

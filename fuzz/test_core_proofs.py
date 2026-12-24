@@ -65,9 +65,10 @@ def brute(n, hard, soft):
 
 def main():
     binary, count = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 60
-    cores = compared = provers = 0
+    first = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+    cores = compared = provers = switches = 0
     with tempfile.TemporaryDirectory() as d:
-        for seed in range(count):
+        for seed in range(first, first + count):
             rng, large = random.Random(seed), seed % 3 != 0
             n, hard, soft = conflict_graph(rng) if large else formula(rng)
             path = pathlib.Path(d) / "x.wcnf"
@@ -75,7 +76,8 @@ def main():
                             "".join(f"{w} {' '.join(map(str, c))} 0\n" for w, c in soft))
             best, exact = upper_bound_search(binary, path) if large else (brute(n, hard, soft), True)
             compared += exact
-            for flags in ([], ["--no-exhaust"], ["--test-tight-bound", "--telemetry"], ["--test-bound-prover", "--telemetry"]):
+            for flags in ([], ["--no-exhaust"], ["--test-tight-bound", "--telemetry"], ["--test-bound-prover", "--telemetry"],
+                          ["--test-switch-proof"]):
                 p = subprocess.run([binary, "--strict", "--trace", "--track", "exact", "--time-limit", "50", *flags, str(path)],
                                    capture_output=True, text=True, timeout=70)
                 out = p.stdout.splitlines()
@@ -88,10 +90,12 @@ def main():
                 assert "OLL residual disabled" not in p.stderr, (seed, flags, p.stderr[-400:])
                 cores += p.stderr.count("  core#")
                 provers += p.stderr.count("c bound prover")
+                switches += p.stderr.count("switch proof")
     assert cores > count, f"only {cores} cores: the proof search was not exercised"
     assert provers > count / 4, f"the separate bound prover ran only {provers} times"
+    assert switches > count, f"the two core-guided proofs were switched only {switches} times"
     assert compared > count / 2, f"only {compared} independent optima"
-    print(f"PASS core proofs: {count} formulas, {cores} cores, {provers} separate bound proofs, {compared} optima confirmed independently")
+    print(f"PASS core proofs: {count} formulas, {cores} cores, {provers} separate bound proofs, {switches} proof switches, {compared} optima confirmed independently")
 
 
 if __name__ == "__main__":
