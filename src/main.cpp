@@ -1319,6 +1319,8 @@ int main(int argc, char** argv) {
     bool force_dual_split = false;
     bool force_tight_bound = false;
     bool force_bound_prover = false;
+    bool shrink_cap = true;    // Exact track: limit the time spent shrinking cores.
+    bool quick_shrink = true;  // Exact track: shrink cores by unit propagation first.
     bool force_bnb = false;
     bool force_v3_cblsu = false;
     bool force_v3_bmo_w = false;
@@ -1337,6 +1339,8 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--test-dual-split") == 0) force_dual_split = true;
         else if (std::strcmp(argv[i], "--test-tight-bound") == 0) force_tight_bound = true;
         else if (std::strcmp(argv[i], "--test-bound-prover") == 0) force_bound_prover = true;
+        else if (std::strcmp(argv[i], "--test-full-shrink") == 0) shrink_cap = false;
+        else if (std::strcmp(argv[i], "--test-no-quick-shrink") == 0) quick_shrink = false;
         else if (std::strcmp(argv[i], "--test-bnb") == 0) force_bnb = true;
         else if (std::strcmp(argv[i], "--test-v3-cblsu") == 0) force_v3_cblsu = true;
         else if (std::strcmp(argv[i], "--test-v3-bmo-w") == 0) force_v3_bmo_w = true;
@@ -3140,7 +3144,7 @@ int main(int argc, char** argv) {
         // exact track shrinks with a share of the time that core extraction takes.
         constexpr double min_share = 0.5;
         auto over_budget = [&]() {
-            return exact_track && minimize_seconds + elapsed_sec(min_start) > 0.5 + min_share * core_seconds;
+            return exact_track && shrink_cap && minimize_seconds + elapsed_sec(min_start) > 0.5 + min_share * core_seconds;
         };
         
         int trim_budget = std::clamp(static_cast<int>(core_confs / 4 + 35), 40, 180);
@@ -3164,7 +3168,7 @@ int main(int argc, char** argv) {
 
         // Drop what unit propagation alone proves unnecessary. This never builds a full
         // assignment, so it stays cheap on large formulas and for large cores.
-        if (exact_track && core.size() > 2) {
+        if (exact_track && quick_shrink && core.size() > 2) {
             std::sort(core.begin(), core.end(), [&](int a, int b) {
                 auto ia = active_w.find(a), ib = active_w.find(b);
                 const __uint128_t wa = ia == active_w.end() ? 0 : ia->second, wb = ib == active_w.end() ? 0 : ib->second;
