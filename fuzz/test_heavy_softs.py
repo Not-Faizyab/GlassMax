@@ -71,7 +71,7 @@ def main():
             path.write_text("".join(f"h {' '.join(map(str, c))} 0\n" for c in hard) +
                             "".join(f"{w} {' '.join(map(str, c))} 0\n" for w, c in soft))
             best = planted or brute(n, hard, soft)
-            for flags in (["--track", "exact"], ["--track", "exact", "--test-tight-bound"], ["--nuwls-incumbent-first"], ["--simplify"]):
+            for flags in (["--track", "exact"], ["--track", "exact", "--test-tight-bound"], ["--track", "exact", "--test-bound-prover"], ["--nuwls-incumbent-first"], ["--simplify"]):
                 p = subprocess.run([binary, "--strict", "--telemetry", "--time-limit", "20", *flags, str(path)],
                                    capture_output=True, text=True, timeout=60)
                 out = p.stdout.splitlines()
@@ -87,7 +87,7 @@ def main():
                 moved += "heavy softs made hard" in p.stderr
                 tight += p.stderr.count("c tight bound")
                 exact += p.stderr.count("result=10")
-    print(f"PASS: {count} formulas, 4 modes each, heavy clauses made hard in {moved} runs, bound fixed {tight} times, {exact} of them satisfiable")
+    print(f"PASS: {count} formulas, 5 modes each, heavy clauses made hard in {moved} runs, bound fixed {tight} times, {exact} of them satisfiable")
 
 
 main()

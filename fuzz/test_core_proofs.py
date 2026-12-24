@@ -65,7 +65,7 @@ def brute(n, hard, soft):
 
 def main():
     binary, count = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 60
-    cores = compared = 0
+    cores = compared = provers = 0
     with tempfile.TemporaryDirectory() as d:
         for seed in range(count):
             rng, large = random.Random(seed), seed % 3 != 0
@@ -75,7 +75,7 @@ def main():
                             "".join(f"{w} {' '.join(map(str, c))} 0\n" for w, c in soft))
             best, exact = upper_bound_search(binary, path) if large else (brute(n, hard, soft), True)
             compared += exact
-            for flags in ([], ["--no-exhaust"], ["--test-tight-bound", "--telemetry"]):
+            for flags in ([], ["--no-exhaust"], ["--test-tight-bound", "--telemetry"], ["--test-bound-prover", "--telemetry"]):
                 p = subprocess.run([binary, "--strict", "--trace", "--track", "exact", "--time-limit", "20", *flags, str(path)],
                                    capture_output=True, text=True, timeout=60)
                 out = p.stdout.splitlines()
@@ -87,9 +87,11 @@ def main():
                 assert (status, value if best is not None else []) == want, (seed, flags, status, value, best, p.stderr[-400:])
                 assert "OLL residual disabled" not in p.stderr, (seed, flags, p.stderr[-400:])
                 cores += p.stderr.count("  core#")
+                provers += p.stderr.count("c bound prover")
     assert cores > count, f"only {cores} cores: the proof search was not exercised"
+    assert provers > count / 4, f"the separate bound prover ran only {provers} times"
     assert compared > count / 2, f"only {compared} independent optima"
-    print(f"PASS core proofs: {count} formulas, {cores} cores, {compared} optima confirmed independently")
+    print(f"PASS core proofs: {count} formulas, {cores} cores, {provers} separate bound proofs, {compared} optima confirmed independently")
 
 
 if __name__ == "__main__":

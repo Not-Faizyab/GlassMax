@@ -30,6 +30,7 @@
 #include "v3_nuwls.hpp"
 #include "v3_cliques.hpp"
 #include "v3_heavy_softs.hpp"
+#include "v3_ub_prover.hpp"
 #include "v3_order_init.hpp"
 #include "v3_oll_prop.hpp"
 #include "wcnf.hpp"
@@ -1317,6 +1318,7 @@ int main(int argc, char** argv) {
     bool force_native_prop = false;
     bool force_dual_split = false;
     bool force_tight_bound = false;
+    bool force_bound_prover = false;
     bool force_bnb = false;
     bool force_v3_cblsu = false;
     bool force_v3_bmo_w = false;
@@ -1334,6 +1336,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--test-native-prop") == 0) force_native_prop = true;
         else if (std::strcmp(argv[i], "--test-dual-split") == 0) force_dual_split = true;
         else if (std::strcmp(argv[i], "--test-tight-bound") == 0) force_tight_bound = true;
+        else if (std::strcmp(argv[i], "--test-bound-prover") == 0) force_bound_prover = true;
         else if (std::strcmp(argv[i], "--test-bnb") == 0) force_bnb = true;
         else if (std::strcmp(argv[i], "--test-v3-cblsu") == 0) force_v3_cblsu = true;
         else if (std::strcmp(argv[i], "--test-v3-bmo-w") == 0) force_v3_bmo_w = true;
@@ -1983,6 +1986,15 @@ int main(int argc, char** argv) {
                          static_cast<long long>(dual_solver.irredundant()), dual_solver.active());
         }
         if (should_stop()) coord.emit_anytime_and_exit();
+    }
+
+    // The exact track proves upper bounds on a solver of its own. Copy the simplified
+    // formula now, before the core-guided search adds its counters to it.
+    std::unique_ptr<glassmax_v3::UpperBoundProver> ub_prover;
+    bool ub_prover_ready = false;
+    if (exact_track && !init_obj.empty() && coord.has_model && !coord.optimal_by_bounds() &&
+        glassmax::rss_budget_ok(static_cast<size_t>(dual_solver.irredundant() * 160 >> 20) + 64)) {
+        ub_prover = std::make_unique<glassmax_v3::UpperBoundProver>(dual_solver, init_obj);
     }
 
     // Harvest U-valid level-0 units from INITSAT
@@ -4099,9 +4111,13 @@ int main(int argc, char** argv) {
             seen.reserve(active_w.size() * 2 + 64);
             seen_tids.reserve(tots.size() + 16);
             bool cb_dup_error = false;
-            for (const auto& kv : active_w) {
+            // The map has no useful order. Sorting puts related penalties next to each other.
+            std::vector<int> residual;
+            residual.reserve(active_w.size());
+            for (const auto& kv : active_w) residual.push_back(kv.first);
+            std::sort(residual.begin(), residual.end());
+            for (int b : residual) {
                 if (should_stop()) return false;
-                int b = kv.first;
                 auto it = tot_owner.find(b);
                 if (it == tot_owner.end()) {
                     int fx = dual_solver.fixed(b);
@@ -4455,6 +4471,51 @@ int main(int argc, char** argv) {
             }
             if (coord.ub == ub0) break;
         }
+    }
+
+    // Returns true once no better solution can exist.
+    auto run_ub_prover = [&](double seconds) -> bool {
+        const auto start = std::chrono::steady_clock::now();
+        const __uint128_t base = wcnf.base_cost + init_lb_scaled * static_cast<__uint128_t>(w_gcd);
+        CaDiCaL::GlassBox::set_saved_model_phases(ub_prover->solver(), coord.best_model, wcnf.orig_vars);
+        while (!should_stop() && !coord.optimal_by_bounds()) {
+            if (coord.ub <= base) return true;
+            const __uint128_t limit = (coord.ub - base - 1) / static_cast<__uint128_t>(w_gcd);
+            if (!ub_prover_ready) {
+                if (!ub_prover->build(limit, 4000000ULL, stop_cb)) { ub_prover.reset(); return false; }
+                ub_prover_ready = true;
+                if (g_telemetry.enabled) {
+                    std::fprintf(stderr, "c bound prover t=%.3f limit=%s counter=%zu\n", elapsed_sec(t_start),
+                                 glassmax::u128_to_str(limit).c_str(), ub_prover->counter_clauses());
+                }
+            }
+            ub_prover->tighten(limit);
+            for (int b : primal_fixed_obj) ub_prover->forbid(b);
+            const double left = seconds - elapsed_sec(start);
+            if (left < 0.02) return false;
+            CaDiCaL::Solver& s = ub_prover->solver();
+            WallClockTerminator term(left);
+            ScopedTerminator guard(s, &term);
+            ScopedActiveSolver active(&s);
+            ++sat_calls;
+            const int res = s.solve();
+            if (trace) {
+                std::fprintf(stderr, "[t=%.3f] bound prover limit=%s res=%d conf=%llu\n", elapsed_sec(t_start),
+                             glassmax::u128_to_str(limit).c_str(), res,
+                             static_cast<unsigned long long>(CaDiCaL::GlassBox::conflicts(s)));
+            }
+            if (res == 20) return true;
+            if (res != 10) return false;
+            coord.try_model(extract_model_from(s));
+            sync_primal_bound();
+            harden_above_gap();
+            CaDiCaL::GlassBox::set_saved_model_phases(s, coord.best_model, wcnf.orig_vars);
+        }
+        return false;
+    };
+
+    if (force_bound_prover && ub_prover && !should_stop() && !coord.optimal_by_bounds() && run_ub_prover(1e6)) {
+        coord.claim_optimum("bound_prover", true, format_stats("bound_prover").c_str());
     }
 
     // S1: Fast Core-Boost OLL Probe (deterministic 2500-conflict cap, adaptive extension when productive!)
@@ -5161,16 +5222,16 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Phase 3B (Weighted Anytime & Exact Track): 5-Arm Portfolio + WarmPolosat
-    enum Arm { ARM_SLS = 0, ARM_POLOSAT = 1, ARM_BEAVER_LNS = 2, ARM_LSU = 3, ARM_DUAL = 4, NUM_ARMS = 5 };
+    // Phase 3B (Weighted Anytime & Exact Track): 6-Arm Portfolio + WarmPolosat
+    enum Arm { ARM_SLS = 0, ARM_POLOSAT = 1, ARM_BEAVER_LNS = 2, ARM_LSU = 3, ARM_DUAL = 4, ARM_PROVER = 5, NUM_ARMS = 6 };
     double sls_seed = (relax_overhead > 2.0) ? 0.45 : 0.34;
     double dual_seed = exact_track ? 0.40 : 0.08;
-    double arm_yield[NUM_ARMS] = {sls_seed, 0.38, 0.28, 0.30, dual_seed};
-    int arm_empty_streak[NUM_ARMS] = {0, 0, 0, 0, 0};
-    int arm_pulls[NUM_ARMS] = {0, 0, 0, 0, 0};
-    double arm_work_scale[NUM_ARMS] = {1.0, 1.0, 1.0, 1.0, 1.0};
+    double arm_yield[NUM_ARMS] = {sls_seed, 0.38, 0.28, 0.30, dual_seed, 0.0};
+    int arm_empty_streak[NUM_ARMS] = {};
+    int arm_pulls[NUM_ARMS] = {};
+    double arm_work_scale[NUM_ARMS] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
 
-    double arm_seconds[NUM_ARMS] = {0.0, 0.0, 0.0, 0.0, 0.0};
+    double arm_seconds[NUM_ARMS] = {};
 
     bool warm_tot_refused = false;
     int epoch = 0;
@@ -5190,16 +5251,21 @@ int main(int argc, char** argv) {
             coord.has_model && !init_obj.empty(),
             use_beaver && coord.has_model && primal_allowed && !init_obj.empty(),
             coord.has_model && (primal_allowed || (exact_track && all_init_unit && !warm_tot_refused)) && !init_obj.empty(),
-            allow_dual_now
+            allow_dual_now,
+            ub_prover != nullptr
         };
 
         int chosen = -1;
         double best_score = -1.0;
         // The exact track is about the proof. Core-guided search and the
-        // upper-bound search get fixed shares of the time, and the steps that only
+        // upper-bound searches get fixed shares of the time, and the steps that only
         // look for better solutions get the rest. Pick the arm furthest behind.
+        // The unweighted ARM_LSU continues from the cores found so far, which is strong
+        // for small gaps. ARM_PROVER starts afresh and does better when cores are poor.
         if (exact_track) {
-            static constexpr double kShare[NUM_ARMS] = {0.06, 0.05, 0.04, 0.25, 0.60};
+            static constexpr double kShares[2][NUM_ARMS] = {{0.04, 0.04, 0.02, 0.05, 0.60, 0.25},
+                                                            {0.04, 0.04, 0.02, 0.20, 0.50, 0.20}};
+            const double* kShare = kShares[all_init_unit ? 1 : 0];
             double total = 0.0, avail_share = 0.0;
             for (int a = 0; a < NUM_ARMS; ++a) {
                 if (!avail[a]) continue;
@@ -5271,6 +5337,10 @@ int main(int argc, char** argv) {
                 harden_above_gap();
             } else if (exact_track && all_init_unit) {
                 warm_tot_refused = true;
+            }
+        } else if (chosen == ARM_PROVER) {
+            if (run_ub_prover(std::min(30.0, 3.0 * std::sqrt(mult)))) {
+                coord.claim_optimum("bound_prover", true, format_stats("bound_prover").c_str());
             }
         } else if (chosen == ARM_LSU) {
             if (exact_track && all_init_unit && try_activate_warm_tot()) {

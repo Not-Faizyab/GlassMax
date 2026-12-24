@@ -314,7 +314,9 @@ public:
             if (w > 0) items.push_back({std::min<uint64_t>(w, cap_sum), b});
         }
         if (items.empty()) return false;
-        std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+        // Keep the given order among equal weights. Neighbouring penalties usually belong
+        // together, and proofs get far longer when a counter mixes them up.
+        std::stable_sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
             return a.first < b.first;
         });
 
