@@ -161,21 +161,40 @@ struct NuWLSEngine {
         if (n <= 0 || ns_raw == 0) return false;
         const size_t hl = wcnf.hard_lits.size();
         const size_t sl = wcnf.soft_lits.size();
-        if (hl + sl > 45000000ULL) return false;
+        if (hl + sl > 2000000000ULL) return false;  // Positions are 32-bit numbers.
         const __uint128_t est_bytes =
-            static_cast<__uint128_t>(hl) * 16ULL +
-            static_cast<__uint128_t>(sl) * 16ULL +
+            static_cast<__uint128_t>(hl + sl) * 8ULL +               // The clauses and where each literal occurs.
             static_cast<__uint128_t>(nh_raw + ns_raw) * 32ULL +
             static_cast<__uint128_t>(n) * 96ULL;
         const __uint128_t est_mb128 = ((est_bytes + ((1ULL << 20) - 1ULL)) >> 20) + 16ULL;
         const size_t est_mb = (est_mb128 > static_cast<__uint128_t>(std::numeric_limits<size_t>::max()))
                                   ? std::numeric_limits<size_t>::max()
                                   : static_cast<size_t>(est_mb128);
-        return glassmax::rss_budget_ok(est_mb);
+        if (glassmax::rss_budget_ok(est_mb)) return true;
+        // On large formulas this search finds most of the improvements. It may take more
+        // of a small machine than other structures, but not enough to end the run.
+        const size_t rss = glassmax::current_rss_mb();
+        size_t total_mb = 0, avail_mb = 0;
+        glassmax::system_ram_mb(total_mb, avail_mb, rss);
+        return total_mb > 0 && rss + est_mb < total_mb * 7 / 10 && est_mb + 1024 < avail_mb;
     }
 
     bool is_ready() const {
         return built && build_state == BuildState::BUILT && ready && ns > 0;
+    }
+
+    bool open_with_softs = false;  // How the very first assignment is made.
+
+    // Give the memory back. The search cannot be used afterwards.
+    void release() {
+        reset_partial_build();
+        for (auto* v : {&h_sat, &s_sat, &h_xor, &s_xor, &pos_h, &pos_s, &good_vars, &pos_good}) std::vector<int32_t>().swap(*v);
+        for (auto* v : {&h_w, &s_w_np, &h_score, &base_s_score, &cl_score}) std::vector<double>().swap(*v);
+        for (auto* v : {&unsat_h, &unsat_s, &cl_sel_times}) std::vector<uint32_t>().swap(*v);
+        std::vector<uint64_t>().swap(last_flip);
+        state_init = false;
+        built = true;
+        build_state = BuildState::REFUSED_BUDGET;
     }
 
     bool eligible() const {
@@ -699,7 +718,9 @@ struct NuWLSEngine {
     }
 
     // NuWLS Hard-Unit Decimation Initialization
-    void decimation_fill(const std::vector<uint8_t>* keep_mask = nullptr) {
+    // With 'follow_softs', open variables take the value their soft unit clauses want, heavy
+    // ones first. Hard clauses still decide wherever they leave no choice.
+    void decimation_fill(const std::vector<uint8_t>* keep_mask = nullptr, bool follow_softs = false) {
         if (!ready) return;
         std::vector<int8_t> dval(static_cast<size_t>(n) + 1, -1);
         std::vector<uint32_t> h_rem(nh, 0);
@@ -746,6 +767,16 @@ struct NuWLSEngine {
         unass.reserve(n);
         for (int v = 1; v <= n; ++v) if (dval[v] == -1) unass.push_back(v);
         std::shuffle(unass.begin(), unass.end(), rng);
+        std::vector<double> wish;
+        if (follow_softs) {
+            wish.assign(static_cast<size_t>(n) + 1, 0.0);
+            for (uint32_t ci = 0; ci < ns; ++ci) {
+                if (s_cl_off[ci + 1] - s_cl_off[ci] != 1U) continue;
+                const int l = s_cl_lits[s_cl_off[ci]];
+                wish[std::abs(l)] += (l > 0) ? tuned_soft_w[ci] : -tuned_soft_w[ci];
+            }
+            std::stable_sort(unass.begin(), unass.end(), [&](int a, int b) { return std::abs(wish[a]) > std::abs(wish[b]); });
+        }
         size_t u_ptr = 0, hq = 0;
         uint64_t ops = 0;
 
@@ -765,7 +796,8 @@ struct NuWLSEngine {
             while (u_ptr < unass.size() && dval[unass[u_ptr]] != -1) ++u_ptr;
             if (u_ptr >= unass.size()) break;
             int v = unass[u_ptr++];
-            assign_var(v, static_cast<int8_t>(rng() & 1ULL));
+            const int8_t coin = static_cast<int8_t>(rng() & 1ULL);
+            assign_var(v, wish.empty() || wish[v] == 0.0 ? coin : static_cast<int8_t>(wish[v] > 0.0));
         }
         if (stopped()) return;
 
@@ -950,7 +982,7 @@ struct NuWLSEngine {
                 seeded = try_seed && seed_from_incumbent(coord.best_model, coord.ub);
                 if (!seeded) {
                     if (stopped()) return 0;
-                    decimation_fill(nullptr);
+                    decimation_fill(nullptr, open_with_softs);
                     if (!state_init || stopped()) return 0;
                     if (unsat_h.empty() && coord.try_model(val)) {
                         record_elite(coord.ub, coord.best_model);
@@ -1095,6 +1127,7 @@ struct NuWLSEngine {
         };
 
         uint64_t steps_since_imp = 0;
+        uint64_t last_soft_update = 0;
         uint64_t win_flips = 0;
         uint64_t win_feas = 0;
         double h_boost = 1.0;
@@ -1217,7 +1250,11 @@ struct NuWLSEngine {
                             sync_good(u);
                         }
                     }
-                    const bool update_soft = ns > 0 && unsat_h.empty();
+                    // A new soft weight means looking at every soft variable again. With very
+                    // many of them, wait until the moves in between have cost about as much.
+                    const bool weight_due = soft_vars.size() <= 200000 || (step - last_soft_update) * 256 >= soft_vars.size();
+                    const bool update_soft = ns > 0 && unsat_h.empty() && weight_due;
+                    if (update_soft) last_soft_update = step;
                     if (initial_stats && !is_weighted && !polish_only && coord.has_model && ns > 0) {
                         ++initial_stats->weight_update_opportunities;
                         const bool old_rule = unsat_h.empty();

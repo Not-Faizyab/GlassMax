@@ -62,6 +62,8 @@ static double seconds_to_deadline() {
     return std::chrono::duration<double>(g_global_deadline - std::chrono::steady_clock::now()).count();
 }
 static bool g_strict_mode = false;
+static constexpr size_t kHugeLiterals = 45000000;
+static constexpr size_t kMemoryPercent = 72;  // With a solution in hand, stop above this share of the memory.
 
 // Exit codes required by the MaxSAT Evaluation. Input errors return 1 and
 // failed internal checks return 2.
@@ -581,7 +583,7 @@ static inline bool should_stop() {
             const size_t min_av = (total_mb > 0 && total_mb < 6144ULL)
                                       ? std::min<size_t>(384ULL, std::max<size_t>(32ULL, total_mb / 8ULL))
                                       : 384ULL;
-            if ((total_mb > 0 && rss > (total_mb * 56ULL) / 100ULL) ||
+            if ((total_mb > 0 && rss > (total_mb * kMemoryPercent) / 100ULL) ||
                 ((avail_mb > 0 || total_mb > 0) && avail_mb < min_av)) {
                 g_stop_requested = 1;
                 return true;
@@ -1322,6 +1324,7 @@ int main(int argc, char** argv) {
     bool force_dual_split = false;
     bool force_tight_bound = false;
     bool force_switch_proof = false;
+    bool force_huge = false;
     bool force_bound_prover = false;
     bool force_bnb = false;
     bool force_v3_cblsu = false;
@@ -1341,6 +1344,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--test-dual-split") == 0) force_dual_split = true;
         else if (std::strcmp(argv[i], "--test-tight-bound") == 0) force_tight_bound = true;
         else if (std::strcmp(argv[i], "--test-bound-prover") == 0) force_bound_prover = true;
+        else if (std::strcmp(argv[i], "--test-huge") == 0) force_huge = true;
         else if (std::strcmp(argv[i], "--test-switch-proof") == 0) force_switch_proof = true;
         else if (std::strcmp(argv[i], "--test-bnb") == 0) force_bnb = true;
         else if (std::strcmp(argv[i], "--test-v3-cblsu") == 0) force_v3_cblsu = true;
@@ -1659,6 +1663,36 @@ int main(int argc, char** argv) {
         if (wcnf.orig_vars <= 64) {
             if (!coord.optimal_by_bounds()) solve_bitboard_bnb(wcnf, coord);
             coord.claim_optimum("bitboard_bnb", true, nullptr);
+        }
+    }
+
+    // Loading a huge formula into the SAT solver can take a third of a short time limit.
+    // Local search needs only the clauses, so let it go first while it makes progress.
+    const bool huge_formula = force_huge || wcnf.hard_lits.size() > kHugeLiterals;
+    if (huge_formula && !exact_track && !force_lsu && !force_native_prop && !force_dual_split && nuwls.eligible() && !should_stop()) {
+        const double left = g_has_global_deadline ? seconds_to_deadline() : 300.0;
+        nuwls.open_with_softs = true;
+        local_search(std::numeric_limits<uint64_t>::max(), 0.5 * left, false, std::min(15.0, 0.12 * left), std::min(6.0, 0.1 * left));
+        if (trace) std::fprintf(stderr, "[t=%.3f] opening local search ub=%s reason=%s\n", elapsed_sec(t_start), coord.has_model ? glassmax::u128_to_str(coord.ub).c_str() : "-", nuwls.exit_reason);
+        // Both may not fit into memory. Then local search keeps going while it finds
+        // something, and makes room for the SAT solver afterwards.
+        const size_t sat_mb = (wcnf.num_hard() * 64 + wcnf.hard_lits.size() * 16) >> 20;
+        size_t total_mb = 0, avail_mb = 0;
+        const size_t rss = glassmax::current_rss_mb();
+        glassmax::system_ram_mb(total_mb, avail_mb, rss);
+        if (force_huge || (total_mb > 0 && (rss + sat_mb > total_mb * kMemoryPercent / 100 || sat_mb + 512 > avail_mb))) {
+            for (bool improved = coord.has_model; improved && !should_stop();) {
+                const __uint128_t before = coord.ub;
+                const double wait = std::min(20.0, 0.2 * (g_has_global_deadline ? seconds_to_deadline() : 100.0));
+                local_search(std::numeric_limits<uint64_t>::max(), 1e6, false, wait, wait);
+                improved = coord.ub < before;
+            }
+            if (!should_stop()) nuwls.release();
+            if (trace) std::fprintf(stderr, "[t=%.3f] made room for the SAT solver: %zu MB of %zu\n", elapsed_sec(t_start), sat_mb, total_mb);
+        }
+        if (should_stop()) {
+            if (coord.has_model) coord.emit_anytime_and_exit();
+            emit_unknown_and_exit();
         }
     }
 
