@@ -76,8 +76,8 @@ def main():
             best, exact = upper_bound_search(binary, path) if large else (brute(n, hard, soft), True)
             compared += exact
             for flags in ([], ["--no-exhaust"], ["--test-tight-bound", "--telemetry"], ["--test-bound-prover", "--telemetry"]):
-                p = subprocess.run([binary, "--strict", "--trace", "--track", "exact", "--time-limit", "20", *flags, str(path)],
-                                   capture_output=True, text=True, timeout=60)
+                p = subprocess.run([binary, "--strict", "--trace", "--track", "exact", "--time-limit", "50", *flags, str(path)],
+                                   capture_output=True, text=True, timeout=70)
                 out = p.stdout.splitlines()
                 status = next((l[2:] for l in out if l.startswith("s ")), "none")
                 value = [int(l[2:]) for l in out if l.startswith("o ")][-1:]

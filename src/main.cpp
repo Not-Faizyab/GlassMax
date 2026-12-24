@@ -1319,8 +1319,6 @@ int main(int argc, char** argv) {
     bool force_dual_split = false;
     bool force_tight_bound = false;
     bool force_bound_prover = false;
-    bool shrink_cap = true;    // Exact track: limit the time spent shrinking cores.
-    bool quick_shrink = true;  // Exact track: shrink cores by unit propagation first.
     bool force_bnb = false;
     bool force_v3_cblsu = false;
     bool force_v3_bmo_w = false;
@@ -1339,8 +1337,6 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--test-dual-split") == 0) force_dual_split = true;
         else if (std::strcmp(argv[i], "--test-tight-bound") == 0) force_tight_bound = true;
         else if (std::strcmp(argv[i], "--test-bound-prover") == 0) force_bound_prover = true;
-        else if (std::strcmp(argv[i], "--test-full-shrink") == 0) shrink_cap = false;
-        else if (std::strcmp(argv[i], "--test-no-quick-shrink") == 0) quick_shrink = false;
         else if (std::strcmp(argv[i], "--test-bnb") == 0) force_bnb = true;
         else if (std::strcmp(argv[i], "--test-v3-cblsu") == 0) force_v3_cblsu = true;
         else if (std::strcmp(argv[i], "--test-v3-bmo-w") == 0) force_v3_bmo_w = true;
@@ -3123,6 +3119,10 @@ int main(int argc, char** argv) {
     // 6. Shuffled Trimming + Single-Pass Deletion Minimization (Fable Section 4!)
     std::mt19937 trim_rng(20270801U);
     double minimize_seconds = 0.0, core_seconds = 0.0;
+    // Shrinking and exhaustion ask whether a query fails quickly. Without this limit, a
+    // query that does not fail ends in a full assignment, which is slow on large formulas.
+    constexpr int kCheckDecisions = 1000;
+    const bool cheap_checks = exact_track && nh > 100000;
     auto minimize_core = [&](std::vector<int>& core, uint64_t core_confs) {
         if (!use_min || core.size() <= 1 || should_stop()) return;
         SignalTerminator min_term;
@@ -3135,16 +3135,11 @@ int main(int argc, char** argv) {
         } charge{minimize_seconds, min_start};
         auto limited_solve = [&](int confs) {
             dual_solver.limit("conflicts", confs);
+            if (cheap_checks) dual_solver.limit("decisions", kCheckDecisions);
             const int res = dual_solver.solve();
             dual_solver.limit("conflicts", -1);
+            if (cheap_checks) dual_solver.limit("decisions", -1);
             return res;
-        };
-        // A literal that cannot be dropped shows up as a satisfiable query. On a large
-        // formula its full assignment costs far more than finding the core did, so the
-        // exact track shrinks with a share of the time that core extraction takes.
-        constexpr double min_share = 0.5;
-        auto over_budget = [&]() {
-            return exact_track && shrink_cap && minimize_seconds + elapsed_sec(min_start) > 0.5 + min_share * core_seconds;
         };
         
         int trim_budget = std::clamp(static_cast<int>(core_confs / 4 + 35), 40, 180);
@@ -3168,7 +3163,7 @@ int main(int argc, char** argv) {
 
         // Drop what unit propagation alone proves unnecessary. This never builds a full
         // assignment, so it stays cheap on large formulas and for large cores.
-        if (exact_track && quick_shrink && core.size() > 2) {
+        if (exact_track && core.size() > 2) {
             std::sort(core.begin(), core.end(), [&](int a, int b) {
                 auto ia = active_w.find(a), ib = active_w.find(b);
                 const __uint128_t wa = ia == active_w.end() ? 0 : ia->second, wb = ib == active_w.end() ? 0 : ib->second;
@@ -3199,7 +3194,7 @@ int main(int argc, char** argv) {
         if (core.size() > 20) {
             size_t chunk = std::max<size_t>(4, core.size() / 8);
             size_t pos = 0;
-            while (pos < core.size() && core.size() > 12 && !should_stop() && !over_budget()) {
+            while (pos < core.size() && core.size() > 12 && !should_stop()) {
                 size_t end = std::min(core.size(), pos + chunk);
                 for (size_t j = 0; j < core.size(); ++j) {
                     if (j < pos || j >= end) dual_solver.assume(-core[j]);
@@ -3221,13 +3216,16 @@ int main(int argc, char** argv) {
 
         std::unordered_set<int> essential;
         int attempts = 0;
+        int undecided = 0;  // Checks in a row that ran out of budget: the rest rarely do better.
         size_t i = 0;
-        while (i < core.size() && core.size() > 2 && attempts < 24 && !should_stop() && !over_budget()) {
+        while (i < core.size() && core.size() > 2 && attempts < 24 && !should_stop() &&
+               !(cheap_checks && undecided >= 3)) {
             int cand = core[i];
             if (essential.count(cand)) { ++i; continue; }
             ++attempts;
             for (size_t j = 0; j < core.size(); ++j) if (j != i) dual_solver.assume(-core[j]);
             int mres = limited_solve(conf_budget);
+            undecided = mres == 0 ? undecided + 1 : 0;
             if (mres == 20) {
                 std::vector<int> shrunk; shrunk.reserve(core.size() - 1);
                 for (size_t j = 0; j < core.size(); ++j) {
@@ -3264,12 +3262,14 @@ int main(int argc, char** argv) {
         __uint128_t total_below = 0;
         for (__uint128_t w : wts) total_below += w;
         __uint128_t prefix_sum = 0;
+        __uint128_t lexicographic = 0;
         for (size_t i = 0; i < wts.size(); ) {
             __uint128_t w = wts[i];
             size_t j = i;
             while (j < wts.size() && wts[j] == w) { prefix_sum += wts[j]; ++j; }
             __uint128_t suffix_sum = total_below - prefix_sum;
             if (w > suffix_sum && j < wts.size()) {
+                if (exact_track) { lexicographic = w; break; }
                 strat_thresh = w;  // Exact lexicographic tier!
                 return;
             }
@@ -3285,7 +3285,9 @@ int main(int argc, char** argv) {
                 if (distinct_cnt >= 3 && i >= wts.size() / 6) break;
             }
         }
-        strat_thresh = std::max<__uint128_t>(1, std::min<__uint128_t>(wts[0], std::max<__uint128_t>(cand, strat_thresh / 2)));
+        // A lexicographic tier far down the list would skip every level above it, and
+        // cores of mixed weights raise the bound only by their lightest member.
+        strat_thresh = std::max<__uint128_t>({1, lexicographic, std::min<__uint128_t>(wts[0], std::max<__uint128_t>(cand, strat_thresh / 2))});
     };
 
     double exhaust_hit_rate = 0.5;
@@ -3660,9 +3662,9 @@ int main(int argc, char** argv) {
                     }
 
                     if (trace) {
-                        std::fprintf(stderr, "[t=%.3f]   core#%llu sz=%zu wmin=%s\n",
+                        std::fprintf(stderr, "[t=%.3f]   core#%llu sz=%zu wmin=%s shrink=%.2fs find=%.2fs\n",
                                      elapsed_sec(t_start), static_cast<unsigned long long>(cores_found),
-                                     core.size(), glassmax::u128_to_str(w_min).c_str());
+                                     core.size(), glassmax::u128_to_str(w_min).c_str(), minimize_seconds, core_seconds);
                     }
 
                     // Record original-soft core for dual multipliers, dual ascent, and NativeBoundPropagator (I7)
@@ -3758,8 +3760,10 @@ int main(int argc, char** argv) {
                                     ScopedTerminator ex_g(dual_solver, &ex_t);
                                     dual_solver.assume(-out_k);
                                     dual_solver.limit("conflicts", exhaust_budget);
+                                    if (cheap_checks) dual_solver.limit("decisions", kCheckDecisions);
                                     eres = dual_solver.solve();
                                     dual_solver.limit("conflicts", -1);
+                                    if (cheap_checks) dual_solver.limit("decisions", -1);
                                 }
 
                                 if (eres == 20) {
@@ -5236,6 +5240,7 @@ int main(int argc, char** argv) {
     double arm_work_scale[NUM_ARMS] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
 
     double arm_seconds[NUM_ARMS] = {};
+    double dual_eta = std::numeric_limits<double>::infinity();  // Time to close the gap at the latest rate.
 
     bool warm_tot_refused = false;
     int epoch = 0;
@@ -5269,7 +5274,11 @@ int main(int argc, char** argv) {
         if (exact_track) {
             static constexpr double kShares[2][NUM_ARMS] = {{0.04, 0.04, 0.02, 0.05, 0.60, 0.25},
                                                             {0.04, 0.04, 0.02, 0.20, 0.50, 0.20}};
-            const double* kShare = kShares[all_init_unit ? 1 : 0];
+            // A core-guided proof that is on course to finish in time gets most of it.
+            const double left = g_has_global_deadline ? seconds_to_deadline() : 600.0;
+            double kShare[NUM_ARMS];
+            std::copy_n(kShares[all_init_unit ? 1 : 0], static_cast<int>(NUM_ARMS), kShare);
+            if (dual_eta < left) kShare[ARM_DUAL] = 4.0;
             double total = 0.0, avail_share = 0.0;
             for (int a = 0; a < NUM_ARMS; ++a) {
                 if (!avail[a]) continue;
@@ -5384,7 +5393,12 @@ int main(int argc, char** argv) {
         __uint128_t d_ub = (coord.has_model && coord.ub < ub_before) ? (ub_before - coord.ub) : 0;
         __uint128_t d_lb = (coord.real_lb_128() > lb_before) ? (coord.real_lb_128() - lb_before) : 0;
         bool productive = (d_ub > 0 || d_lb > 0);
-        arm_seconds[chosen] += elapsed_sec(arm_start);
+        const double arm_time = elapsed_sec(arm_start);
+        arm_seconds[chosen] += arm_time;
+        if (chosen == ARM_DUAL) {
+            const double gap_left = coord.ub > coord.real_lb_128() ? static_cast<double>(coord.ub - coord.real_lb_128()) : 0.0;
+            dual_eta = d_lb > 0 ? gap_left * arm_time / static_cast<double>(d_lb) : std::numeric_limits<double>::infinity();
+        }
 
         double lb_weight = exact_track ? 1.0 : 0.02;
         double frac_closed = (static_cast<double>(d_ub) + lb_weight * static_cast<double>(d_lb)) / static_cast<double>(gap_before);
