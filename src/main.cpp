@@ -4766,9 +4766,9 @@ int main(int argc, char** argv) {
             if (!warm_tot_active) {
                 bool uw_sls_done = !nuwls.eligible() || nuwls.last_call_infeas_stall || uw_empty[UW_SLS] >= 1;
                 bool lns_cooled = uw_sls_done && (uw_no_imp_epochs >= 2 || uw_empty[UW_WIN_LNS] >= 1);
-                uint64_t full_uw_cap = std::clamp<uint64_t>(
-                    std::max<uint64_t>(650000ULL, static_cast<uint64_t>((nh + init_obj.size()) * 2ULL)),
-                    350000ULL, 1200000ULL);
+                // Without this counter the strongest search is not available. Up to a few
+                // million clauses it pays off. Larger ones slow down everything else.
+                const uint64_t full_uw_cap = 2500000ULL;
                 uint64_t dyn_cap = lns_cooled ? full_uw_cap : upfront_tot_cap;
                 try_activate_warm_tot(dyn_cap);
             }
