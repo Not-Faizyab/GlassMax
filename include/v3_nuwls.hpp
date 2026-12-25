@@ -1070,7 +1070,7 @@ struct NuWLSEngine {
 
         // Accepting a model reads every clause, hard and soft. On a large formula
         // keep the best candidate and hand it over about once per second.
-        const bool batch_verify = static_cast<uint64_t>(nh) + coord.wcnf.num_soft() > 400000ULL;
+        const bool batch_verify = static_cast<uint64_t>(nh) + ns_raw > 400000ULL;
         bool has_pending_best = false;
         __uint128_t pending_best_cost = coord.has_model ? coord.ub : NO_UB;
         std::vector<int8_t> pending_best_model;
