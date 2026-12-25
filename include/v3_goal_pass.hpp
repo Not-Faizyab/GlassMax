@@ -65,15 +65,15 @@ public:
             for (int lit : decided_) solver.assume(lit);
             for (size_t i = next_; i < end; ++i) solver.assume(-order_[i].second);
             // On a slow formula the effort is limited by time instead of conflicts.
-            const double patience = std::max(0.1, seconds / 8.0), remaining = left();
-            auto term = make_term(std::min(patience, remaining));
+            const double remaining = left();
+            auto term = make_term(std::min(kPatience, remaining));
             solver.connect_terminator(term.get());
             CaDiCaL::GlassBox::set_torc_enabled(solver, true);
             const uint64_t before = CaDiCaL::GlassBox::conflicts(solver);
             solver.limit("conflicts", kEffort);
             const int result = solver.solve();
             const bool hurried = result == 0 && CaDiCaL::GlassBox::conflicts(solver) - before < kEffort;
-            const bool gave_up = hurried && remaining < patience;
+            const bool gave_up = hurried && remaining < kPatience;
             cut_short += hurried && !gave_up;
             bool dead_end = result == 20;
             for (size_t i = next_; dead_end && i < end; ++i) dead_end = !solver.failed(-order_[i].second);
@@ -115,11 +115,13 @@ public:
         CaDiCaL::GlassBox::set_reuse_assumptions(solver, false);
         // Other searches start from the best solution, not from where the pass is now.
         if (coord.has_model) CaDiCaL::GlassBox::set_saved_model_phases(solver, coord.best_model, orig_vars);
+        CaDiCaL::GlassBox::forget_target_phases(solver);
         return gains;
     }
 
 private:
     static constexpr uint64_t kEffort = 1000;  // conflicts per penalty
+    static constexpr double kPatience = 0.35;  // seconds per penalty
 
     template <typename CoordT, typename SatLitFn>
     Cost best_cost(const CoordT& coord, const std::vector<std::pair<Cost, int>>& penalties, SatLitFn& avoided) {

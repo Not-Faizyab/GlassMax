@@ -209,6 +209,13 @@ void GlassBox::set_torc_targets(Solver& s, const std::vector<int>& obj_lits) {
     }
 }
 
+void GlassBox::forget_target_phases(Solver& s) {
+    Internal* in = s.internal;
+    in->clear_phases(in->phases.target);
+    in->clear_phases(in->phases.best);
+    in->target_assigned = in->best_assigned = 0;
+}
+
 void GlassBox::set_torc_enabled(Solver& s, bool enabled) {
     s.internal->torc_enabled = enabled;
 }

@@ -4672,9 +4672,11 @@ int main(int argc, char** argv) {
     // better ones. So the pass does most of its work here and goes on while it pays off.
     if (!goals.empty() && !force_lsu && !force_native_prop && coord.has_model) {
         const double turn = g_has_global_deadline ? std::clamp(0.05 * seconds_to_deadline(), 0.2, 6.0) : 1.0;
+        // Other searches may be faster even while this one finds something, so it must end.
+        const double most = g_has_global_deadline ? 0.2 * seconds_to_deadline() : 20.0;
         int barren = 0;
         uint64_t last_gain = 0;  // pass that found the last better solution
-        while (!should_stop() && !coord.optimal_by_bounds() && !goal_pass.too_slow() &&
+        while (!should_stop() && !coord.optimal_by_bounds() && !goal_pass.too_slow() && goal_seconds < most &&
                (force_goals ? goal_pass.passes < 12 : barren < 2 && goal_pass.passes < last_gain + 4)) {
             const uint64_t met = goal_pass.met;
             if (goal_turn(turn, [&]() {})) {
@@ -4687,12 +4689,13 @@ int main(int argc, char** argv) {
     }
     const auto t_goals = std::chrono::steady_clock::now();
     const double opening_goal_seconds = goal_seconds;
-    // Later turns go on while they pay off and otherwise get a small share of the time.
+    // Later turns get a small share of the time, less and less while they find nothing.
+    int barren_goal_turns = 0;
     auto goal_turns = [&](auto&& tighten) {
         while (!goals.empty() && !should_stop() && coord.has_model && !coord.optimal_by_bounds() &&
                !goal_pass.too_slow() &&
-               goal_seconds - opening_goal_seconds <= 0.12 * elapsed_sec(t_goals)) {
-            while (goal_turn(3.0, tighten) && !goal_pass.too_slow() && !should_stop() && !coord.optimal_by_bounds()) {}
+               goal_seconds - opening_goal_seconds <= 0.12 / (1.0 + barren_goal_turns) * elapsed_sec(t_goals)) {
+            barren_goal_turns = goal_turn(3.0, tighten) ? 0 : barren_goal_turns + 1;
         }
     };
 
