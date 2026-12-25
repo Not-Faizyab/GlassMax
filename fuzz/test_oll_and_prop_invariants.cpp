@@ -216,24 +216,29 @@ void test_oll_ownership_splits_and_failures() {
         assert(!OllResidualBook::advance_if_totalizer(o1, 2, ds2, nv2, tots2, owner2, aw2, hard2, pfix2));
         owner2[o2] = {0, 2};  // Restore valid owner
 
-        // Already-consumed successor rejection: owner exists but active_w missing!
-        int saved_o2_w = static_cast<int>(aw2[o2]);
+        // A successor whose weight earlier cores used up becomes active again with the new weight.
+        const auto saved_o2_w = aw2[o2];
         aw2.erase(o2);
-        assert(!OllResidualBook::preflight_tot_advance(o1, ds2, nv2, tots2, owner2, aw2, hard2, pfix2));
-        assert(!OllResidualBook::advance_if_totalizer(o1, 2, ds2, nv2, tots2, owner2, aw2, hard2, pfix2));
+        assert(OllResidualBook::preflight_tot_advance(o1, ds2, nv2, tots2, owner2, aw2, hard2, pfix2));
+        assert(OllResidualBook::advance_if_totalizer(o1, 2, ds2, nv2, tots2, owner2, aw2, hard2, pfix2));
+        assert(aw2[o2] == 2);
         aw2[o2] = saved_o2_w;
 
-        // Hardened / fixed-false successor rejection: must NOT reactivate hardened_lits or fixed(-lit)!
+        // A successor that is hardened or false never costs anything: the advance is fine,
+        // but it must not receive weight.
+        aw2.erase(o2);
         hard2.insert(o2);
-        assert(!OllResidualBook::preflight_tot_advance(o1, ds2, nv2, tots2, owner2, aw2, hard2, pfix2));
-        assert(!OllResidualBook::advance_if_totalizer(o1, 2, ds2, nv2, tots2, owner2, aw2, hard2, pfix2));
+        assert(OllResidualBook::preflight_tot_advance(o1, ds2, nv2, tots2, owner2, aw2, hard2, pfix2));
+        assert(OllResidualBook::advance_if_totalizer(o1, 2, ds2, nv2, tots2, owner2, aw2, hard2, pfix2));
+        assert(!aw2.count(o2));
         hard2.erase(o2);
 
         ds2.add(-o2);
         ds2.add(0);
         assert(ds2.fixed(o2) == -1);
-        assert(!OllResidualBook::preflight_tot_advance(o1, ds2, nv2, tots2, owner2, aw2, hard2, pfix2));
-        assert(!OllResidualBook::advance_if_totalizer(o1, 2, ds2, nv2, tots2, owner2, aw2, hard2, pfix2));
+        assert(OllResidualBook::preflight_tot_advance(o1, ds2, nv2, tots2, owner2, aw2, hard2, pfix2));
+        assert(OllResidualBook::advance_if_totalizer(o1, 2, ds2, nv2, tots2, owner2, aw2, hard2, pfix2));
+        assert(!aw2.count(o2));
 
         // Stale output / invalid tid / invalid bound rejection
         owner2[999999] = {99, 1};  // bad tid
