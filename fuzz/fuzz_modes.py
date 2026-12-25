@@ -285,6 +285,7 @@ def main() -> int:
     ap.add_argument("--bnb", type=int, default=30)
     ap.add_argument("--strict-default", type=int, default=30)
     ap.add_argument("--huge", type=int, default=40)
+    ap.add_argument("--goals", type=int, default=40)
     ap.add_argument("--oracle-128", type=int, default=40)
     args = ap.parse_args()
 
@@ -297,6 +298,8 @@ def main() -> int:
     rc |= run_batch(args.solver_bin, ["--test-bnb"], args.bnb, 55000, weighted=True, pure_soft=True)
     rc |= run_batch(args.solver_bin, [], args.strict_default, 60000, weighted=True)
     rc |= run_batch(args.solver_bin, ["--test-huge", "--time-limit", "8"], args.huge, 80000, weighted=True)
+    rc |= run_batch(args.solver_bin, ["--test-goals", "--time-limit", "8"], args.goals, 90000, weighted=True)
+    rc |= run_batch(args.solver_bin, ["--test-goals", "--time-limit", "8"], args.goals, 95000, weighted=False)
     rc |= run_batch(args.solver_bin, ["--track", "exact"], args.oracle_128, 70000, weighted=True, huge_weights=True)
     rc |= check_branch_hits(args.solver_bin)
     return rc

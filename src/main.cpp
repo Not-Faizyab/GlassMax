@@ -36,6 +36,7 @@
 #include "v3_soft_search.hpp"
 #include "v3_oll_prop.hpp"
 #include "v3_count_bound.hpp"
+#include "v3_goal_pass.hpp"
 #include "wcnf.hpp"
 
 using namespace glassmax;
@@ -1327,6 +1328,7 @@ int main(int argc, char** argv) {
     bool force_switch_proof = false;
     bool force_huge = false;
     bool force_count_bound = false;
+    bool force_goals = false;
     bool force_bound_prover = false;
     bool force_bnb = false;
     bool force_v3_cblsu = false;
@@ -1348,6 +1350,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--test-bound-prover") == 0) force_bound_prover = true;
         else if (std::strcmp(argv[i], "--test-huge") == 0) force_huge = true;
         else if (std::strcmp(argv[i], "--test-count-bound") == 0) force_count_bound = true;
+        else if (std::strcmp(argv[i], "--test-goals") == 0) force_goals = true;
         else if (std::strcmp(argv[i], "--test-switch-proof") == 0) force_switch_proof = true;
         else if (std::strcmp(argv[i], "--test-bnb") == 0) force_bnb = true;
         else if (std::strcmp(argv[i], "--test-v3-cblsu") == 0) force_v3_cblsu = true;
@@ -1739,6 +1742,8 @@ int main(int argc, char** argv) {
     std::vector<size_t> reif_soft_idx;
     reif_soft_idx.reserve(non_unit_softs);
 
+    std::vector<int> file_order;  // penalties as the formula lists them
+    file_order.reserve(ns_total);
     auto add_obj_lit = [&](int b, __uint128_t sw) {
         if (sw == 0) return;
         auto opp = active_w.find(-b);
@@ -1749,7 +1754,7 @@ int main(int argc, char** argv) {
             opp->second -= cancel;
             if (opp->second == 0) active_w.erase(opp);
         }
-        if (sw > 0) active_w[b] += sw;
+        if (sw > 0 && (active_w[b] += sw) == sw) file_order.push_back(b);
     };
 
     for (size_t i = 0; i < ns_total; ++i) {
@@ -4597,10 +4602,22 @@ int main(int argc, char** argv) {
     auto* mutation_stats = g_telemetry.enabled ? &g_telemetry.mutations : nullptr;
     auto* tiers = g_telemetry.enabled ? &g_telemetry.tiers : nullptr;
     size_t obv_wave_id = 0;
+    std::vector<std::pair<__uint128_t, int>> goals;  // penalties as the formula lists them
+    // With few penalties a search with an exact cost counter is stronger. On unweighted
+    // formulas the pass brought nothing overall.
+    if (force_goals || (!exact_track && !all_init_unit && init_obj.size() > 4000)) {
+        goals.reserve(init_obj.size());
+        std::unordered_set<int> listed;
+        listed.reserve(init_obj.size() * 2);
+        for (int b : file_order) {
+            const auto it = init_w_map.find(b);
+            if (it != init_w_map.end() && listed.insert(b).second) goals.emplace_back(it->second, b);
+        }
+    }
     if (!force_lsu && !force_native_prop && !should_stop() && coord.has_model && !coord.optimal_by_bounds()) {
         int obv_waves = all_init_unit ? 1 : 2;
         int obv_conf = all_init_unit ? 8000 : 18000;
-        double obv_wall = all_init_unit ? 4.00 : 6.00;
+        double obv_wall = all_init_unit || !goals.empty() ? 4.00 : 6.00;
         for (int ow = 0; ow < obv_waves; ++ow) {
             if (should_stop() || coord.optimal_by_bounds()) break;
             __uint128_t ub0 = coord.ub;
@@ -4623,6 +4640,61 @@ int main(int argc, char** argv) {
             if (coord.ub == ub0) break;
         }
     }
+
+    glassmax_v3::GoalPass goal_pass;
+    double goal_seconds = 0.0;
+    // One turn of the goal pass. Returns whether it found a better solution.
+    auto goal_turn = [&](double seconds, auto&& tighten) -> bool {
+        const auto start = std::chrono::steady_clock::now();
+        const auto before = coord.ub;
+        {
+            ScopedVerifyCaller vc_obv(TelemetryStats::VC_OBV);
+            goal_pass.run(dual_solver, coord, wcnf.orig_vars, goals, sat_calls, seconds, extract_cb,
+                          lit_sat_cb, stop_cb, make_wall_term, tighten);
+        }
+        const bool better = coord.ub < before;
+        if (better && nuwls.eligible() && !should_stop() && !coord.optimal_by_bounds()) {
+            local_search(150000ULL, 0.25, true);
+            tighten();
+        }
+        goal_seconds += elapsed_sec(start);
+        if (trace)
+            std::fprintf(stderr, "[t=%.3f] goal pass %llu: calls=%llu met=%llu missed=%llu unknown=%llu ub=%s\n",
+                         elapsed_sec(t_start), static_cast<unsigned long long>(goal_pass.passes),
+                         static_cast<unsigned long long>(goal_pass.calls),
+                         static_cast<unsigned long long>(goal_pass.met),
+                         static_cast<unsigned long long>(goal_pass.missed),
+                         static_cast<unsigned long long>(goal_pass.unknown),
+                         glassmax::u128_to_str(coord.ub).c_str());
+        return better;
+    };
+    // The pass moves through solutions that are not better, and the search later insists on
+    // better ones. So the pass does most of its work here and goes on while it pays off.
+    if (!goals.empty() && !force_lsu && !force_native_prop && coord.has_model) {
+        const double turn = g_has_global_deadline ? std::clamp(0.05 * seconds_to_deadline(), 0.2, 6.0) : 1.0;
+        int barren = 0;
+        uint64_t last_gain = 0;  // pass that found the last better solution
+        while (!should_stop() && !coord.optimal_by_bounds() && !goal_pass.too_slow() &&
+               (force_goals ? goal_pass.passes < 12 : barren < 2 && goal_pass.passes < last_gain + 4)) {
+            const uint64_t met = goal_pass.met;
+            if (goal_turn(turn, [&]() {})) {
+                barren = 0;
+                last_gain = goal_pass.passes;
+            } else {
+                barren += goal_pass.met == met ? 2 : 1;
+            }
+        }
+    }
+    const auto t_goals = std::chrono::steady_clock::now();
+    const double opening_goal_seconds = goal_seconds;
+    // Later turns go on while they pay off and otherwise get a small share of the time.
+    auto goal_turns = [&](auto&& tighten) {
+        while (!goals.empty() && !should_stop() && coord.has_model && !coord.optimal_by_bounds() &&
+               !goal_pass.too_slow() &&
+               goal_seconds - opening_goal_seconds <= 0.12 * elapsed_sec(t_goals)) {
+            while (goal_turn(3.0, tighten) && !goal_pass.too_slow() && !should_stop() && !coord.optimal_by_bounds()) {}
+        }
+    };
 
     // Returns true once no better solution can exist.
     auto run_ub_prover = [&](double seconds) -> bool {
@@ -5118,6 +5190,12 @@ int main(int argc, char** argv) {
         int w_no_imp_epochs = 0;
 
         while (!coord.optimal_by_bounds()) {
+            // Once only better solutions are allowed, the pass cannot get anywhere here.
+            if (!w_engine.exact_rem_level0_committed)
+                goal_turns([&]() {
+                    w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
+                    w_engine.sync_exact_rem_bound(dual_solver, wcnf, coord, w_gcd);
+                });
             soft_search_turns();
             if (should_stop()) coord.emit_anytime_and_exit();
             ++w_epoch;

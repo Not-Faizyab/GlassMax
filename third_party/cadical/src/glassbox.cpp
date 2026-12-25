@@ -55,6 +55,10 @@ void GlassBox::set_chrono(Solver& s, bool on) {
     s.internal->opts.chrono = on ? 1 : 0;
 }
 
+void GlassBox::set_reuse_assumptions(Solver& s, bool on) {
+    s.internal->opts.ilb = on ? 1 : 0;
+}
+
 bool GlassBox::restore_around(Solver& s, const std::vector<int>& lits) {
     Internal* in = s.internal;
     External* ext = s.external;

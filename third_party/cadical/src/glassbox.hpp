@@ -21,6 +21,8 @@ struct GlassBox {
     static void set_stabilize_only(Solver& s, bool on);
     static bool is_stable(const Solver& s);
     static void set_chrono(Solver& s, bool on);
+    // Keep the trail of assumptions that the next call repeats in the same order.
+    static void set_reuse_assumptions(Solver& s, bool on);
     // Bring back clauses that simplification removed around these variables, so that
     // a propagator may watch them. Returns false if the formula became unsatisfiable.
     static bool restore_around(Solver& s, const std::vector<int>& lits);
