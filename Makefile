@@ -5,11 +5,11 @@ DBGFLAGS := -std=c++20 -g -O1 -fsanitize=address,undefined -Wall -Wextra -Iinclu
 LDFLAGS := -static
 CADICAL := third_party/cadical/build/libcadical.a
 TESTS := test_frontier2 test_glassbox_invariants test_encodings_invariants \
-         test_oll_and_prop_invariants test_encodings_diff test_nuwls_diff test_nuwls_restart
+         test_oll_and_prop_invariants test_encodings_diff test_nuwls_diff test_nuwls_restart test_count_bound
 TEST_BINS := $(addprefix build/,$(TESTS))
 DEPFLAGS = -MMD -MP -MF build/$(@F).d
 
-.PHONY: all debug test-frontier2 test-invariants test-regressions test-regressions-permitted test-simplify test-soft-only test-soft-search test-core-proofs test-heavy-softs test-submission clean
+.PHONY: all debug test-frontier2 test-invariants test-regressions test-regressions-permitted test-simplify test-soft-only test-soft-search test-core-proofs test-count-bound test-heavy-softs test-submission clean
 
 all: glassmax
 
@@ -60,6 +60,10 @@ test-soft-search: glassmax glassmax_dbg
 test-core-proofs: glassmax glassmax_dbg
 	python3 -u fuzz/test_core_proofs.py ./glassmax 24
 	python3 -u fuzz/test_core_proofs.py ./glassmax_dbg 6
+
+test-count-bound: glassmax glassmax_dbg
+	python3 -u fuzz/test_count_bound.py ./glassmax 24
+	python3 -u fuzz/test_count_bound.py ./glassmax_dbg 6
 
 test-heavy-softs: glassmax glassmax_dbg
 	python3 -u fuzz/test_heavy_softs.py ./glassmax 60

@@ -35,6 +35,7 @@
 #include "v3_order_init.hpp"
 #include "v3_soft_search.hpp"
 #include "v3_oll_prop.hpp"
+#include "v3_count_bound.hpp"
 #include "wcnf.hpp"
 
 using namespace glassmax;
@@ -1325,6 +1326,7 @@ int main(int argc, char** argv) {
     bool force_tight_bound = false;
     bool force_switch_proof = false;
     bool force_huge = false;
+    bool force_count_bound = false;
     bool force_bound_prover = false;
     bool force_bnb = false;
     bool force_v3_cblsu = false;
@@ -1345,6 +1347,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--test-tight-bound") == 0) force_tight_bound = true;
         else if (std::strcmp(argv[i], "--test-bound-prover") == 0) force_bound_prover = true;
         else if (std::strcmp(argv[i], "--test-huge") == 0) force_huge = true;
+        else if (std::strcmp(argv[i], "--test-count-bound") == 0) force_count_bound = true;
         else if (std::strcmp(argv[i], "--test-switch-proof") == 0) force_switch_proof = true;
         else if (std::strcmp(argv[i], "--test-bnb") == 0) force_bnb = true;
         else if (std::strcmp(argv[i], "--test-v3-cblsu") == 0) force_v3_cblsu = true;
@@ -4095,6 +4098,7 @@ int main(int argc, char** argv) {
 
     // True Core-Boosted Loandra LazyTotalizer on warm dual_solver
     glassmax_v3::LazyTotalizer warm_tot;
+    glassmax_v3::CountBound count_bound;  // the same limit without clauses
     bool warm_tot_active = false;
     bool warm_tot_core_boosted = false;
     bool warm_tot_level0_committed = false;
@@ -4117,6 +4121,10 @@ int main(int argc, char** argv) {
         if (!warm_tot_active || exact_track) return;
         uint64_t K = 0;
         if (!compute_warm_K(K)) return;
+        if (count_bound.active()) {
+            count_bound.set_limit(K);
+            return;
+        }
         if (K < warm_tot_committed_K && K < warm_tot.root_size()) {
             if (warm_tot.commit_unit_at_most(dual_solver, K)) {
                 warm_tot_committed_K = K;
@@ -4127,7 +4135,42 @@ int main(int argc, char** argv) {
 
     // Builds TRUE Core-Boosted Loandra LazyTotalizer (uses OLL residual space when smaller & valid,
     // else falls back to unfixed init_obj!). Zero gap<=24 restriction!
+    std::vector<int> init_obj_lits_vec;
+    init_obj_lits_vec.reserve(init_obj.size());
+    for (const auto& [w, b] : init_obj) init_obj_lits_vec.push_back(b);
+    // Switches the unweighted timed search to the clause-free limit.
+    auto activate_count_bound = [&]() -> bool {
+        if (warm_tot_active || exact_track || !all_init_unit || !coord.has_model ||
+            coord.optimal_by_bounds() || should_stop())
+            return warm_tot_active;
+        if (!CaDiCaL::GlassBox::restore_around(dual_solver, init_obj_lits_vec)) return false;
+        __uint128_t base = init_lb_scaled;
+        std::vector<int> free;
+        free.reserve(init_obj.size());
+        for (const auto& [w, b] : init_obj) {
+            (void)w;
+            const int fx = dual_solver.fixed(b);
+            if (fx == 0) free.push_back(b);
+            else if (fx == 1) ++base;
+        }
+        const __uint128_t lb = wcnf.base_cost + base * static_cast<__uint128_t>(w_gcd);
+        if (free.empty() || coord.ub <= lb) return false;
+        const __uint128_t K = (coord.ub - lb - 1) / static_cast<__uint128_t>(w_gcd);
+        // Every explanation has K literals. Beyond a thousand they teach the solver little.
+        if (K >= free.size() || (K > 1000 && !force_count_bound)) return false;
+        if (!count_bound.connect(dual_solver, free, static_cast<uint64_t>(K))) return false;
+        warm_tot_active = warm_tot_level0_committed = true;
+        warm_tot_core_boosted = false;
+        warm_tot_base_lb = base;
+        dual_halted_safely = true;
+        if (trace)
+            std::fprintf(stderr, "  [t=%.3f] count bound ACTIVE n=%zu K=%llu\n", elapsed_sec(t_start),
+                         free.size(), static_cast<unsigned long long>(K));
+        return true;
+    };
+
     auto try_activate_warm_tot = [&](uint64_t max_cl_override = 0ULL) -> bool {
+        if (force_count_bound && !exact_track && all_init_unit) return activate_count_bound();
         if (warm_tot_active || !all_init_unit || !coord.has_model || coord.optimal_by_bounds()) return warm_tot_active;
         if (should_stop()) return false;
         const auto pf_t0 = g_telemetry.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -4327,9 +4370,6 @@ int main(int argc, char** argv) {
     };
 
     // Single-Warm LazyTotalizer LSU slice with Alternating Torc (Optimal-Objective Polarity)!
-    std::vector<int> init_obj_lits_vec;
-    init_obj_lits_vec.reserve(init_obj.size());
-    for (const auto& [w, b] : init_obj) init_obj_lits_vec.push_back(b);
     int uw_lsu_step = 0;
 
     glassmax_v3::TorcController torc_ctrl;
@@ -4356,7 +4396,7 @@ int main(int argc, char** argv) {
                 CaDiCaL::GlassBox::clear_forced_phases(dual_solver);
                 return true;
             }
-            if (K >= warm_tot.root_size()) break;
+            if (K >= (count_bound.active() ? count_bound.size() : warm_tot.root_size())) break;
 
             double rem = safety_wall - elapsed_sec(t_wl);
             if (rem <= 0.03) break;
@@ -4766,14 +4806,17 @@ int main(int argc, char** argv) {
             if (!warm_tot_active) {
                 bool uw_sls_done = !nuwls.eligible() || nuwls.last_call_infeas_stall || uw_empty[UW_SLS] >= 1;
                 bool lns_cooled = uw_sls_done && (uw_no_imp_epochs >= 2 || uw_empty[UW_WIN_LNS] >= 1);
-                // Without this counter the strongest search is not available. Up to a few
-                // million clauses it pays off. Larger ones slow down everything else.
+                // Without this counter the strongest search is not available. A counter much
+                // larger than the formula takes over the solver's time, so then the limit
+                // is kept without clauses, or by a large counter if that does not suit.
                 const uint64_t full_uw_cap = 2500000ULL;
-                uint64_t dyn_cap = lns_cooled ? full_uw_cap : upfront_tot_cap;
-                try_activate_warm_tot(dyn_cap);
+                const uint64_t light_uw_cap = std::clamp<uint64_t>(nh, 1000000ULL, full_uw_cap);
+                if (!try_activate_warm_tot(lns_cooled ? light_uw_cap : upfront_tot_cap) && lns_cooled &&
+                    !activate_count_bound())
+                    try_activate_warm_tot(full_uw_cap);
             }
 
-            double uw_enc_ratio = warm_tot_active
+            double uw_enc_ratio = count_bound.active() ? 1.0 : warm_tot_active
                 ? static_cast<double>(warm_tot.clauses_added) / std::max<double>(10000.0, static_cast<double>(nh))
                 : 1e9;
             bool compact_tot = (warm_tot_active && uw_enc_ratio <= 0.40);
@@ -4855,7 +4898,8 @@ int main(int argc, char** argv) {
 
             if (chosen == UW_LSU) {
                 double w0 = solver_work_units(dual_solver);
-                double max_lsu_mult = !bloated_tot ? mult : std::min(4.0, mult);
+                // Without clauses the limit prunes less, so no single try gets very long.
+                double max_lsu_mult = count_bound.active() ? 1.0 : !bloated_tot ? mult : std::min(4.0, mult);
                 int base_c = compact_tot ? 64000 : (bloated_tot ? 16000 : 32000);
                 int conf_b = static_cast<int>(static_cast<double>(base_c) * max_lsu_mult);
                 double safety_w = !bloated_tot

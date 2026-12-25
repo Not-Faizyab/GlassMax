@@ -21,6 +21,9 @@ struct GlassBox {
     static void set_stabilize_only(Solver& s, bool on);
     static bool is_stable(const Solver& s);
     static void set_chrono(Solver& s, bool on);
+    // Bring back clauses that simplification removed around these variables, so that
+    // a propagator may watch them. Returns false if the formula became unsatisfiable.
+    static bool restore_around(Solver& s, const std::vector<int>& lits);
     static void set_phase_option(Solver& s, int phase_val);
     static void set_search_inproc(Solver& s, bool lucky, bool walk, bool elim, bool probe, bool vivify);
     static void disable_heavy_inproc(Solver& s);

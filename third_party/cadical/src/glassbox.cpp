@@ -55,6 +55,24 @@ void GlassBox::set_chrono(Solver& s, bool on) {
     s.internal->opts.chrono = on ? 1 : 0;
 }
 
+bool GlassBox::restore_around(Solver& s, const std::vector<int>& lits) {
+    Internal* in = s.internal;
+    External* ext = s.external;
+    ext->reset_extended();
+    if (in->level) in->backtrack(0);
+    for (int lit : lits) {
+        const int v = std::abs(lit);
+        if (v > ext->max_var) continue;
+        const bool pos = ext->marked(ext->witness, v), neg = ext->marked(ext->witness, -v);
+        if (!pos && !neg) continue;
+        ext->internalize(v);
+        if (pos) ext->mark(ext->tainted, -v);
+        if (neg) ext->mark(ext->tainted, v);
+    }
+    if (!ext->tainted.empty()) in->restore_clauses();
+    return !in->unsat;
+}
+
 void GlassBox::set_phase_option(Solver& s, int phase_val) {
     s.internal->opts.phase = phase_val ? 1 : 0;
 }

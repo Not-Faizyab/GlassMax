@@ -385,6 +385,7 @@ bool Internal::external_propagate () {
 
     stats.up_cb++;
     stats.up_cb_prop++;
+    size_t batch = 1, in_batch = 0;
     while (elit) {
       assert (external->is_observed[abs (elit)]);
       int ilit = external->e2i[abs (elit)];
@@ -409,6 +410,19 @@ bool Internal::external_propagate () {
 
         if (unsat || conflict)
           break;
+        if (level && external->propagator->propagates_in_batches &&
+            ++in_batch < batch) {
+          int next = external->propagator->cb_propagate ();
+          stats.up_cb++;
+          stats.up_cb_prop++;
+          if (next) {
+            elit = next;
+            continue;
+          }
+        }
+        // Conflicts are mostly found early, so batches start small and grow.
+        in_batch = 0;
+        batch *= 2;
         propagate ();
         if (unsat || conflict)
           break;

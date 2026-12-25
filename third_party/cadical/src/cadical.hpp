@@ -1307,6 +1307,10 @@ class ExternalPropagator {
 public:
   bool is_lazy = false; // Lazy propagator only checks complete assignments.
 
+  // GlassMax: run unit propagation after 1, 2, 4, 8, ... literals returned by
+  // 'cb_propagate' instead of after every single one.
+  bool propagates_in_batches = false;
+
   bool are_reasons_forgettable =
       false; // Reason external clauses can be deleted.
 
