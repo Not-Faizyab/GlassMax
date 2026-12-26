@@ -240,6 +240,7 @@ public:
   // external assignment using the witness stacks (and sets 'extended').
   //
   void extend ();
+  void extend_values (ExtendStats &stats);
 
   void conclude_sat ();
 

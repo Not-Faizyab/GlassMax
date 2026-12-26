@@ -6,6 +6,7 @@
 #include <cmath>
 #include <csignal>
 #include <cstdint>
+#include <functional>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,6 +38,7 @@
 #include "v3_oll_prop.hpp"
 #include "v3_count_bound.hpp"
 #include "v3_goal_pass.hpp"
+#include "v3_reduced_search.hpp"
 #include "wcnf.hpp"
 
 using namespace glassmax;
@@ -1320,6 +1322,8 @@ int main(int argc, char** argv) {
     bool w_snapshot_deadline = false;
     bool w_init_r0_wall = false;
     bool simplify_first = false;
+    bool allow_reduced = true;
+    std::vector<std::pair<std::string, double>> reduced_options;
     bool reuse_trail = false;
     uint64_t replay_sprint = 0;
     bool force_native_prop = false;
@@ -1413,6 +1417,11 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--w-init-r0-wall") == 0) w_init_r0_wall = true;
         else if (std::strcmp(argv[i], "--simplify") == 0) simplify_first = true;
         else if (std::strcmp(argv[i], "--reuse-trail") == 0) reuse_trail = true;
+        else if (std::strcmp(argv[i], "--no-reduced") == 0) allow_reduced = false;
+        else if (std::strncmp(argv[i], "--reduced:", 10) == 0 && std::strchr(argv[i], '=')) {
+            const char* eq = std::strchr(argv[i], '=');
+            reduced_options.emplace_back(std::string(static_cast<const char*>(argv[i]) + 10, eq), std::atof(eq + 1));
+        }
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
             return 1;
@@ -1595,7 +1604,38 @@ int main(int argc, char** argv) {
         }
         soft_search_ub = coord.ub;
     };
-    auto local_search = [&](auto... args) {
+    // Local search on the simplified formula. It takes the place of the search above on timed
+    // tracks as soon as there is a first solution.
+    glassmax_v3::ReducedSearch reduced(20270802ULL);
+    std::unique_ptr<CaDiCaL::Solver> reducer;  // simplifies for local search alone
+    std::function<bool(int, const std::vector<int8_t>&)> penalty_avoided;
+    auto reduced_option = [&](const char* name, double value) {
+        for (const auto& [k, v] : reduced_options) if (k == name) value = v;
+        return value;
+    };
+    double reduced_seconds = 0.0, reduced_polish_seconds = 0.0;
+    auto run_reduced = [&](const char* why, double seconds, double quiet, uint64_t moves) -> uint64_t {
+        ScopedVerifyCaller vc(TelemetryStats::VC_NUWLS);
+        const auto start = std::chrono::steady_clock::now();
+        const uint64_t done = reduced.run(coord, seconds, quiet, moves, penalty_avoided, [&]() { return should_stop(); });
+        const double spent = elapsed_sec(start);
+        reduced_seconds += spent;
+        if (trace) std::fprintf(stderr, "[t=%.3f] reduced %s: %.2fs moves=%llu rounds=%llu rejected=%llu ub=%s\n", elapsed_sec(t_start), why, spent,
+                                static_cast<unsigned long long>(done), static_cast<unsigned long long>(reduced.rounds()),
+                                static_cast<unsigned long long>(reduced.rejected()), glassmax::u128_to_str(coord.ub).c_str());
+        return done;
+    };
+    auto local_search = [&](uint64_t max_flips, double max_seconds, bool polish, auto... rest) -> uint64_t {
+        if (reduced.ready()) {
+            // After every better solution of the SAT search there is a short visit. Setting up
+            // a large formula each time would cost more than it brings.
+            const bool visit = polish || max_flips <= 500000ULL;
+            if (visit && reduced_polish_seconds > 0.04 * elapsed_sec(t_start)) return 0;
+            const auto start = std::chrono::steady_clock::now();
+            const uint64_t moves = run_reduced(visit ? "visit" : "turn", std::min(max_seconds, 1.0), 1.0, max_flips);
+            if (visit) reduced_polish_seconds += elapsed_sec(start);
+            return moves;
+        }
         if (trace_search) {
             ++coord.search_call;
             coord.trace("begin");
@@ -1617,7 +1657,7 @@ int main(int argc, char** argv) {
             ar.closed = false;
             g_telemetry.open_action_idx = my_idx;
         }
-        auto flips = nuwls.search(coord, args...);
+        auto flips = nuwls.search(coord, max_flips, max_seconds, polish, rest...);
         if (g_telemetry.enabled) {
             g_telemetry.nuwls_pending_disagree = nuwls.pending_restart_disagree;
             g_telemetry.nuwls_pending_from_polish = nuwls.pending_disagree_from_polish;
@@ -2047,6 +2087,11 @@ int main(int argc, char** argv) {
             (void)w;
             dual_solver.freeze(std::abs(b));
         }
+        // Local search does better with these clauses as they are.
+        if (allow_reduced && !exact_track)
+            for (size_t i : reif_soft_idx)
+                for (uint64_t k = wcnf.soft_offsets[i]; k < wcnf.soft_offsets[i + 1]; ++k)
+                    dual_solver.freeze(std::abs(wcnf.soft_lits[k]));
         int res = 0;
         {
             WallClockTerminator term(std::clamp(0.15 * remaining, 0.05, 60.0));
@@ -2066,6 +2111,85 @@ int main(int argc, char** argv) {
         }
         if (should_stop()) coord.emit_anytime_and_exit();
     }
+
+    penalty_avoided = lit_satisfied_in_model;
+    const double time_limit = g_has_global_deadline
+        ? std::chrono::duration<double>(g_global_deadline - t_start).count() : 60.0;
+    if (allow_reduced && !exact_track && !force_lsu && !force_native_prop && !force_dual_split && !force_v3_cblsu &&
+        !force_v3_bmo_w && !replay_sprint && nh > 0 && !huge_formula && !init_obj.empty() && coord.has_model &&
+        !coord.optimal_by_bounds() && !should_stop()) {
+        const auto start = std::chrono::steady_clock::now();
+        const double left = g_has_global_deadline ? seconds_to_deadline() : 60.0;
+        CaDiCaL::Solver* source = &dual_solver;
+        if (!simplify_first && glassmax::rss_budget_ok((nh * 64 + wcnf.hard_lits.size() * 16) >> 20)) {
+            reducer = std::make_unique<CaDiCaL::Solver>();
+            reducer->set("factor", 0);
+            reducer->set("terminateint", 1);
+            for (size_t i = 0; i < nh; ++i) {
+                for (uint64_t k = wcnf.hard_offsets[i]; k < wcnf.hard_offsets[i + 1]; ++k) reducer->add(wcnf.hard_lits[k]);
+                reducer->add(0);
+            }
+            for (size_t k = 0; k < reif_soft_idx.size(); ++k) {
+                const size_t i = reif_soft_idx[k];
+                const int b = wcnf.orig_vars + 1 + static_cast<int>(k);
+                for (uint64_t j = wcnf.soft_offsets[i]; j < wcnf.soft_offsets[i + 1]; ++j) {
+                    reducer->add(wcnf.soft_lits[j]);
+                    reducer->freeze(std::abs(wcnf.soft_lits[j]));
+                }
+                reducer->add(b);
+                reducer->add(0);
+            }
+            for (const auto& p : init_obj) reducer->freeze(std::abs(p.second));
+            WallClockTerminator term(std::clamp(reduced_option("simplify", 0.10) * left, 0.05, 30.0));
+            ScopedTerminator guard(*reducer, &term);
+            reducer->simplify(2);
+            source = reducer.get();
+        }
+        const double simplified = elapsed_sec(start);
+        reduced.settings.patience = static_cast<uint64_t>(reduced_option("patience", 1e7));
+        reduced.settings.fresh_starts = reduced_option("fresh", 1) > 0;
+        reduced.settings.samples = static_cast<int>(reduced_option("samples", 96));
+        reduced.settings.random_pick = reduced_option("pick", 0.079);
+        reduced.settings.random_walk = reduced_option("walk", 0.087);
+        reduced.settings.shake = reduced_option("shake", 0.02);
+        if (glassmax::rss_budget_ok((nh * 40 + wcnf.hard_lits.size() * 12) >> 20))
+            reduced.load(*source, init_obj, wcnf.orig_vars, 60000000, [&]() { return should_stop(); });
+        if (!reduced.ready()) reducer.reset();
+        if (trace || g_telemetry.enabled)
+            std::fprintf(stderr, "[t=%.3f] reduced search ready=%d clauses=%zu->%zu vars=%d->%d simplify=%.2fs load=%.2fs\n",
+                         elapsed_sec(t_start), reduced.ready(), nh, reduced.num_clauses(), wcnf.orig_vars, reduced.num_vars(),
+                         simplified, elapsed_sec(start) - simplified);
+        if (should_stop()) coord.emit_anytime_and_exit();
+    }
+    // Goes on as long as it finds better solutions, up to a share of the time that is left.
+    const double reduced_unit = std::clamp(time_limit / 60.0, 0.3, 4.0) * reduced_option("unit", 1.0);
+    auto reduced_while_gaining = [&](const char* why, double share) {
+        const auto start = std::chrono::steady_clock::now();
+        const double most = share * (g_has_global_deadline ? seconds_to_deadline() : 60.0);
+        double last = 0.0;
+        for (double now = 0.0; now < most && now - last < std::max(0.8 * reduced_unit, 0.35 * last) && !should_stop() &&
+                               reduced.ready() && !coord.optimal_by_bounds(); now = elapsed_sec(start)) {
+            const auto before = coord.ub;
+            run_reduced(why, std::min(0.4 * reduced_unit, most - now), 1e9, ~0ULL);
+            if (coord.ub < before) last = elapsed_sec(start);
+        }
+    };
+    // Short turns in the main loop. The pause after a turn without success gets longer.
+    double reduced_next = 0.0, reduced_pause = 3.0 * reduced_unit;
+    auto reduced_turns = [&](auto&& tighten) {
+        while (reduced.ready() && !should_stop() && !coord.optimal_by_bounds() && elapsed_sec(t_start) >= reduced_next) {
+            const auto before = coord.ub;
+            run_reduced("loop", reduced_option("turn", 0.7) * reduced_unit, 1e9, ~0ULL);
+            if (coord.ub < before) {
+                tighten();
+                reduced_pause = 3.0 * reduced_unit;
+                reduced_next = elapsed_sec(t_start) + 0.5 * reduced_unit;
+            } else {
+                reduced_next = elapsed_sec(t_start) + reduced_pause;
+                reduced_pause *= reduced_option("grow", 1.6);
+            }
+        }
+    };
 
     // The exact track proves upper bounds on a solver of its own. Copy the simplified
     // formula now, before the core-guided search adds its counters to it.
@@ -2278,6 +2402,7 @@ int main(int argc, char** argv) {
     double s2_sls_fut = std::clamp(0.35 * s2_sls_wall, 1.2, 3.5);
     double s2_sls_pat = std::clamp(0.45 * s2_sls_wall, 1.5, 4.0);
     auto second_slice = [&]() {
+        if (reduced.ready()) return reduced_while_gaining("second", reduced_option("second", 0.12));
         const auto start = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
         const auto before = coord.ub;
         const auto flips = local_search(s2_sls_flips, s2_sls_wall, false, s2_sls_fut, s2_sls_pat);
@@ -2288,7 +2413,9 @@ int main(int argc, char** argv) {
     };
 
     // Stage 2: Initial Sprint Persistent NuWLS (progress-gated: fast futility exit on stall, extend modestly while descending)
-    if (!force_lsu && !force_native_prop && coord.has_model && !coord.optimal_by_bounds()) {
+    if (reduced.ready()) {
+        reduced_while_gaining("opening", reduced_option("opening", 0.15));
+    } else if (!force_lsu && !force_native_prop && coord.has_model && !coord.optimal_by_bounds()) {
         if (nuwls.eligible()) {
             if (trace) std::fprintf(stderr, "[t=%.3f] enter Stage 2 NuWLS\n", elapsed_sec(t_start));
             const auto t_build = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
@@ -4587,7 +4714,7 @@ int main(int argc, char** argv) {
     //   Replaces poor INITSAT basins (e.g. 4144 -> 1784, 340 -> 202) BEFORE OBV-BS!
     // ========================================================================
     auto export_units_to_nuwls = [&]() {
-        if (!nuwls.eligible()) return;
+        if (reduced.ready() || !nuwls.eligible()) return;
         nuwls.ensure_built();
         for (int v = 1; v <= wcnf.orig_vars; ++v) {
             int f = dual_solver.fixed(v);
@@ -4890,6 +5017,7 @@ int main(int argc, char** argv) {
 
         while (!coord.optimal_by_bounds()) {
             soft_search_turns();
+            reduced_turns([&]() { sync_warm_tot_bound(); });
             if (should_stop()) coord.emit_anytime_and_exit();
             ++uw_epoch;
             if (g_telemetry.enabled) g_telemetry.lsu.epoch = uw_epoch;
@@ -4917,7 +5045,7 @@ int main(int argc, char** argv) {
             bool avail[UW_NUM] = {
                 warm_tot_active,
                 coord.has_model && !init_obj.empty() && !(compact_tot && uw_empty[UW_POLOSAT] >= 2),
-                nuwls.eligible() && coord.has_model,
+                nuwls.eligible() && coord.has_model && !reduced.ready(),
                 !warm_tot_level0_committed && !compact_tot && coord.has_model && !init_obj.empty() && window_eligible,
                 coord.has_model && !init_obj.empty() && !compact_tot &&
                     (!warm_tot_active || uw_empty[UW_OBV] < 1 || (count_bound.active() && !goal_pass.too_slow()))
@@ -5225,6 +5353,10 @@ int main(int argc, char** argv) {
                     w_engine.sync_exact_rem_bound(dual_solver, wcnf, coord, w_gcd);
                 });
             soft_search_turns();
+            reduced_turns([&]() {
+                w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
+                w_engine.sync_exact_rem_bound(dual_solver, wcnf, coord, w_gcd);
+            });
             if (should_stop()) coord.emit_anytime_and_exit();
             ++w_epoch;
 
@@ -5259,7 +5391,7 @@ int main(int argc, char** argv) {
             bool avail[W_NUM] = {
                 coord.has_model && !init_obj.empty(),
                 coord.has_model && !init_obj.empty() && !(w_tiny_exact && w_empty[W_POLOSAT] >= 1),
-                nuwls.eligible() && coord.has_model,
+                nuwls.eligible() && coord.has_model && !reduced.ready(),
                 !exact_bound_live && !w_engine.cur_bmo.active && coord.has_model && !init_obj.empty() && window_eligible
             };
 

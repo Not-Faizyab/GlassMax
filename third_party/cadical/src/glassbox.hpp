@@ -37,6 +37,9 @@ struct GlassBox {
     static void forget_target_phases(Solver& s);
     // Copy the clauses and witnesses of 's' into the new solver 'to', which keeps its own options.
     static void copy_formula(const Solver& s, Solver& to);
+    // Completes a solution of the remaining formula (see Solver::traverse_clauses) to one of
+    // the original formula. Values are indexed by external variable, 1 means true.
+    static void extend_solution(Solver& s, std::vector<int8_t>& values);
     static uint64_t conflicts(const Solver& s);
     static uint64_t propagations(const Solver& s);
     static void bump_core_literals_weighted(Solver& s, const std::vector<int>& core, double lb_share_ratio);

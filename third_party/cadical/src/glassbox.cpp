@@ -77,6 +77,23 @@ bool GlassBox::restore_around(Solver& s, const std::vector<int>& lits) {
     return !in->unsat;
 }
 
+void GlassBox::extend_solution(Solver& s, std::vector<int8_t>& values) {
+    Internal* in = s.internal;
+    External* ext = s.external;
+    ext->reset_extended();
+    const size_t n = static_cast<size_t>(ext->max_var) + 1;
+    values.resize(std::max(n, values.size()), 0);
+    if (ext->vals.size() < n) ext->vals.resize(n, false);
+    for (int v = 1; v <= ext->max_var; ++v) {
+        const int ilit = ext->e2i.find(v).second;
+        const int fixed = ilit ? in->fixed(ilit) : 0;
+        ext->vals[v] = fixed ? fixed > 0 : values[v] == 1;
+    }
+    External::ExtendStats stats = {};
+    ext->extend_values(stats);
+    for (int v = 1; v <= ext->max_var; ++v) values[v] = ext->vals[v];
+}
+
 void GlassBox::set_phase_option(Solver& s, int phase_val) {
     s.internal->opts.phase = phase_val ? 1 : 0;
 }

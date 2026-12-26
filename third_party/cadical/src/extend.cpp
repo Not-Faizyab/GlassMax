@@ -655,6 +655,14 @@ void External::extend () {
 #endif
   }
 
+  extend_values (stats);
+  extended = true;
+  LOG ("extended");
+}
+
+// Give removed variables their values, assuming 'vals' holds a solution of
+// the remaining formula.
+void External::extend_values (ExtendStats &stats) {
   auto p = witness_data.end ();
   auto begin = witness_data.begin ();
 
@@ -722,8 +730,6 @@ void External::extend () {
          stats.extension_size);
   PHASE ("extend", internal->stats.extensions,
          "flipped %" PRId64 " literals during extension", stats.flipped);
-  extended = true;
-  LOG ("extended");
 }
 
 /* -----------------------------------------------------------------------*/
