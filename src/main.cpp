@@ -2027,24 +2027,6 @@ int main(int argc, char** argv) {
             CaDiCaL::GlassBox::set_search_inproc(dual_solver, true, allow_heavy_init, allow_elim, allow_heavy_init, allow_heavy_init);
             int slice_conf = 20000;
             static const char* k1DNames[5] = {"1D_r0", "1D_r1", "1D_r2", "1D_r3", "1D_r4"};
-            // No setting finds a first solution quickly everywhere. The search that never leaves
-            // stable mode is much better on some formulas, so both take turns that get longer.
-            const bool take_turns = !exact_track && reduced_option("turns", 0) > 0;
-            double turn_seconds = 0.08 * (g_has_global_deadline ? seconds_to_deadline() : 60.0);
-            for (int round = 0; take_turns && init_res == 0 && !should_stop(); ++round) {
-                const bool stable = round % 2 == (reduced_option("turns", 0) > 1 ? 0 : 1);
-                CaDiCaL::GlassBox::set_stabilize_only(dual_solver, stable);
-                CaDiCaL::GlassBox::set_phase_option(dual_solver, stable ? 1 : round % 4 == 0 ? !use_neg_default_phase : use_neg_default_phase);
-                WallClockTerminator term(turn_seconds);
-                ScopedTerminator guard(dual_solver, &term);
-                const auto st0 = std::chrono::steady_clock::now();
-                const uint64_t c0 = CaDiCaL::GlassBox::conflicts(dual_solver);
-                const uint64_t p0 = CaDiCaL::GlassBox::propagations(dual_solver);
-                init_res = dual_solver.solve();
-                record_init_shot(stable ? "1D_stable" : "1D_usual", stable, init_res, c0, p0, st0, false);
-                if (round % 2) turn_seconds *= 1.6;
-            }
-            CaDiCaL::GlassBox::set_stabilize_only(dual_solver, false);
             for (int round = 0; init_res == 0; ++round) {
                 int target_phase = (unit_neg_soft >= unit_pos_soft) ? (round % 2) : ((round + 1) % 2);
                 CaDiCaL::GlassBox::set_phase_option(dual_solver, target_phase);
