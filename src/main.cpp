@@ -1630,7 +1630,8 @@ int main(int argc, char** argv) {
             // After every better solution of the SAT search there is a short visit. Setting up
             // a large formula each time would cost more than it brings.
             const bool visit = polish || max_flips <= 500000ULL;
-            if (visit && reduced_polish_seconds > 0.04 * elapsed_sec(t_start)) return 0;
+            if (visit && (reduced_polish_seconds > 0.04 * elapsed_sec(t_start) ||
+                          max_flips * 2 < static_cast<uint64_t>(reduced.num_vars()))) return 0;
             const auto start = std::chrono::steady_clock::now();
             const uint64_t moves = run_reduced(visit ? "visit" : "turn", std::min(max_seconds, 1.0), 1.0, max_flips);
             if (visit) reduced_polish_seconds += elapsed_sec(start);
@@ -2132,12 +2133,10 @@ int main(int argc, char** argv) {
             for (size_t k = 0; k < reif_soft_idx.size(); ++k) {
                 const size_t i = reif_soft_idx[k];
                 const int b = wcnf.orig_vars + 1 + static_cast<int>(k);
-                for (uint64_t j = wcnf.soft_offsets[i]; j < wcnf.soft_offsets[i + 1]; ++j) {
-                    reducer->add(wcnf.soft_lits[j]);
-                    reducer->freeze(std::abs(wcnf.soft_lits[j]));
-                }
+                for (uint64_t j = wcnf.soft_offsets[i]; j < wcnf.soft_offsets[i + 1]; ++j) reducer->add(wcnf.soft_lits[j]);
                 reducer->add(b);
                 reducer->add(0);
+                for (uint64_t j = wcnf.soft_offsets[i]; j < wcnf.soft_offsets[i + 1]; ++j) reducer->freeze(std::abs(wcnf.soft_lits[j]));
             }
             for (const auto& p : init_obj) reducer->freeze(std::abs(p.second));
             WallClockTerminator term(std::clamp(reduced_option("simplify", 0.10) * left, 0.05, 30.0));
@@ -2167,8 +2166,8 @@ int main(int argc, char** argv) {
         const auto start = std::chrono::steady_clock::now();
         const double most = share * (g_has_global_deadline ? seconds_to_deadline() : 60.0);
         double last = 0.0;
-        for (double now = 0.0; now < most && now - last < std::max(0.8 * reduced_unit, 0.35 * last) && !should_stop() &&
-                               reduced.ready() && !coord.optimal_by_bounds(); now = elapsed_sec(start)) {
+        for (double now = 0.0; now < most && (now - last < std::max(0.8 * reduced_unit, 0.35 * last) || reduced.warming_up()) &&
+                               !should_stop() && reduced.ready() && !coord.optimal_by_bounds(); now = elapsed_sec(start)) {
             const auto before = coord.ub;
             run_reduced(why, std::min(0.4 * reduced_unit, most - now), 1e9, ~0ULL);
             if (coord.ub < before) last = elapsed_sec(start);
@@ -2176,17 +2175,20 @@ int main(int argc, char** argv) {
     };
     // Short turns in the main loop. The pause after a turn without success gets longer.
     double reduced_next = 0.0, reduced_pause = 3.0 * reduced_unit;
+    int reduced_barren = 0;  // turns without success since the last one with it
     auto reduced_turns = [&](auto&& tighten) {
         while (reduced.ready() && !should_stop() && !coord.optimal_by_bounds() && elapsed_sec(t_start) >= reduced_next) {
             const auto before = coord.ub;
             run_reduced("loop", reduced_option("turn", 0.7) * reduced_unit, 1e9, ~0ULL);
             if (coord.ub < before) {
                 tighten();
+                reduced_barren = 0;
                 reduced_pause = 3.0 * reduced_unit;
                 reduced_next = elapsed_sec(t_start) + 0.5 * reduced_unit;
             } else {
                 reduced_next = elapsed_sec(t_start) + reduced_pause;
-                reduced_pause *= reduced_option("grow", 1.6);
+                ++reduced_barren;
+                if (!reduced.warming_up()) reduced_pause *= reduced_option("grow", 1.6);
             }
         }
     };
@@ -4731,7 +4733,8 @@ int main(int argc, char** argv) {
     size_t obv_wave_id = 0;
     std::vector<std::pair<__uint128_t, int>> goals;  // penalties as the formula lists them
     // On weighted formulas with few penalties a search with an exact cost counter is stronger.
-    if (force_goals || (!exact_track && (all_init_unit || init_obj.size() > 4000))) {
+    const bool few_goals = !all_init_unit && init_obj.size() <= 4000;
+    if (force_goals || (!exact_track && (!few_goals || reduced_option("goals", 0) > 0))) {
         goals.reserve(init_obj.size());
         std::unordered_set<int> listed;
         listed.reserve(init_obj.size() * 2);
@@ -4803,7 +4806,7 @@ int main(int argc, char** argv) {
         int barren = 0;
         uint64_t last_gain = 0;  // pass that found the last better solution
         while (!should_stop() && !coord.optimal_by_bounds() && !goal_pass.too_slow() && goal_seconds < most &&
-               (force_goals ? goal_pass.passes < 12 : barren < 2 && goal_pass.passes < last_gain + 4)) {
+               (force_goals ? goal_pass.passes < 12 : barren < (few_goals ? 1 : 2) && goal_pass.passes < last_gain + 4)) {
             const uint64_t met = goal_pass.met;
             if (goal_turn(turn, [&]() {})) {
                 barren = 0;
@@ -4818,7 +4821,7 @@ int main(int argc, char** argv) {
     // Later turns get a small share of the time, less and less while they find nothing.
     int barren_goal_turns = 0;
     auto goal_turns = [&](auto&& tighten) {
-        while (!goals.empty() && !should_stop() && coord.has_model && !coord.optimal_by_bounds() &&
+        while (!goals.empty() && !few_goals && !should_stop() && coord.has_model && !coord.optimal_by_bounds() &&
                !goal_pass.too_slow() &&
                goal_seconds - opening_goal_seconds <= 0.12 / (1.0 + barren_goal_turns) * elapsed_sec(t_goals)) {
             barren_goal_turns = goal_turn(3.0, tighten) ? 0 : barren_goal_turns + 1;
@@ -5024,7 +5027,7 @@ int main(int argc, char** argv) {
 
             // Stall-triggered Totalizer promotion: formula-proportional cap once SLS+LNS yield diminishes
             if (!warm_tot_active) {
-                bool uw_sls_done = !nuwls.eligible() || nuwls.last_call_infeas_stall || uw_empty[UW_SLS] >= 1;
+                bool uw_sls_done = (reduced.ready() ? reduced_barren >= 1 : !nuwls.eligible()) || nuwls.last_call_infeas_stall || uw_empty[UW_SLS] >= 1;
                 bool lns_cooled = uw_sls_done && (uw_no_imp_epochs >= 2 || uw_empty[UW_WIN_LNS] >= 1);
                 // Without this counter the strongest search is not available. A counter much
                 // larger than the formula takes over the solver's time, so then the limit
@@ -5365,7 +5368,7 @@ int main(int argc, char** argv) {
             // Stall-triggered Exact Single-Warm Promotion: unlock GTE/Frontier2 as soon as SLS settles, keep Adder until LNS cools!
             if (!w_engine.exact_rem_active && !w_engine.cur_bmo.active && w_epoch >= 2) {
                 bool p_opt = false;
-                bool sls_done = !nuwls.eligible() || nuwls.last_call_infeas_stall || w_empty[W_SLS] >= 1;
+                bool sls_done = (reduced.ready() ? reduced_barren >= 1 : !nuwls.eligible()) || nuwls.last_call_infeas_stall || w_empty[W_SLS] >= 1;
                 bool lns_done = sls_done && (w_no_imp_epochs >= 2 || w_empty[W_WIN_LNS] >= 1);
                 uint64_t dyn_w_cap = lns_done ? w_cl_budget : std::min<uint64_t>(w_cl_budget, upfront_tot_cap);
                 auto pf_t0 = g_telemetry.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

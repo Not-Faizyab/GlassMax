@@ -36,6 +36,9 @@ public:
     } settings;
 
     bool ready() const { return ready_; }
+    // Moves it may take until a walk returns to a solution for the first time.
+    uint64_t warm_up() const { return 4 * static_cast<uint64_t>(n_) + soft_.size(); }
+    bool warming_up() const { return step_ - walk_start_ < warm_up() && walk_start_ >= last_success_; }
     uint64_t moves() const { return step_; }
     uint64_t rounds() const { return rounds_; }
     uint64_t rejected() const { return rejected_; }
@@ -253,6 +256,21 @@ private:
         place[i] = -1;
     }
 
+    // Whether an assignment is a solution, and its cost.
+    bool check(const std::vector<int8_t>& x, uint64_t& cost) const {
+        auto met = [&](const std::vector<int>& lits, uint32_t k, uint32_t e) {
+            for (; k < e; ++k)
+                if (x[static_cast<size_t>(lits[k] >> 1)] != (lits[k] & 1)) return true;
+            return false;
+        };
+        for (size_t i = 0; i < hard_.size(); ++i)
+            if (!met(hard_lits_, hard_ends_[i], hard_ends_[i + 1])) return false;
+        cost = 0;
+        for (size_t i = 0; i < soft_.size(); ++i)
+            if (!met(soft_lits_, soft_ends_[i], soft_ends_[i + 1])) cost += weights_[i];
+        return true;
+    }
+
     // Sets all counters for an assignment. Weights are kept or start again.
     void begin_from(const std::vector<int8_t>& values, bool fresh_weights) {
         if (fresh_weights) {
@@ -275,6 +293,7 @@ private:
         for (int v = 1; v <= n_; ++v) refresh(v);
         log_.clear();
         log_full_ = true;
+        walk_start_ = step_;
     }
 
     template <bool Soft>
@@ -439,6 +458,19 @@ private:
             const int o = outer_[v];
             x[v] = o <= last_original_ ? coord.best_model[o] == 1 : !avoided(o, coord.best_model);
         }
+        // On a large formula the way to the first solution is long. A walk that is still on
+        // it goes on, and only has to beat a better one now.
+        if (have_start_ && warming_up()) {
+            uint64_t cost = 0;
+            if (check(x, cost)) {
+                best_ = cost;
+                best_values_ = std::move(x);
+                log_full_ = true;
+                round_best_ = best_;
+                known_ = coord.ub;
+                return;
+            }
+        }
         begin_from(x, true);
         known_ = coord.ub;
         best_ = ~static_cast<uint64_t>(0);
@@ -568,7 +600,7 @@ private:
     std::vector<int8_t> best_values_;
     double factor_ = 1.0;  // common factor of all penalties
     uint64_t cost_ = 0, best_ = 0, round_best_ = 0;
-    uint64_t step_ = 0, last_success_ = 0, rounds_ = 0, rejected_ = 0;
+    uint64_t step_ = 0, walk_start_ = 0, last_success_ = 0, rounds_ = 0, rejected_ = 0;
     int failures_ = 0;
     Cost known_ = 0;
 };
