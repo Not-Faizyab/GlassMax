@@ -39,14 +39,23 @@ public:
             return seconds - std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         };
         uint64_t gains = 0;
+        // The search stays close to the solution of this pass, so most goals are met by a
+        // small change. Saved phases alone drift away from it with every conflict.
+        auto guide = [&]() {
+            CaDiCaL::GlassBox::set_saved_model_phases(solver, model_, orig_vars);
+            CaDiCaL::GlassBox::force_model_phases(solver, model_, orig_vars);
+        };
         CaDiCaL::GlassBox::set_reuse_assumptions(solver, true);
-        if (!order_.empty()) CaDiCaL::GlassBox::set_saved_model_phases(solver, model_, orig_vars);
+        // Another search found something better. Start over from there: the goals it meets
+        // come first, so little is lost.
+        if (!weighted_ && !order_.empty() && coord.ub < left_at_) order_.clear();
+        if (!order_.empty()) guide();
         while (coord.has_model && !coord.optimal_by_bounds() && !stop() && left() > 0.02) {
             if (order_.empty()) {
                 begin_pass(solver, penalties);
                 if (order_.empty()) break;
                 model_ = coord.best_model;
-                CaDiCaL::GlassBox::set_saved_model_phases(solver, model_, orig_vars);
+                guide();
             }
             // Penalties the current solution avoids need no solver call.
             while (next_ < order_.size() && avoided(order_[next_].second, model_)) decided_.push_back(-order_[next_++].second);
@@ -107,15 +116,17 @@ public:
                 ++gains;
                 on_improve();
             }
-            CaDiCaL::GlassBox::set_saved_model_phases(solver, model_, orig_vars);
+            guide();
             if (front_loaded_)
                 std::stable_partition(order_.begin() + static_cast<std::ptrdiff_t>(next_), order_.end(),
                                       [&](const auto& p) { return avoided(p.second, model_); });
         }
         CaDiCaL::GlassBox::set_reuse_assumptions(solver, false);
+        CaDiCaL::GlassBox::clear_forced_phases(solver, orig_vars);
         // Other searches start from the best solution, not from where the pass is now.
         if (coord.has_model) CaDiCaL::GlassBox::set_saved_model_phases(solver, coord.best_model, orig_vars);
         CaDiCaL::GlassBox::forget_target_phases(solver);
+        left_at_ = coord.ub;
         return gains;
     }
 
@@ -190,6 +201,7 @@ private:
     Cost accepted_ = 0;
     Cost best_cost_ = 0;
     Cost best_known_ = 0;
+    Cost left_at_ = 0;  // best cost at the end of the last turn
     uint64_t best_passes_ = 0;
     bool weighted_ = false;
     bool front_loaded_ = false;

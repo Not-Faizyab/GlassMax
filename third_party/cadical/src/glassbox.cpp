@@ -192,6 +192,18 @@ void GlassBox::set_saved_model_phases(Solver& s, const std::vector<int8_t>& mode
     }
 }
 
+void GlassBox::force_model_phases(Solver& s, const std::vector<int8_t>& model, int orig_vars) {
+    External* ext = s.external;
+    Internal* in = s.internal;
+    const int lim = std::min<int>(orig_vars, static_cast<int>(model.size()) - 1);
+    const int size = static_cast<int>(in->phases.forced.size());
+    for (int v = 1; v <= lim; ++v) {
+        const int ilit = lookup_live_ilit(ext, in, v);
+        const int idx = std::abs(ilit);
+        if (!ilit || idx >= size) continue;
+        in->phases.forced[idx] = ((model[v] == 1) == (ilit > 0)) ? 1 : -1;
+    }
+}
 
 void GlassBox::set_torc_targets(Solver& s, const std::vector<int>& obj_lits) {
     External* ext = s.external;

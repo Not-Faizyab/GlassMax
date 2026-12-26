@@ -4603,9 +4603,8 @@ int main(int argc, char** argv) {
     auto* tiers = g_telemetry.enabled ? &g_telemetry.tiers : nullptr;
     size_t obv_wave_id = 0;
     std::vector<std::pair<__uint128_t, int>> goals;  // penalties as the formula lists them
-    // With few penalties a search with an exact cost counter is stronger. On unweighted
-    // formulas the pass brought nothing overall.
-    if (force_goals || (!exact_track && !all_init_unit && init_obj.size() > 4000)) {
+    // On weighted formulas with few penalties a search with an exact cost counter is stronger.
+    if (force_goals || (!exact_track && (all_init_unit || init_obj.size() > 4000))) {
         goals.reserve(init_obj.size());
         std::unordered_set<int> listed;
         listed.reserve(init_obj.size() * 2);
@@ -4614,7 +4613,7 @@ int main(int argc, char** argv) {
             if (it != init_w_map.end() && listed.insert(b).second) goals.emplace_back(it->second, b);
         }
     }
-    if (!force_lsu && !force_native_prop && !should_stop() && coord.has_model && !coord.optimal_by_bounds()) {
+    if ((goals.empty() || !all_init_unit) && !force_lsu && !force_native_prop && !should_stop() && coord.has_model && !coord.optimal_by_bounds()) {
         int obv_waves = all_init_unit ? 1 : 2;
         int obv_conf = all_init_unit ? 8000 : 18000;
         double obv_wall = all_init_unit || !goals.empty() ? 4.00 : 6.00;
@@ -4670,7 +4669,7 @@ int main(int argc, char** argv) {
     };
     // The pass moves through solutions that are not better, and the search later insists on
     // better ones. So the pass does most of its work here and goes on while it pays off.
-    if (!goals.empty() && !force_lsu && !force_native_prop && coord.has_model) {
+    if (!goals.empty() && (!all_init_unit || force_goals) && !force_lsu && !force_native_prop && coord.has_model) {
         const double turn = g_has_global_deadline ? std::clamp(0.05 * seconds_to_deadline(), 0.2, 6.0) : 1.0;
         // Other searches may be faster even while this one finds something, so it must end.
         const double most = g_has_global_deadline ? 0.2 * seconds_to_deadline() : 20.0;
@@ -4870,6 +4869,23 @@ int main(int argc, char** argv) {
         double uw_scale[UW_NUM] = {1.0, 1.0, 1.0, 1.0, 1.0};
         int uw_epoch = 0;
         int uw_no_imp_epochs = 0;
+
+        // Without a cheap counter there is no strong search for better solutions yet. The
+        // goal pass needs none, so it goes first for as long as it keeps finding some.
+        if (!warm_tot_active && !goals.empty() && !force_lsu && !force_native_prop) {
+            const double left = g_has_global_deadline ? seconds_to_deadline() : 100.0;
+            const double patience = std::max(3.0, 0.12 * left), most = 0.5 * left;
+            const auto start = std::chrono::steady_clock::now();
+            double last = 0.0;
+            for (double now = 0.0; now < most && now - last < patience && !goal_pass.too_slow() &&
+                                   !should_stop() && !coord.optimal_by_bounds(); now = elapsed_sec(start)) {
+                const auto before = coord.ub;
+                goal_turn(3.0, [&]() {});
+                if (nuwls.eligible() && !should_stop() && !coord.optimal_by_bounds())
+                    local_search(2500000ULL, 2.0, false, 0.7, 2.0);
+                if (coord.ub < before) last = elapsed_sec(start);
+            }
+        }
 
         while (!coord.optimal_by_bounds()) {
             soft_search_turns();
@@ -5078,7 +5094,12 @@ int main(int argc, char** argv) {
                 int conf_b = static_cast<int>(6000.0 * eff_obv_m);
                 double safety_w = (uw_empty[chosen] >= 2) ? 1.5 : std::min(4.5, 2.0 * std::sqrt(eff_obv_m));
                 uint64_t obv_d = 0;
-                {
+                if (!goals.empty()) {
+                    ScopedVerifyCaller vc_obv(TelemetryStats::VC_OBV);
+                    obv_d = goal_pass.run(dual_solver, coord, wcnf.orig_vars, goals, sat_calls, safety_w, extract_cb,
+                                          lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_warm_tot_bound(); });
+                    if (trace) std::fprintf(stderr, "[t=%.3f] goal arm %llu: calls=%llu met=%llu missed=%llu unknown=%llu ub=%s\n", elapsed_sec(t_start), (unsigned long long)goal_pass.passes, (unsigned long long)goal_pass.calls, (unsigned long long)goal_pass.met, (unsigned long long)goal_pass.missed, (unsigned long long)goal_pass.unknown, glassmax::u128_to_str(coord.ub).c_str());
+                } else {
                     ScopedVerifyCaller vc_obv(TelemetryStats::VC_OBV);
                     obv_d = glassmax_v3::run_ums_obv_bs(
                         dual_solver, wcnf, coord, init_obj, true,
