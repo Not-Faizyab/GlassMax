@@ -1661,8 +1661,9 @@ int main(int argc, char** argv) {
             // After every better solution of the SAT search there is a short visit. Setting up
             // a large formula each time would cost more than it brings.
             const bool visit = polish || max_flips <= 500000ULL;
-            if (visit && (reduced_polish_seconds > 0.04 * elapsed_sec(t_start) ||
-                          max_flips * 2 < static_cast<uint64_t>(reduced.num_vars()))) return 0;
+            if (visit && (reduced_polish_seconds > reduced_option("visits", 0.04) * elapsed_sec(t_start) ||
+                          (reduced_option("reach", 0) <= 0 && max_flips * 2 < static_cast<uint64_t>(reduced.num_vars())))) return 0;
+            if (visit) max_flips = std::max(max_flips, static_cast<uint64_t>(reduced_option("reach", 0) * reduced.num_vars()));
             const auto start = std::chrono::steady_clock::now();
             const uint64_t moves = run_reduced(visit ? "visit" : "turn", std::min(max_seconds, 1.0), 1.0, max_flips);
             if (visit) reduced_polish_seconds += elapsed_sec(start);
@@ -2026,6 +2027,24 @@ int main(int argc, char** argv) {
             CaDiCaL::GlassBox::set_search_inproc(dual_solver, true, allow_heavy_init, allow_elim, allow_heavy_init, allow_heavy_init);
             int slice_conf = 20000;
             static const char* k1DNames[5] = {"1D_r0", "1D_r1", "1D_r2", "1D_r3", "1D_r4"};
+            // No setting finds a first solution quickly everywhere. The search that never leaves
+            // stable mode is much better on some formulas, so both take turns that get longer.
+            const bool take_turns = !exact_track && reduced_option("turns", 0) > 0;
+            double turn_seconds = 0.08 * (g_has_global_deadline ? seconds_to_deadline() : 60.0);
+            for (int round = 0; take_turns && init_res == 0 && !should_stop(); ++round) {
+                const bool stable = round % 2 == (reduced_option("turns", 0) > 1 ? 0 : 1);
+                CaDiCaL::GlassBox::set_stabilize_only(dual_solver, stable);
+                CaDiCaL::GlassBox::set_phase_option(dual_solver, stable ? 1 : round % 4 == 0 ? !use_neg_default_phase : use_neg_default_phase);
+                WallClockTerminator term(turn_seconds);
+                ScopedTerminator guard(dual_solver, &term);
+                const auto st0 = std::chrono::steady_clock::now();
+                const uint64_t c0 = CaDiCaL::GlassBox::conflicts(dual_solver);
+                const uint64_t p0 = CaDiCaL::GlassBox::propagations(dual_solver);
+                init_res = dual_solver.solve();
+                record_init_shot(stable ? "1D_stable" : "1D_usual", stable, init_res, c0, p0, st0, false);
+                if (round % 2) turn_seconds *= 1.6;
+            }
+            CaDiCaL::GlassBox::set_stabilize_only(dual_solver, false);
             for (int round = 0; init_res == 0; ++round) {
                 int target_phase = (unit_neg_soft >= unit_pos_soft) ? (round % 2) : ((round + 1) % 2);
                 CaDiCaL::GlassBox::set_phase_option(dual_solver, target_phase);
@@ -2205,12 +2224,15 @@ int main(int argc, char** argv) {
         }
     };
     // Short turns in the main loop. The pause after a turn without success gets longer.
-    double reduced_next = 0.0, reduced_pause = 3.0 * reduced_unit;
+    double reduced_next = 0.0, reduced_ended = 0.0, reduced_pause = 3.0 * reduced_unit;
     int reduced_barren = 0;  // turns without success since the last one with it
-    auto reduced_turns = [&](auto&& tighten) {
+    // It stays short, though, while the search under a cost limit finds nothing either.
+    auto reduced_turns = [&](bool limit_stalled, auto&& tighten) {
+        if (limit_stalled) reduced_next = std::min(reduced_next, reduced_ended + reduced_option("share", 3.0) * reduced_unit);
         while (reduced.ready() && !should_stop() && !coord.optimal_by_bounds() && elapsed_sec(t_start) >= reduced_next) {
             const auto before = coord.ub;
             run_reduced("loop", reduced_option("turn", 0.7) * reduced_unit, 1e9, ~0ULL);
+            reduced_ended = elapsed_sec(t_start);
             if (coord.ub < before) {
                 tighten();
                 reduced_barren = 0;
@@ -5052,7 +5074,7 @@ int main(int argc, char** argv) {
 
         while (!coord.optimal_by_bounds()) {
             soft_search_turns();
-            reduced_turns([&]() { sync_warm_tot_bound(); });
+            reduced_turns(uw_empty[UW_LSU] >= 2, [&]() { sync_warm_tot_bound(); });
             if (should_stop()) coord.emit_anytime_and_exit();
             ++uw_epoch;
             if (g_telemetry.enabled) g_telemetry.lsu.epoch = uw_epoch;
@@ -5388,7 +5410,7 @@ int main(int argc, char** argv) {
                     w_engine.sync_exact_rem_bound(dual_solver, wcnf, coord, w_gcd);
                 });
             soft_search_turns();
-            reduced_turns([&]() {
+            reduced_turns(w_empty[W_SAT_LSU] >= 2, [&]() {
                 w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
                 w_engine.sync_exact_rem_bound(dual_solver, wcnf, coord, w_gcd);
             });
