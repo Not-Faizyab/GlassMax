@@ -4613,7 +4613,7 @@ int main(int argc, char** argv) {
             if (it != init_w_map.end() && listed.insert(b).second) goals.emplace_back(it->second, b);
         }
     }
-    if ((goals.empty() || !all_init_unit) && !force_lsu && !force_native_prop && !should_stop() && coord.has_model && !coord.optimal_by_bounds()) {
+    if (!force_lsu && !force_native_prop && !should_stop() && coord.has_model && !coord.optimal_by_bounds()) {
         int obv_waves = all_init_unit ? 1 : 2;
         int obv_conf = all_init_unit ? 8000 : 18000;
         double obv_wall = all_init_unit || !goals.empty() ? 4.00 : 6.00;
@@ -4871,13 +4871,14 @@ int main(int argc, char** argv) {
         int uw_no_imp_epochs = 0;
 
         // Without a cheap counter there is no strong search for better solutions yet. The
-        // goal pass needs none, so it goes first for as long as it keeps finding some.
+        // goal pass needs none, so it goes first for as long as it keeps finding some. If its
+        // first turn finds none, it ends right away.
         if (!warm_tot_active && !goals.empty() && !force_lsu && !force_native_prop) {
             const double left = g_has_global_deadline ? seconds_to_deadline() : 100.0;
             const double patience = std::max(3.0, 0.12 * left), most = 0.5 * left;
             const auto start = std::chrono::steady_clock::now();
             double last = 0.0;
-            for (double now = 0.0; now < most && now - last < patience && !goal_pass.too_slow() &&
+            for (double now = 0.0; now < most && now - last < (last > 0.0 ? patience : 0.05 * left) && !goal_pass.too_slow() &&
                                    !should_stop() && !coord.optimal_by_bounds(); now = elapsed_sec(start)) {
                 const auto before = coord.ub;
                 goal_turn(3.0, [&]() {});
@@ -4918,7 +4919,8 @@ int main(int argc, char** argv) {
                 coord.has_model && !init_obj.empty() && !(compact_tot && uw_empty[UW_POLOSAT] >= 2),
                 nuwls.eligible() && coord.has_model,
                 !warm_tot_level0_committed && !compact_tot && coord.has_model && !init_obj.empty() && window_eligible,
-                coord.has_model && !init_obj.empty() && !compact_tot && !(warm_tot_active && uw_empty[UW_OBV] >= 1)
+                coord.has_model && !init_obj.empty() && !compact_tot &&
+                    (!warm_tot_active || uw_empty[UW_OBV] < 1 || (count_bound.active() && !goal_pass.too_slow()))
             };
 
             int chosen = UW_POLOSAT;
@@ -5094,7 +5096,9 @@ int main(int argc, char** argv) {
                 int conf_b = static_cast<int>(6000.0 * eff_obv_m);
                 double safety_w = (uw_empty[chosen] >= 2) ? 1.5 : std::min(4.5, 2.0 * std::sqrt(eff_obv_m));
                 uint64_t obv_d = 0;
-                if (!goals.empty()) {
+                if (!goals.empty() && !goal_pass.too_slow()) {
+                    // Next to a limit without clauses the main search takes long turns, so this one does too.
+                    if (count_bound.active()) safety_w = 6.0;
                     ScopedVerifyCaller vc_obv(TelemetryStats::VC_OBV);
                     obv_d = goal_pass.run(dual_solver, coord, wcnf.orig_vars, goals, sat_calls, safety_w, extract_cb,
                                           lit_sat_cb, stop_cb, make_wall_term, [&]() { sync_warm_tot_bound(); });

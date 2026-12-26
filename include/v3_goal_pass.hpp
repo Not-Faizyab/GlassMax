@@ -54,6 +54,7 @@ public:
             if (order_.empty()) {
                 begin_pass(solver, penalties);
                 if (order_.empty()) break;
+                began_at_ = coord.ub;
                 model_ = coord.best_model;
                 guide();
             }
@@ -61,6 +62,7 @@ public:
             while (next_ < order_.size() && avoided(order_[next_].second, model_)) decided_.push_back(-order_[next_++].second);
             if (next_ == order_.size() || accepted_ >= best_cost(coord, penalties, avoided)) {
                 finished += next_ == order_.size();
+                stuck_ = front_loaded_ && coord.ub == began_at_;
                 order_.clear();
                 continue;
             }
@@ -102,6 +104,7 @@ public:
             }
             if (result != 10) {
                 ++(result == 20 ? missed : unknown);
+                ++failures_[static_cast<size_t>(std::abs(goal))];
                 accepted_ += order_[next_].first;
                 decided_.push_back(-goal);
                 ++next_;
@@ -162,7 +165,10 @@ private:
                 first = last;
             }
         }
-        front_loaded_ = !weighted_ && passes % 4 < 2;
+        // Penalties that the solution avoids stay avoided, so every goal met is a gain. Only
+        // when that leads nowhere does a pass move away from the solution.
+        front_loaded_ = !weighted_ && !stuck_;
+        stuck_ = false;
         int max_var = 0;
         for (const auto& [w, b] : base_) max_var = std::max(max_var, std::abs(b));
         skipped_.assign(static_cast<size_t>(max_var) + 1, 0);
@@ -171,6 +177,11 @@ private:
             if (solver.fixed(p.second) == 0) order_.push_back(p);
             else skipped_[static_cast<size_t>(std::abs(p.second))] = 1;
         }
+        failures_.resize(std::max(failures_.size(), static_cast<size_t>(max_var) + 1));
+        if (front_loaded_)
+            std::stable_sort(order_.begin(), order_.end(), [&](const auto& a, const auto& b) {
+                return failures_[static_cast<size_t>(std::abs(a.second))] < failures_[static_cast<size_t>(std::abs(b.second))];
+            });
         decided_.clear();
         next_ = 0;
         accepted_ = 0;
@@ -193,6 +204,7 @@ private:
     std::vector<std::pair<Cost, int>> base_;   // order of this pass before any changes
     std::vector<std::pair<Cost, int>> order_;  // empty between passes
     std::vector<uint8_t> skipped_;             // fixed before the pass began
+    std::vector<uint32_t> failures_;           // of a penalty, over all passes
     std::vector<int> decided_;                 // assumptions, in order
     std::vector<int8_t> model_;
     std::mt19937_64 rng_{0x9E3779B97F4A7C15ULL};
@@ -201,10 +213,12 @@ private:
     Cost accepted_ = 0;
     Cost best_cost_ = 0;
     Cost best_known_ = 0;
-    Cost left_at_ = 0;  // best cost at the end of the last turn
+    Cost left_at_ = 0;   // best cost at the end of the last turn
+    Cost began_at_ = 0;  // best cost at the start of this pass
     uint64_t best_passes_ = 0;
     bool weighted_ = false;
     bool front_loaded_ = false;
+    bool stuck_ = false;  // the last such pass changed nothing
 };
 
 }  // namespace glassmax_v3
