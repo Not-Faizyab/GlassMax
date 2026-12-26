@@ -2121,7 +2121,7 @@ int main(int argc, char** argv) {
         const auto start = std::chrono::steady_clock::now();
         const double left = g_has_global_deadline ? seconds_to_deadline() : 60.0;
         CaDiCaL::Solver* source = &dual_solver;
-        if (!simplify_first && glassmax::rss_budget_ok((nh * 64 + wcnf.hard_lits.size() * 16) >> 20)) {
+        if ((!simplify_first || reduced_option("separate", 0) > 0) && glassmax::rss_budget_ok((nh * 64 + wcnf.hard_lits.size() * 16) >> 20)) {
             reducer = std::make_unique<CaDiCaL::Solver>();
             reducer->set("factor", 0);
             reducer->set("terminateint", 1);
