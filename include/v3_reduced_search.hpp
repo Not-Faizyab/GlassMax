@@ -139,9 +139,10 @@ public:
             weighted_ |= weights_[i] != weights_[0];
             share_[i] = static_cast<double>(weights_[i]) / mean;
         }
-        index(hard_lits_, hard_ends_, hard_first_, hard_uses_);
-        index(soft_lits_, soft_ends_, soft_first_, soft_uses_);
         hard_.assign(hard_ends_.size() - 1, {});
+        index_pairs();
+        index(hard_lits_, hard_ends_, hard_first_, hard_uses_, true);
+        index(soft_lits_, soft_ends_, soft_first_, soft_uses_, false);
         soft_.assign(soft_ends_.size() - 1, {});
         vars_.assign(static_cast<size_t>(n_) + 1, {});
         hard_place_.assign(hard_.size(), -1);
@@ -199,6 +200,12 @@ private:
         int32_t parity = 0;  // XOR of their variables: the variable itself if there is one
         float weight = 1;
     };
+    // Most hard clauses have two literals. They are kept in the lists of both literals, where
+    // nothing but the other literal is needed, and `Clause` holds their places in these lists.
+    struct Pair {
+        int32_t other;
+        float weight;
+    };
     struct alignas(32) Var {
         double hard = 0, soft = 0;  // change of satisfied weight when flipped
         uint64_t last = 0;          // move that flipped it
@@ -206,15 +213,40 @@ private:
         int32_t value = 0;
     };
 
+    void index_pairs() {
+        pair_first_.assign(2 * static_cast<size_t>(n_) + 3, 0);
+        const uint32_t m = static_cast<uint32_t>(hard_ends_.size() - 1);
+        auto is_pair = [&](uint32_t i) { return hard_ends_[i + 1] - hard_ends_[i] == 2; };
+        for (uint32_t i = 0; i < m; ++i)
+            if (is_pair(i))
+                for (int j : {0, 1}) ++pair_first_[static_cast<size_t>(hard_lits_[hard_ends_[i] + j]) + 1];
+        for (size_t i = 1; i < pair_first_.size(); ++i) pair_first_[i] += pair_first_[i - 1];
+        pair_.resize(pair_first_.back());
+        pair_clause_.resize(pair_first_.back());
+        auto next = pair_first_;
+        for (uint32_t i = 0; i < m; ++i) {
+            if (!is_pair(i)) continue;
+            const int a = hard_lits_[hard_ends_[i]], b = hard_lits_[hard_ends_[i] + 1];
+            const uint32_t x = next[a]++, y = next[b]++;
+            pair_[x] = {b, 1};
+            pair_[y] = {a, 1};
+            pair_clause_[x] = pair_clause_[y] = i;
+            hard_[i].count = static_cast<int32_t>(x);
+            hard_[i].parity = static_cast<int32_t>(y);
+        }
+    }
+
     void index(const std::vector<int>& lits, const std::vector<uint32_t>& ends, std::vector<uint32_t>& first,
-               std::vector<uint32_t>& uses) {
+               std::vector<uint32_t>& uses, bool skip_pairs) {
         first.assign(2 * static_cast<size_t>(n_) + 3, 0);
-        for (int l : lits) ++first[static_cast<size_t>(l) + 1];
+        auto skip = [&](uint32_t i) { return skip_pairs && ends[i + 1] - ends[i] == 2; };
+        for (uint32_t i = 0; i + 1 < ends.size(); ++i)
+            for (uint32_t k = ends[i]; k < ends[i + 1] && !skip(i); ++k) ++first[static_cast<size_t>(lits[k]) + 1];
         for (size_t i = 1; i < first.size(); ++i) first[i] += first[i - 1];
-        uses.resize(lits.size());
+        uses.resize(first.back());
         auto next = first;
         for (uint32_t i = 0; i + 1 < ends.size(); ++i)
-            for (uint32_t k = ends[i]; k < ends[i + 1]; ++k) uses[next[static_cast<size_t>(lits[k])]++] = i;
+            if (!skip(i)) for (uint32_t k = ends[i]; k < ends[i + 1]; ++k) uses[next[static_cast<size_t>(lits[k])]++] = i;
     }
 
     double chance() { return static_cast<double>(rng_() >> 11) * 0x1p-53; }
@@ -276,6 +308,7 @@ private:
         if (fresh_weights) {
             factor_ = weighted_ ? 0.0 : 1.0;
             for (auto& c : hard_) c.weight = 1;
+            for (auto& p : pair_) p.weight = 1;
         }
         for (int v = 1; v <= n_; ++v) {
             Var& x = vars_[v];
@@ -308,8 +341,10 @@ private:
                     ++c;
                     x ^= lits[k] >> 1;
                 }
-            clauses[i].count = c;
-            clauses[i].parity = x;
+            if (Soft || ends[i + 1] - ends[i] != 2) {
+                clauses[i].count = c;
+                clauses[i].parity = x;
+            }
             const double w = Soft ? share_[i] : clauses[i].weight;
             if (c == 0) {
                 for (uint32_t k = ends[i]; k < ends[i + 1]; ++k)
@@ -384,10 +419,42 @@ private:
         }
     }
 
+    void update_pairs(int v, int now_true, int now_false) {
+        double change = 0;
+        for (uint32_t k = pair_first_[now_true], e = pair_first_[now_true + 1]; k < e; ++k) {
+            if (k + 8 < e) __builtin_prefetch(&vars_[pair_[k + 8].other >> 1], 1);
+            const auto [o, w] = pair_[k];
+            Var& y = vars_[o >> 1];
+            if (y.value != (o & 1)) {
+                y.hard += w;
+            } else {
+                remove(hard_violated_, hard_place_, pair_clause_[k]);
+                y.hard -= w;
+                change -= 2 * static_cast<double>(w);
+            }
+            refresh(o >> 1);
+        }
+        for (uint32_t k = pair_first_[now_false], e = pair_first_[now_false + 1]; k < e; ++k) {
+            if (k + 8 < e) __builtin_prefetch(&vars_[pair_[k + 8].other >> 1], 1);
+            const auto [o, w] = pair_[k];
+            Var& y = vars_[o >> 1];
+            if (y.value != (o & 1)) {
+                y.hard -= w;
+            } else {
+                add(hard_violated_, hard_place_, pair_clause_[k]);
+                y.hard += w;
+                change += 2 * static_cast<double>(w);
+            }
+            refresh(o >> 1);
+        }
+        vars_[v].hard += change;
+    }
+
     void flip(int v) {
         Var& x = vars_[v];
         x.value ^= 1;
         const int now_true = 2 * v + (x.value == 0), now_false = now_true ^ 1;
+        update_pairs(v, now_true, now_false);
         update<false>(v, now_true, now_false);
         update<true>(v, now_true, now_false);
         refresh(v);
@@ -414,7 +481,9 @@ private:
         }
         const float h = static_cast<float>(settings.hard_step);
         for (uint32_t i : hard_violated_) {
-            hard_[i].weight += h;
+            Clause& c = hard_[i];
+            c.weight += h;
+            if (hard_ends_[i + 1] - hard_ends_[i] == 2) pair_[c.count].weight = pair_[c.parity].weight = c.weight;
             for (uint32_t k = hard_ends_[i]; k < hard_ends_[i + 1]; ++k) {
                 const int u = hard_lits_[k] >> 1;
                 vars_[u].hard += h;
@@ -539,9 +608,12 @@ private:
             const int v = l >> 1;
             if (x[v] >= 0) return;
             x[v] = !(l & 1);
+            for (uint32_t k = pair_first_[l]; k < pair_first_[l + 1]; ++k) hard_done[pair_clause_[k]] = 1;
             for (uint32_t k = hard_first_[l]; k < hard_first_[l + 1]; ++k) hard_done[hard_uses_[k]] = 1;
             for (uint32_t k = soft_first_[l]; k < soft_first_[l + 1]; ++k) soft_done[soft_uses_[k]] = 1;
             const int m = l ^ 1;
+            for (uint32_t k = pair_first_[m]; k < pair_first_[m + 1]; ++k)
+                if (!hard_done[pair_clause_[k]]) forced.push_back(pair_[k].other);
             for (uint32_t k = hard_first_[m]; k < hard_first_[m + 1]; ++k) {
                 const uint32_t i = hard_uses_[k];
                 hard_left[i] ^= m;
@@ -591,6 +663,8 @@ private:
     std::vector<int> hard_lits_, soft_lits_;  // literals as 2v, or 2v + 1 if negated
     std::vector<uint32_t> hard_ends_, soft_ends_, hard_first_, soft_first_, hard_uses_, soft_uses_;
     std::vector<Clause> hard_, soft_;
+    std::vector<Pair> pair_;
+    std::vector<uint32_t> pair_first_, pair_clause_;
     std::vector<int32_t> hard_place_, soft_place_;
     std::vector<uint32_t> hard_violated_, soft_violated_;
     std::vector<uint64_t> weights_;
