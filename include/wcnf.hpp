@@ -54,6 +54,16 @@ inline size_t current_rss_mb() {
     return static_cast<size_t>((static_cast<uint64_t>(res_pages) * static_cast<uint64_t>(page_sz)) >> 20);
 }
 
+inline size_t address_space_mb() {
+    FILE* fp = std::fopen("/proc/self/statm", "rb");
+    if (!fp) return 0;
+    unsigned long pages = 0;
+    const int rc = std::fscanf(fp, "%lu", &pages);
+    std::fclose(fp);
+    const long page = ::sysconf(_SC_PAGESIZE);
+    return rc == 1 ? static_cast<size_t>((static_cast<uint64_t>(pages) * static_cast<uint64_t>(page > 0 ? page : 4096)) >> 20) : 0;
+}
+
 inline bool read_cgroup_mem_mb(size_t& cg_limit_mb, size_t& cg_cur_mb) {
     cg_limit_mb = 0;
     cg_cur_mb = 0;
@@ -149,6 +159,15 @@ inline void system_ram_mb(size_t& total_mb, size_t& avail_mb, size_t rss = curre
         size_t proc_avail = (cg_lim_mb > rss) ? (cg_lim_mb - rss) : 0;
         size_t tight_cg_avail = std::min(cg_avail, proc_avail);
         if (avail_mb == 0 || tight_cg_avail < avail_mb) avail_mb = tight_cg_avail;
+    }
+
+    // A limit on the address space ends the next allocation, whatever the machine has left.
+    struct rlimit space{};
+    if (::getrlimit(RLIMIT_AS, &space) == 0 && space.rlim_cur != RLIM_INFINITY) {
+        const size_t limit_mb = static_cast<size_t>(space.rlim_cur >> 20), used_mb = address_space_mb();
+        const size_t left_mb = limit_mb > used_mb ? limit_mb - used_mb : 0;
+        if (total_mb == 0 || limit_mb < total_mb) total_mb = limit_mb;
+        if (avail_mb == 0 || left_mb < avail_mb) avail_mb = left_mb;
     }
 
     if (const char* env_lim = std::getenv("GLASSMAX_TEST_MEM_LIMIT_MB")) {

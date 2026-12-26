@@ -7,6 +7,7 @@
 #include <csignal>
 #include <cstdint>
 #include <functional>
+#include <new>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -495,6 +496,35 @@ static void handle_alarm_signal(int) {
         write_all_stdout(kUnknown, sizeof(kUnknown) - 1);
     }
     ::_exit(code);
+}
+
+// Out of memory, or a failed internal check: the best solution so far has been verified, so
+// print it instead of losing it.
+static void handle_failure_signal(int sig) {
+    static const char note[] = "c failed, printing the best solution found\n";
+    if (::write(STDERR_FILENO, note, sizeof(note) - 1) < 0) {}
+    const int idx = g_snap_active.load(std::memory_order_acquire);
+    if (idx == 0 || idx == 1) handle_alarm_signal(sig);
+    ::signal(sig, SIG_DFL);
+    ::raise(sig);
+}
+
+static void handle_out_of_memory() {
+    handle_failure_signal(SIGABRT);
+    std::abort();
+}
+
+static void install_failure_handlers() {
+    static char stack[65536];
+    stack_t alternative{};
+    alternative.ss_sp = stack;
+    alternative.ss_size = sizeof(stack);
+    ::sigaltstack(&alternative, nullptr);
+    struct sigaction action{};
+    action.sa_handler = handle_failure_signal;
+    action.sa_flags = SA_ONSTACK | SA_NODEFER;
+    for (int sig : {SIGABRT, SIGSEGV, SIGBUS, SIGFPE}) ::sigaction(sig, &action, nullptr);
+    std::set_new_handler(handle_out_of_memory);
 }
 
 // A single SAT call can go longer than the shutdown reserve without
@@ -1456,11 +1486,12 @@ int main(int argc, char** argv) {
         sa_alrm.sa_mask = g_stop_sigmask;
         sa_alrm.sa_flags = SA_RESETHAND;
         sigaction(SIGALRM, &sa_alrm, nullptr);
+        install_failure_handlers();
     }
-    // The evaluation passes its own limit. Stop one second earlier to leave room
+    // The evaluation passes its own limit. Stop half a second earlier to leave room
     // for the final output. An explicit --time-limit is used exactly as given.
     if (time_limit_sec <= 0.0 && external_timeout_sec > 0.0) {
-        time_limit_sec = std::max(external_timeout_sec - 1.0, 0.5 * external_timeout_sec);
+        time_limit_sec = std::max(external_timeout_sec - 0.5, 0.5 * external_timeout_sec);
     }
     if (time_limit_sec > 0.0) {
         g_has_global_deadline = true;
@@ -2145,7 +2176,7 @@ int main(int argc, char** argv) {
             source = reducer.get();
         }
         const double simplified = elapsed_sec(start);
-        reduced.settings.patience = static_cast<uint64_t>(reduced_option("patience", 1e7));
+        reduced.settings.patience = static_cast<uint64_t>(reduced_option("patience", 3e6));
         reduced.settings.fresh_starts = reduced_option("fresh", 1) > 0;
         reduced.settings.samples = static_cast<int>(reduced_option("samples", 96));
         reduced.settings.random_pick = reduced_option("pick", 0.079);
@@ -4732,6 +4763,7 @@ int main(int argc, char** argv) {
     auto* tiers = g_telemetry.enabled ? &g_telemetry.tiers : nullptr;
     size_t obv_wave_id = 0;
     std::vector<std::pair<__uint128_t, int>> goals;  // penalties as the formula lists them
+    const int skipped = static_cast<int>(reduced_option("skip", 0));
     // On weighted formulas with few penalties a search with an exact cost counter is stronger.
     const bool few_goals = !all_init_unit && init_obj.size() <= 4000;
     if (force_goals || (!exact_track && (!few_goals || reduced_option("goals", 0) > 0))) {
@@ -4744,7 +4776,7 @@ int main(int argc, char** argv) {
         }
     }
     if (!force_lsu && !force_native_prop && !should_stop() && coord.has_model && !coord.optimal_by_bounds()) {
-        int obv_waves = all_init_unit ? 1 : 2;
+        int obv_waves = (skipped & 1) ? 0 : all_init_unit ? 1 : 2;
         int obv_conf = all_init_unit ? 8000 : 18000;
         double obv_wall = all_init_unit || !goals.empty() ? 4.00 : 6.00;
         for (int ow = 0; ow < obv_waves; ++ow) {
@@ -4799,7 +4831,7 @@ int main(int argc, char** argv) {
     };
     // The pass moves through solutions that are not better, and the search later insists on
     // better ones. So the pass does most of its work here and goes on while it pays off.
-    if (!goals.empty() && (!all_init_unit || force_goals) && !force_lsu && !force_native_prop && coord.has_model) {
+    if (!goals.empty() && !(skipped & 2) && (!all_init_unit || force_goals) && !force_lsu && !force_native_prop && coord.has_model) {
         const double turn = g_has_global_deadline ? std::clamp(0.05 * seconds_to_deadline(), 0.2, 6.0) : 1.0;
         // Other searches may be faster even while this one finds something, so it must end.
         const double most = g_has_global_deadline ? 0.2 * seconds_to_deadline() : 20.0;
@@ -4874,7 +4906,7 @@ int main(int argc, char** argv) {
     }
 
     // S1: Fast Core-Boost OLL Probe (deterministic 2500-conflict cap, adaptive extension when productive!)
-    if (!should_stop() && !coord.optimal_by_bounds()) {
+    if (!(skipped & 4) && !should_stop() && !coord.optimal_by_bounds()) {
         int cb_conf = exact_track
             ? std::clamp(static_cast<int>(first_model_work * 2.0 + 4500.0), 4500, 16000)
             : 2500;
@@ -4899,7 +4931,7 @@ int main(int argc, char** argv) {
     // S2: Improvement-Extended NuWLS Runway + Connected Windowed LNS + Polosat
     if (!exact_track && !force_lsu && !force_native_prop && !should_stop() &&
         coord.has_model && !coord.optimal_by_bounds()) {
-        if (nuwls.eligible()) {
+        if (nuwls.eligible() && !(skipped & 8)) {
             export_units_to_nuwls();
             const auto s2_ub0 = coord.ub;
             second_slice();
@@ -4931,7 +4963,7 @@ int main(int argc, char** argv) {
             ++g_telemetry.enc_refusals;
         }
         // Graph-connected Windowed LNS burst before Level-0 Totalizer/Adder commitment!
-        if (init_obj.size() >= 600 && window_eligible && !should_stop() && !coord.optimal_by_bounds()) {
+        if (init_obj.size() >= 600 && window_eligible && !(skipped & 16) && !should_stop() && !coord.optimal_by_bounds()) {
             for (int wl = 0; wl < 4 && !should_stop() && !coord.optimal_by_bounds(); ++wl) {
                 uint64_t ld = 0;
                 const auto w_ub0 = coord.ub;
@@ -4957,7 +4989,7 @@ int main(int argc, char** argv) {
                 if (ld == 0) break;
             }
         }
-        if (!should_stop() && !coord.optimal_by_bounds()) {
+        if (!(skipped & 32) && !should_stop() && !coord.optimal_by_bounds()) {
             const auto p_ub0 = coord.ub;
             {
                 ScopedVerifyCaller vc_pol(TelemetryStats::VC_POLOSAT);
@@ -5047,9 +5079,9 @@ int main(int argc, char** argv) {
             bool bloated_tot = (warm_tot_active && uw_enc_ratio > 2.50);
             bool avail[UW_NUM] = {
                 warm_tot_active,
-                coord.has_model && !init_obj.empty() && !(compact_tot && uw_empty[UW_POLOSAT] >= 2),
+                !(skipped & 64) && coord.has_model && !init_obj.empty() && !(compact_tot && uw_empty[UW_POLOSAT] >= 2),
                 nuwls.eligible() && coord.has_model && !reduced.ready(),
-                !warm_tot_level0_committed && !compact_tot && coord.has_model && !init_obj.empty() && window_eligible,
+                !(skipped & 128) && !warm_tot_level0_committed && !compact_tot && coord.has_model && !init_obj.empty() && window_eligible,
                 coord.has_model && !init_obj.empty() && !compact_tot &&
                     (!warm_tot_active || uw_empty[UW_OBV] < 1 || (count_bound.active() && !goal_pass.too_slow()))
             };
@@ -5393,9 +5425,9 @@ int main(int argc, char** argv) {
             bool w_exact_compact = exact_bound_live && w_enc_ratio <= 2.0;
             bool avail[W_NUM] = {
                 coord.has_model && !init_obj.empty(),
-                coord.has_model && !init_obj.empty() && !(w_tiny_exact && w_empty[W_POLOSAT] >= 1),
+                !(skipped & 64) && coord.has_model && !init_obj.empty() && !(w_tiny_exact && w_empty[W_POLOSAT] >= 1),
                 nuwls.eligible() && coord.has_model && !reduced.ready(),
-                !exact_bound_live && !w_engine.cur_bmo.active && coord.has_model && !init_obj.empty() && window_eligible
+                !(skipped & 128) && !exact_bound_live && !w_engine.cur_bmo.active && coord.has_model && !init_obj.empty() && window_eligible
             };
 
             int chosen = W_SAT_LSU;

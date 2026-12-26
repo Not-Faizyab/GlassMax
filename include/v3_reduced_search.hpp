@@ -30,7 +30,7 @@ public:
         double random_walk = 0.087;  // chance to take any variable of a violated clause
         int samples = 96;            // improving variables compared otherwise
         double hard_step = 1.0;
-        uint64_t patience = 10000000;  // moves without success before a restart
+        uint64_t patience = 3000000;  // moves without success before a restart
         double shake = 0.02;           // variables changed when restarting from the best solution
         bool fresh_starts = true;
     } settings;
