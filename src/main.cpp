@@ -1644,7 +1644,9 @@ int main(int argc, char** argv) {
         for (const auto& [k, v] : reduced_options) if (k == name) value = v;
         return value;
     };
-    const bool both_engines = reduced_option("both", 0) > 0;
+    // The other local search helps where this one finds nothing. On weighted formulas it costs
+    // more than it brings, unless this one is too slow for the formula to get anywhere.
+    bool both_engines = false;
     double reduced_seconds = 0.0, reduced_polish_seconds = 0.0;
     auto run_reduced = [&](const char* why, double seconds, double quiet, uint64_t moves) -> uint64_t {
         ScopedVerifyCaller vc(TelemetryStats::VC_NUWLS);
@@ -2461,6 +2463,8 @@ int main(int argc, char** argv) {
     const auto ub_before_opening = coord.ub;
     if (reduced.ready()) {
         reduced_while_gaining("opening", reduced_option("opening", 0.15));
+        const int choice = static_cast<int>(reduced_option("both", 2));
+        both_engines = choice == 1 || (choice == 2 && (all_init_unit || (coord.ub == ub_before_opening && reduced.warming_up())));
     }
     if (reduced.ready() && (!both_engines || coord.ub < ub_before_opening || should_stop())) {
         // The new search does its job here.
