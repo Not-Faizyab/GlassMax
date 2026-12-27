@@ -5,11 +5,11 @@ DBGFLAGS := -std=c++20 -g -O1 -fsanitize=address,undefined -Wall -Wextra -Iinclu
 LDFLAGS := -static
 CADICAL := third_party/cadical/build/libcadical.a
 TESTS := test_frontier2 test_glassbox_invariants test_encodings_invariants \
-         test_oll_and_prop_invariants test_encodings_diff test_nuwls_diff test_nuwls_restart test_count_bound test_goal_pass
+         test_oll_and_prop_invariants test_encodings_diff test_nuwls_diff test_nuwls_restart test_count_bound test_goal_pass test_step_search
 TEST_BINS := $(addprefix build/,$(TESTS))
 DEPFLAGS = -MMD -MP -MF build/$(@F).d
 
-.PHONY: all debug test-frontier2 test-invariants test-regressions test-regressions-permitted test-simplify test-soft-only test-soft-search test-reduced-search test-core-proofs test-count-bound test-heavy-softs test-submission clean
+.PHONY: all debug test-frontier2 test-invariants test-regressions test-regressions-permitted test-simplify test-soft-only test-soft-search test-reduced-search test-step-search test-core-proofs test-count-bound test-heavy-softs test-submission clean
 
 all: glassmax
 
@@ -56,6 +56,10 @@ test-soft-only: glassmax glassmax_dbg
 test-reduced-search: glassmax glassmax_dbg
 	python3 -u fuzz/test_reduced_search.py ./glassmax 60
 	python3 -u fuzz/test_reduced_search.py ./glassmax_dbg 15
+
+test-step-search: glassmax glassmax_dbg
+	python3 -u fuzz/test_step_search.py ./glassmax 60
+	python3 -u fuzz/test_step_search.py ./glassmax_dbg 15
 
 test-soft-search: glassmax glassmax_dbg
 	python3 -u fuzz/test_soft_search.py ./glassmax 12
