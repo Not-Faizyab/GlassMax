@@ -1636,7 +1636,8 @@ int main(int argc, char** argv) {
     std::unique_ptr<CaDiCaL::Solver> reducer;  // simplifies for local search alone
     std::function<bool(int, const std::vector<int8_t>&)> penalty_avoided;
     // The other local search helps where this one finds nothing. On weighted formulas it costs
-    // more than it brings, unless this one is too slow for the formula to get anywhere.
+    // more than it brings at first, unless this one is too slow for the formula to get anywhere.
+    // It joins there after a minute, once this one has stopped finding better solutions.
     bool both_engines = false;
     double reduced_visit_seconds = 0.0;
     auto run_reduced = [&](const char* why, double seconds, double quiet, uint64_t moves) -> uint64_t {
@@ -5394,6 +5395,10 @@ int main(int argc, char** argv) {
                 w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
                 w_engine.sync_exact_rem_bound(dual_solver, wcnf, coord, w_gcd);
             });
+            if (reduced.ready() && !both_engines && reduced_barren >= 2 && elapsed_sec(t_start) > 60.0) {
+                both_engines = true;
+                if (trace) std::fprintf(stderr, "[t=%.3f] other local search joins ub=%s\n", elapsed_sec(t_start), glassmax::u128_to_str(coord.ub).c_str());
+            }
             if (should_stop()) coord.emit_anytime_and_exit();
             ++w_epoch;
 
