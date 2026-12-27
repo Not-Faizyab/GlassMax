@@ -2547,14 +2547,30 @@ int main(int argc, char** argv) {
                                 step.finished(), glassmax::u128_to_str(coord.ub).c_str());
         return coord.ub < before;
     };
-    // Many formulas are better served by other searches. So this one has to earn its turns:
-    // after n turns in a row without success it lets the others go first n times.
-    int step_barren = 0, step_waited = 0;
+    // Many formulas are better served by other searches. So this one has to earn its time: after
+    // n turns in a row without success the others get 2n times as long as the last one took.
+    // The turns of the others can be very short, so counting them would not do.
+    int step_barren = 0, step_streak = 0;
+    double step_rest_until = 0.0;
+    double main_gain = 0.0, step_gain = 0.0;  // Of the last turn of each, see gain_since().
+    auto step_rested = [&]() { return elapsed_sec(t_start) >= step_rest_until; };
+    // How fast the cost falls: halvings per second.
+    auto gain_since = [&](__uint128_t before, std::chrono::steady_clock::time_point start) -> double {
+        if (!(coord.ub < before)) return 0.0;
+        return std::log2((static_cast<double>(before - wcnf.base_cost) + 1.0) / (static_cast<double>(coord.ub - wcnf.base_cost) + 1.0)) /
+               std::max(0.01, elapsed_sec(start));
+    };
+    // One turn in the main loop. True if the next one should be for this search as well: only
+    // while it gains at least as fast as the main solver did, which gets every fourth turn.
     auto step_in_loop = [&](double seconds) -> bool {
-        const bool found = step_turn("turn", seconds, step_barren > 0 ? std::max(2.0 * reduced_unit, 0.25 * seconds) : seconds, 0.6);
+        const auto start = std::chrono::steady_clock::now();
+        const auto before = coord.ub;
+        const bool found = step_turn("turn", seconds, std::max(2.0 * reduced_unit, (step_barren > 0 ? 0.25 : 0.5) * seconds), 0.6);
         step_barren = found ? 0 : step_barren + 1;
-        step_waited = 0;
-        return found;
+        step_rest_until = found ? 0.0 : elapsed_sec(t_start) + 2.0 * step_barren * elapsed_sec(start);
+        step_streak = found ? step_streak + 1 : 0;
+        step_gain = gain_since(before, start);
+        return found && step_streak % 3 != 0 && step_gain >= main_gain;
     };
     // With very many penalties the goal pass and its relatives gain faster at first.
     if (!step_refused && (init_obj.size() > 4000 || !step_turn("opening", 0.3 * seconds_to_deadline(), 2.0 * reduced_unit, 0.6))) step_barren = 1;
@@ -5149,7 +5165,7 @@ int main(int argc, char** argv) {
             bool bloated_tot = (warm_tot_active && uw_enc_ratio > 2.50);
             // Without a counter for the main solver, the step search would hold up the searches
             // that do not need one. Then it has to be successful, or these must have stalled.
-            const bool step_ready = (step_barren == 0 || (warm_tot_active ? step_waited >= step_barren : uw_no_imp_epochs > 2 * step_barren)) &&
+            const bool step_ready = step_rested() && (step_barren == 0 || warm_tot_active || uw_no_imp_epochs > 2 * step_barren) &&
                                     step_available();
             bool avail[UW_NUM] = {
                 warm_tot_active || step_ready,
@@ -5244,7 +5260,7 @@ int main(int argc, char** argv) {
                 if (step_ready && (step_goes_next || !warm_tot_active)) {
                     const double s0 = step.work();
                     step_goes_next = step_in_loop(safety_w);
-                    if (step_goes_next) {
+                    if (coord.ub < ub_before) {
                         sync_warm_tot_bound();
                         local_search(80000ULL, 0.40, true);
                         sync_warm_tot_bound();
@@ -5255,8 +5271,8 @@ int main(int argc, char** argv) {
                         coord.claim_optimum(warm_tot_core_boosted ? "v3_cb_tot_opt" : "v3_warm_tot_opt",
                                             true, format_stats("v3_cb_tot").c_str());
                     }
-                    step_goes_next = !(coord.ub < ub_before);
-                    if (step_goes_next) ++step_waited;
+                    main_gain = gain_since(ub_before, arm_t0);
+                    step_goes_next = main_gain <= step_gain;
                     work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
                 }
             } else if (chosen == UW_POLOSAT) {
@@ -5556,12 +5572,13 @@ int main(int argc, char** argv) {
                                       ? 1.5
                                       : std::min(w_huge_boss ? 6.0 : (has_exact_w_enc ? 26.0 : 5.0),
                                                  (has_exact_w_enc ? 5.0 : 2.2) * std::sqrt(cap_mult));
-                const bool step_turn_now = step_goes_next && step_waited >= step_barren && step_available();
+                const bool step_turn_now = step_goes_next && step_rested() && step_available();
+                const auto main_start = std::chrono::steady_clock::now();
                 const double s0 = step.work();
                 if (step_turn_now) {
                     // As on unweighted formulas, two engines share this search.
                     step_goes_next = step_in_loop(safety_w);
-                    if (step_goes_next) {
+                    if (coord.ub < ub_before) {
                         on_w_improve();
                         local_search(80000ULL, 0.40, true);
                     }
@@ -5616,8 +5633,8 @@ int main(int argc, char** argv) {
                     if (obv_d > 0) on_w_improve();
                 }
                 if (!step_turn_now) {
-                    step_goes_next = !(coord.ub < ub_before);
-                    if (step_goes_next) ++step_waited;
+                    main_gain = gain_since(ub_before, main_start);
+                    step_goes_next = main_gain <= step_gain;
                 }
                 work_spent = std::max(1.0, step_turn_now ? step.work() - s0 : solver_work_units(dual_solver) - w0);
             } else if (chosen == W_POLOSAT) {
