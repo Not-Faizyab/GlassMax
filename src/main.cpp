@@ -1802,6 +1802,7 @@ int main(int argc, char** argv) {
     int dual_next_var = wcnf.orig_vars + 1;
     for (size_t i = 0; i < nh; ++i) {
         if ((i & 8191U) == 0 && should_stop()) {
+            if (coord.has_model) coord.emit_anytime_and_exit();  // local search may have been first
             emit_unknown_and_exit();
         }
         for (uint64_t idx = wcnf.hard_offsets[i]; idx < wcnf.hard_offsets[i + 1]; ++idx) {
@@ -1834,6 +1835,7 @@ int main(int argc, char** argv) {
 
     for (size_t i = 0; i < ns_total; ++i) {
         if ((i & 8191U) == 0 && should_stop()) {
+            if (coord.has_model) coord.emit_anytime_and_exit();  // local search may have been first
             emit_unknown_and_exit();
         }
         const __uint128_t sw = static_cast<__uint128_t>(wcnf.soft_weights[i] / w_gcd);
