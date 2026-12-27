@@ -44,6 +44,10 @@ binary next to them. `make test-submission` checks the whole convention.
   elimination, probing and vivification after the first model, capped at 15% of
   the remaining time. Local search then works on the smaller formula too.
   `--no-reduced` keeps local search on the original formula, for comparisons.
+- **Step search:** both anytime tracks also run a second search under a falling cost
+  limit, with a small SAT engine and a compact counter of its own. It walks down in
+  many small steps where the main search is stuck, and gets less time while it finds
+  nothing. `--no-step` turns it off, for comparisons.
 - **Exit codes:** 30 optimum found, 20 unsatisfiable, 10 satisfiable, 0 unknown.
   Input errors return 1 and failed internal checks return 2.
 
