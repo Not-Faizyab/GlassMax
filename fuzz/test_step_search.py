@@ -22,8 +22,8 @@ def main():
                             "".join(f"{w} {' '.join(map(str, c))} 0\n" for w, c in soft))
             status, best, _, _ = run(binary, path, "--track", "exact", "--time-limit", "20")
             # Without the local searches the step search starts from a poor solution.
-            for flags in (["--simplify", "--step-weighted"], ["--no-reduced", "--test-step", "--step-weighted"],
-                          ["--nuwls-incumbent-first", "--no-reduced", "--test-step", "--step-weighted"]):
+            for flags in (["--simplify"], ["--no-reduced", "--test-step"],
+                          ["--nuwls-incumbent-first", "--no-reduced", "--test-step"]):
                 state, cost, model, err = run(binary, path, "--time-limit", "5", *flags)
                 if status == "UNSATISFIABLE":
                     assert state == status, (seed, flags, state)

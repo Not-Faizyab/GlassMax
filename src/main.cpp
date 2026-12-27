@@ -1356,7 +1356,7 @@ int main(int argc, char** argv) {
     bool allow_reduced = true;
     bool allow_step = true;       // --no-step
     bool force_step = false;      // --test-step: no local search before it, so it has more to do
-    bool step_weighted = false;   // --step-weighted: on weighted formulas too
+    bool step_weighted = true;    // --no-step-weighted
     bool reuse_trail = false;
     uint64_t replay_sprint = 0;
     bool force_native_prop = false;
@@ -1453,7 +1453,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--no-reduced") == 0) allow_reduced = false;
         else if (std::strcmp(argv[i], "--no-step") == 0) allow_step = false;
         else if (std::strcmp(argv[i], "--test-step") == 0) force_step = true;
-        else if (std::strcmp(argv[i], "--step-weighted") == 0) step_weighted = true;
+        else if (std::strcmp(argv[i], "--no-step-weighted") == 0) step_weighted = false;
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
             return 1;
@@ -2504,7 +2504,7 @@ int main(int argc, char** argv) {
     // A second search under a falling cost limit, with an engine and a counter of its own. It
     // takes turns with the one in the main loop: each gets stuck where the other goes on.
     glassmax_v3::StepSearch step;
-    bool step_refused = !allow_step || exact_track || (!all_init_unit && !step_weighted) || !wcnf.num_hard() || force_lsu ||
+    bool step_refused = !allow_step || exact_track || huge_formula || (!all_init_unit && !step_weighted) || !wcnf.num_hard() || force_lsu ||
                         force_native_prop || force_dual_split || force_v3_cblsu || !g_has_global_deadline;
     bool step_tried = false;
     __uint128_t step_tried_at = 0;
@@ -2547,8 +2547,17 @@ int main(int argc, char** argv) {
                                 step.finished(), glassmax::u128_to_str(coord.ub).c_str());
         return coord.ub < before;
     };
-    if (!huge_formula && !step_refused)
-        step_turn("opening", 0.3 * seconds_to_deadline(), 3.0 * reduced_unit, 0.6);
+    // Many formulas are better served by other searches. So this one has to earn its turns:
+    // after n turns in a row without success it lets the others go first n times.
+    int step_barren = 0, step_waited = 0;
+    auto step_in_loop = [&](double seconds) -> bool {
+        const bool found = step_turn("turn", seconds, step_barren > 0 ? std::max(2.0 * reduced_unit, 0.25 * seconds) : seconds, 0.6);
+        step_barren = found ? 0 : step_barren + 1;
+        step_waited = 0;
+        return found;
+    };
+    // With very many penalties the goal pass and its relatives gain faster at first.
+    if (!step_refused && (init_obj.size() > 4000 || !step_turn("opening", 0.3 * seconds_to_deadline(), 2.0 * reduced_unit, 0.6))) step_barren = 1;
     if (should_stop()) coord.emit_anytime_and_exit();
 
     uint64_t sat_calls = 0;
@@ -5138,7 +5147,10 @@ int main(int argc, char** argv) {
             bool compact_tot = (warm_tot_active && uw_enc_ratio <= 0.40);
             bool mid_tot = (warm_tot_active && uw_enc_ratio <= 1.50);
             bool bloated_tot = (warm_tot_active && uw_enc_ratio > 2.50);
-            const bool step_ready = step_available();
+            // Without a counter for the main solver, the step search would hold up the searches
+            // that do not need one. Then it has to be successful, or these must have stalled.
+            const bool step_ready = (step_barren == 0 || (warm_tot_active ? step_waited >= step_barren : uw_no_imp_epochs > 2 * step_barren)) &&
+                                    step_available();
             bool avail[UW_NUM] = {
                 warm_tot_active || step_ready,
                 coord.has_model && !init_obj.empty() && !(compact_tot && uw_empty[UW_POLOSAT] >= 2),
@@ -5231,7 +5243,7 @@ int main(int argc, char** argv) {
                 // Two engines share this search. The one that found something goes on.
                 if (step_ready && (step_goes_next || !warm_tot_active)) {
                     const double s0 = step.work();
-                    step_goes_next = step_turn("turn", safety_w, safety_w, 0.0);
+                    step_goes_next = step_in_loop(safety_w);
                     if (step_goes_next) {
                         sync_warm_tot_bound();
                         local_search(80000ULL, 0.40, true);
@@ -5244,6 +5256,7 @@ int main(int argc, char** argv) {
                                             true, format_stats("v3_cb_tot").c_str());
                     }
                     step_goes_next = !(coord.ub < ub_before);
+                    if (step_goes_next) ++step_waited;
                     work_spent = std::max(1.0, solver_work_units(dual_solver) - w0);
                 }
             } else if (chosen == UW_POLOSAT) {
@@ -5543,11 +5556,11 @@ int main(int argc, char** argv) {
                                       ? 1.5
                                       : std::min(w_huge_boss ? 6.0 : (has_exact_w_enc ? 26.0 : 5.0),
                                                  (has_exact_w_enc ? 5.0 : 2.2) * std::sqrt(cap_mult));
-                const bool step_turn_now = step_goes_next && step_available();
+                const bool step_turn_now = step_goes_next && step_waited >= step_barren && step_available();
                 const double s0 = step.work();
                 if (step_turn_now) {
                     // As on unweighted formulas, two engines share this search.
-                    step_goes_next = step_turn("turn", safety_w, safety_w, 0.0);
+                    step_goes_next = step_in_loop(safety_w);
                     if (step_goes_next) {
                         on_w_improve();
                         local_search(80000ULL, 0.40, true);
@@ -5602,7 +5615,10 @@ int main(int argc, char** argv) {
                     }
                     if (obv_d > 0) on_w_improve();
                 }
-                if (!step_turn_now) step_goes_next = !(coord.ub < ub_before);
+                if (!step_turn_now) {
+                    step_goes_next = !(coord.ub < ub_before);
+                    if (step_goes_next) ++step_waited;
+                }
                 work_spent = std::max(1.0, step_turn_now ? step.work() - s0 : solver_work_units(dual_solver) - w0);
             } else if (chosen == W_POLOSAT) {
                 double w0 = solver_work_units(dual_solver);
