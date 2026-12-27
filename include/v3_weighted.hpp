@@ -122,6 +122,9 @@ struct ActRetireGuard {
     ~ActRetireGuard() { retire(); }
 };
 
+// A search under a cost limit without success for this long tries another mode.
+inline constexpr double kStallSeconds = 6.0;
+
 struct ScopedStabilizeReset {
     CaDiCaL::Solver& s;
     explicit ScopedStabilizeReset(CaDiCaL::Solver& solver) : s(solver) {}
@@ -939,6 +942,7 @@ public:
 
             int r = 0;
             uint64_t chunk_confs = 0;
+            const auto chunk_start = std::chrono::steady_clock::now();
             int chunk_lim = std::clamp(conf_budget_total - used, 400, 16000);
             std::vector<int8_t> extracted_m;
             if (cur_bmo.uniform) {
@@ -1005,7 +1009,7 @@ public:
                     return true;
                 }
             } else {
-                if (chunk_confs >= 8000ULL) bmo_lsu_step = (mode + 1) % 3;
+                if (chunk_confs >= 8000ULL || elapsed_s(chunk_start) >= kStallSeconds) bmo_lsu_step = (mode + 1) % 3;
                 int used_now = static_cast<int>(CaDiCaL::GlassBox::conflicts(s) - conf_start);
                 if (used_now >= conf_budget_total || elapsed_s(t0) + 0.05 >= safety_wall || stop_fn()) {
                     break;
@@ -1312,6 +1316,7 @@ public:
             }
             int r = 0;
             uint64_t chunk_confs = 0;
+            const auto chunk_start = std::chrono::steady_clock::now();
             std::vector<int8_t> extracted_m;
             if (exact_rem_level0_committed) {
                 sync_exact_rem_bound(s, wcnf, coord, w_gcd);
@@ -1369,7 +1374,7 @@ public:
                 CaDiCaL::GlassBox::clear_forced_phases(s);
                 return true;  // PROVEN GLOBAL OPTIMUM!
             } else {
-                if (chunk_confs >= 8000ULL) exact_lsu_step = (mode + 1) % 3;  // Advance mode only after real conflict stall
+                if (chunk_confs >= 8000ULL || elapsed_s(chunk_start) >= kStallSeconds) exact_lsu_step = (mode + 1) % 3;  // Advance mode only after real conflict stall
                 int used_now = static_cast<int>(CaDiCaL::GlassBox::conflicts(s) - conf_start);
                 if (used_now >= conf_budget_total || elapsed_s(t0) + 0.05 >= safety_wall || stop_fn()) {
                     break;

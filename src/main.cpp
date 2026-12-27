@@ -4582,6 +4582,7 @@ int main(int argc, char** argv) {
             }
             int r = 0;
             uint64_t chunk_confs = 0;
+            const auto chunk_start = std::chrono::steady_clock::now();
             {
                 std::unique_ptr<glassmax_v3::ScopedTorcPhases> torc;
                 if (use_torc) torc = std::make_unique<glassmax_v3::ScopedTorcPhases>(dual_solver);
@@ -4656,7 +4657,8 @@ int main(int argc, char** argv) {
                 CaDiCaL::GlassBox::clear_forced_phases(dual_solver);
                 return true;  // UNSAT under exact (res_sum <= K) -> PROVEN OPTIMUM!
             } else {
-                if (chunk_confs >= 8000ULL) uw_lsu_step = (mode + 1) % 3;  // Advance mode only after real conflict stall
+                // Only a real stall changes the mode. On a slow formula it shows in the time.
+                if (chunk_confs >= 8000ULL || elapsed_sec(chunk_start) >= glassmax_v3::kStallSeconds) uw_lsu_step = (mode + 1) % 3;
                 int used_now = static_cast<int>(CaDiCaL::GlassBox::conflicts(dual_solver) - conf_start);
                 if (used_now >= conf_budget_total || elapsed_sec(t_wl) + 0.05 >= safety_wall || should_stop()) {
                     break;
