@@ -2190,7 +2190,7 @@ int main(int argc, char** argv) {
         for (double now = 0.0; now < most && (now - last < std::max(0.8 * reduced_unit, 0.35 * last) || (reduced.warming_up() && now < 0.4 * most)) &&
                                !should_stop() && reduced.ready() && !coord.optimal_by_bounds(); now = elapsed_sec(start)) {
             const auto before = coord.ub;
-            run_reduced(why, std::min(0.4 * reduced_unit, most - now), 1e9, ~0ULL);
+            if (!run_reduced(why, std::min(0.4 * reduced_unit, most - now), 1e9, ~0ULL)) break;  // nothing left to improve
             if (coord.ub < before) last = elapsed_sec(start);
         }
     };

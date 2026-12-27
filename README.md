@@ -49,13 +49,13 @@ binary next to them. `make test-submission` checks the whole convention.
 
 ## Competition Launch Lines (60s Anytime)
 
-The 60-second external budget reserves 1 second internally for verified output
-and shutdown (`--time-limit 59`, with a 2-second external grace period):
+The 60-second external budget reserves half a second internally for verified output
+and shutdown (`--time-limit 59.5`, with a 2-second external grace period):
 
 ```bash
 # Unweighted anytime
-./glassmax --time-limit 59 --nuwls-incumbent-first <instance.wcnf[.gz|.xz]>
+./glassmax --time-limit 59.5 --nuwls-incumbent-first --simplify <instance.wcnf[.gz|.xz]>
 
 # Weighted anytime
-./glassmax --time-limit 59 --simplify <instance.wcnf[.gz|.xz]>
+./glassmax --time-limit 59.5 --simplify <instance.wcnf[.gz|.xz]>
 ```
