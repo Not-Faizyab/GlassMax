@@ -43,6 +43,7 @@ binary next to them. `make test-submission` checks the whole convention.
 - **Simplification:** both anytime tracks use `--simplify`, one round of variable
   elimination, probing and vivification after the first model, capped at 15% of
   the remaining time. Local search then works on the smaller formula too.
+  `--no-reduced` keeps local search on the original formula, for comparisons.
 - **Exit codes:** 30 optimum found, 20 unsatisfiable, 10 satisfiable, 0 unknown.
   Input errors return 1 and failed internal checks return 2.
 
