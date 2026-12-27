@@ -1353,7 +1353,6 @@ int main(int argc, char** argv) {
     bool w_init_r0_wall = false;
     bool simplify_first = false;
     bool allow_reduced = true;
-    std::vector<std::pair<std::string, double>> reduced_options;
     bool reuse_trail = false;
     uint64_t replay_sprint = 0;
     bool force_native_prop = false;
@@ -1448,10 +1447,6 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--simplify") == 0) simplify_first = true;
         else if (std::strcmp(argv[i], "--reuse-trail") == 0) reuse_trail = true;
         else if (std::strcmp(argv[i], "--no-reduced") == 0) allow_reduced = false;
-        else if (std::strncmp(argv[i], "--reduced:", 10) == 0 && std::strchr(argv[i], '=')) {
-            const char* eq = std::strchr(argv[i], '=');
-            reduced_options.emplace_back(std::string(static_cast<const char*>(argv[i]) + 10, eq), std::atof(eq + 1));
-        }
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
             return 1;
@@ -1640,20 +1635,15 @@ int main(int argc, char** argv) {
     glassmax_v3::ReducedSearch reduced(20270802ULL);
     std::unique_ptr<CaDiCaL::Solver> reducer;  // simplifies for local search alone
     std::function<bool(int, const std::vector<int8_t>&)> penalty_avoided;
-    auto reduced_option = [&](const char* name, double value) {
-        for (const auto& [k, v] : reduced_options) if (k == name) value = v;
-        return value;
-    };
     // The other local search helps where this one finds nothing. On weighted formulas it costs
     // more than it brings, unless this one is too slow for the formula to get anywhere.
     bool both_engines = false;
-    double reduced_seconds = 0.0, reduced_polish_seconds = 0.0;
+    double reduced_visit_seconds = 0.0;
     auto run_reduced = [&](const char* why, double seconds, double quiet, uint64_t moves) -> uint64_t {
         ScopedVerifyCaller vc(TelemetryStats::VC_NUWLS);
         const auto start = std::chrono::steady_clock::now();
         const uint64_t done = reduced.run(coord, seconds, quiet, moves, penalty_avoided, [&]() { return should_stop(); });
         const double spent = elapsed_sec(start);
-        reduced_seconds += spent;
         if (trace) std::fprintf(stderr, "[t=%.3f] reduced %s: %.2fs moves=%llu rounds=%llu rejected=%llu ub=%s\n", elapsed_sec(t_start), why, spent,
                                 static_cast<unsigned long long>(done), static_cast<unsigned long long>(reduced.rounds()),
                                 static_cast<unsigned long long>(reduced.rejected()), glassmax::u128_to_str(coord.ub).c_str());
@@ -1665,12 +1655,11 @@ int main(int argc, char** argv) {
             // After every better solution of the SAT search there is a short visit. Setting up
             // a large formula each time would cost more than it brings.
             const bool visit = polish || max_flips <= 500000ULL;
-            if (visit && (reduced_polish_seconds > reduced_option("visits", 0.04) * elapsed_sec(t_start) ||
-                          (reduced_option("reach", 0) <= 0 && max_flips * 2 < static_cast<uint64_t>(reduced.num_vars())))) return 0;
-            if (visit) max_flips = std::max(max_flips, static_cast<uint64_t>(reduced_option("reach", 0) * reduced.num_vars()));
+            if (visit && (reduced_visit_seconds > 0.04 * elapsed_sec(t_start) ||
+                          max_flips * 2 < static_cast<uint64_t>(reduced.num_vars()))) return 0;
             const auto start = std::chrono::steady_clock::now();
             const uint64_t moves = run_reduced(visit ? "visit" : "turn", std::min(max_seconds, 1.0), 1.0, max_flips);
-            if (visit) reduced_polish_seconds += elapsed_sec(start);
+            if (visit) reduced_visit_seconds += elapsed_sec(start);
             return moves;
         }
         if (trace_search) {
@@ -2160,7 +2149,7 @@ int main(int argc, char** argv) {
         const auto start = std::chrono::steady_clock::now();
         const double left = g_has_global_deadline ? seconds_to_deadline() : 60.0;
         CaDiCaL::Solver* source = &dual_solver;
-        if ((!simplify_first || reduced_option("separate", 0) > 0) && glassmax::rss_budget_ok((nh * 64 + wcnf.hard_lits.size() * 16) >> 20)) {
+        if (!simplify_first && glassmax::rss_budget_ok((nh * 64 + wcnf.hard_lits.size() * 16) >> 20)) {
             reducer = std::make_unique<CaDiCaL::Solver>();
             reducer->set("factor", 0);
             reducer->set("terminateint", 1);
@@ -2177,18 +2166,12 @@ int main(int argc, char** argv) {
                 for (uint64_t j = wcnf.soft_offsets[i]; j < wcnf.soft_offsets[i + 1]; ++j) reducer->freeze(std::abs(wcnf.soft_lits[j]));
             }
             for (const auto& p : init_obj) reducer->freeze(std::abs(p.second));
-            WallClockTerminator term(std::clamp(reduced_option("simplify", 0.10) * left, 0.05, 30.0));
+            WallClockTerminator term(std::clamp(0.10 * left, 0.05, 30.0));
             ScopedTerminator guard(*reducer, &term);
             reducer->simplify(2);
             source = reducer.get();
         }
         const double simplified = elapsed_sec(start);
-        reduced.settings.patience = static_cast<uint64_t>(reduced_option("patience", 3e6));
-        reduced.settings.fresh_starts = reduced_option("fresh", 1) > 0;
-        reduced.settings.samples = static_cast<int>(reduced_option("samples", 96));
-        reduced.settings.random_pick = reduced_option("pick", 0.079);
-        reduced.settings.random_walk = reduced_option("walk", 0.087);
-        reduced.settings.shake = reduced_option("shake", 0.02);
         if (glassmax::rss_budget_ok((nh * 40 + wcnf.hard_lits.size() * 12) >> 20))
             reduced.load(*source, init_obj, wcnf.orig_vars, 60000000, [&]() { return should_stop(); });
         if (!reduced.ready()) reducer.reset();
@@ -2199,7 +2182,7 @@ int main(int argc, char** argv) {
         if (should_stop()) coord.emit_anytime_and_exit();
     }
     // Goes on as long as it finds better solutions, up to a share of the time that is left.
-    const double reduced_unit = std::clamp(time_limit / 60.0, 0.3, 4.0) * reduced_option("unit", 1.0);
+    const double reduced_unit = std::clamp(time_limit / 60.0, 0.3, 4.0);
     auto reduced_while_gaining = [&](const char* why, double share) {
         const auto start = std::chrono::steady_clock::now();
         const double most = share * (g_has_global_deadline ? seconds_to_deadline() : 60.0);
@@ -2216,10 +2199,10 @@ int main(int argc, char** argv) {
     int reduced_barren = 0;  // turns without success since the last one with it
     // It stays short, though, while the search under a cost limit finds nothing either.
     auto reduced_turns = [&](bool limit_stalled, auto&& tighten) {
-        if (limit_stalled) reduced_next = std::min(reduced_next, reduced_ended + reduced_option("share", 3.0) * reduced_unit);
+        if (limit_stalled) reduced_next = std::min(reduced_next, reduced_ended + 3.0 * reduced_unit);
         while (reduced.ready() && !should_stop() && !coord.optimal_by_bounds() && elapsed_sec(t_start) >= reduced_next) {
             const auto before = coord.ub;
-            run_reduced("loop", reduced_option("turn", 0.7) * reduced_unit, 1e9, ~0ULL);
+            run_reduced("loop", 0.7 * reduced_unit, 1e9, ~0ULL);
             reduced_ended = elapsed_sec(t_start);
             if (coord.ub < before) {
                 tighten();
@@ -2229,7 +2212,7 @@ int main(int argc, char** argv) {
             } else {
                 reduced_next = elapsed_sec(t_start) + reduced_pause;
                 ++reduced_barren;
-                if (!reduced.warming_up() || reduced_barren > 3) reduced_pause *= reduced_option("grow", 1.6);
+                if (!reduced.warming_up() || reduced_barren > 3) reduced_pause *= 1.6;
             }
         }
     };
@@ -2447,7 +2430,7 @@ int main(int argc, char** argv) {
     auto second_slice = [&]() {
         if (reduced.ready()) {
             const auto before = coord.ub;
-            reduced_while_gaining("second", reduced_option("second", 0.12));
+            reduced_while_gaining("second", 0.12);
             if (!both_engines || coord.ub < before || should_stop() || coord.optimal_by_bounds()) return;
         }
         const auto start = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
@@ -2462,9 +2445,8 @@ int main(int argc, char** argv) {
     // Stage 2: Initial Sprint Persistent NuWLS (progress-gated: fast futility exit on stall, extend modestly while descending)
     const auto ub_before_opening = coord.ub;
     if (reduced.ready()) {
-        reduced_while_gaining("opening", reduced_option("opening", 0.15));
-        const int choice = static_cast<int>(reduced_option("both", 2));
-        both_engines = choice == 1 || (choice == 2 && (all_init_unit || (coord.ub == ub_before_opening && reduced.warming_up())));
+        reduced_while_gaining("opening", 0.15);
+        both_engines = all_init_unit || (coord.ub == ub_before_opening && reduced.warming_up());
     }
     if (reduced.ready() && (!both_engines || coord.ub < ub_before_opening || should_stop())) {
         // The new search does its job here.
@@ -4783,10 +4765,8 @@ int main(int argc, char** argv) {
     auto* tiers = g_telemetry.enabled ? &g_telemetry.tiers : nullptr;
     size_t obv_wave_id = 0;
     std::vector<std::pair<__uint128_t, int>> goals;  // penalties as the formula lists them
-    const int skipped = static_cast<int>(reduced_option("skip", 0));
     // On weighted formulas with few penalties a search with an exact cost counter is stronger.
-    const bool few_goals = !all_init_unit && init_obj.size() <= 4000;
-    if (force_goals || (!exact_track && (!few_goals || reduced_option("goals", 0) > 0))) {
+    if (force_goals || (!exact_track && (all_init_unit || init_obj.size() > 4000))) {
         goals.reserve(init_obj.size());
         std::unordered_set<int> listed;
         listed.reserve(init_obj.size() * 2);
@@ -4796,7 +4776,7 @@ int main(int argc, char** argv) {
         }
     }
     if (!force_lsu && !force_native_prop && !should_stop() && coord.has_model && !coord.optimal_by_bounds()) {
-        int obv_waves = (skipped & 1) ? 0 : all_init_unit ? 1 : 2;
+        int obv_waves = all_init_unit ? 1 : 2;
         int obv_conf = all_init_unit ? 8000 : 18000;
         double obv_wall = all_init_unit || !goals.empty() ? 4.00 : 6.00;
         for (int ow = 0; ow < obv_waves; ++ow) {
@@ -4851,14 +4831,14 @@ int main(int argc, char** argv) {
     };
     // The pass moves through solutions that are not better, and the search later insists on
     // better ones. So the pass does most of its work here and goes on while it pays off.
-    if (!goals.empty() && !(skipped & 2) && (!all_init_unit || force_goals) && !force_lsu && !force_native_prop && coord.has_model) {
+    if (!goals.empty() && (!all_init_unit || force_goals) && !force_lsu && !force_native_prop && coord.has_model) {
         const double turn = g_has_global_deadline ? std::clamp(0.05 * seconds_to_deadline(), 0.2, 6.0) : 1.0;
         // Other searches may be faster even while this one finds something, so it must end.
         const double most = g_has_global_deadline ? 0.2 * seconds_to_deadline() : 20.0;
         int barren = 0;
         uint64_t last_gain = 0;  // pass that found the last better solution
         while (!should_stop() && !coord.optimal_by_bounds() && !goal_pass.too_slow() && goal_seconds < most &&
-               (force_goals ? goal_pass.passes < 12 : barren < (few_goals ? 1 : 2) && goal_pass.passes < last_gain + 4)) {
+               (force_goals ? goal_pass.passes < 12 : barren < 2 && goal_pass.passes < last_gain + 4)) {
             const uint64_t met = goal_pass.met;
             if (goal_turn(turn, [&]() {})) {
                 barren = 0;
@@ -4873,7 +4853,7 @@ int main(int argc, char** argv) {
     // Later turns get a small share of the time, less and less while they find nothing.
     int barren_goal_turns = 0;
     auto goal_turns = [&](auto&& tighten) {
-        while (!goals.empty() && !few_goals && !should_stop() && coord.has_model && !coord.optimal_by_bounds() &&
+        while (!goals.empty() && !should_stop() && coord.has_model && !coord.optimal_by_bounds() &&
                !goal_pass.too_slow() &&
                goal_seconds - opening_goal_seconds <= 0.12 / (1.0 + barren_goal_turns) * elapsed_sec(t_goals)) {
             barren_goal_turns = goal_turn(3.0, tighten) ? 0 : barren_goal_turns + 1;
@@ -4926,7 +4906,7 @@ int main(int argc, char** argv) {
     }
 
     // S1: Fast Core-Boost OLL Probe (deterministic 2500-conflict cap, adaptive extension when productive!)
-    if (!(skipped & 4) && !should_stop() && !coord.optimal_by_bounds()) {
+    if (!should_stop() && !coord.optimal_by_bounds()) {
         int cb_conf = exact_track
             ? std::clamp(static_cast<int>(first_model_work * 2.0 + 4500.0), 4500, 16000)
             : 2500;
@@ -4951,7 +4931,7 @@ int main(int argc, char** argv) {
     // S2: Improvement-Extended NuWLS Runway + Connected Windowed LNS + Polosat
     if (!exact_track && !force_lsu && !force_native_prop && !should_stop() &&
         coord.has_model && !coord.optimal_by_bounds()) {
-        if (nuwls.eligible() && !(skipped & 8)) {
+        if (nuwls.eligible()) {
             export_units_to_nuwls();
             const auto s2_ub0 = coord.ub;
             second_slice();
@@ -4983,7 +4963,7 @@ int main(int argc, char** argv) {
             ++g_telemetry.enc_refusals;
         }
         // Graph-connected Windowed LNS burst before Level-0 Totalizer/Adder commitment!
-        if (init_obj.size() >= 600 && window_eligible && !(skipped & 16) && !should_stop() && !coord.optimal_by_bounds()) {
+        if (init_obj.size() >= 600 && window_eligible && !should_stop() && !coord.optimal_by_bounds()) {
             for (int wl = 0; wl < 4 && !should_stop() && !coord.optimal_by_bounds(); ++wl) {
                 uint64_t ld = 0;
                 const auto w_ub0 = coord.ub;
@@ -5009,7 +4989,7 @@ int main(int argc, char** argv) {
                 if (ld == 0) break;
             }
         }
-        if (!(skipped & 32) && !should_stop() && !coord.optimal_by_bounds()) {
+        if (!should_stop() && !coord.optimal_by_bounds()) {
             const auto p_ub0 = coord.ub;
             {
                 ScopedVerifyCaller vc_pol(TelemetryStats::VC_POLOSAT);
@@ -5099,9 +5079,9 @@ int main(int argc, char** argv) {
             bool bloated_tot = (warm_tot_active && uw_enc_ratio > 2.50);
             bool avail[UW_NUM] = {
                 warm_tot_active,
-                !(skipped & 64) && coord.has_model && !init_obj.empty() && !(compact_tot && uw_empty[UW_POLOSAT] >= 2),
+                coord.has_model && !init_obj.empty() && !(compact_tot && uw_empty[UW_POLOSAT] >= 2),
                 nuwls.eligible() && coord.has_model && (both_engines || !reduced.ready()),
-                !(skipped & 128) && !warm_tot_level0_committed && !compact_tot && coord.has_model && !init_obj.empty() && window_eligible,
+                !warm_tot_level0_committed && !compact_tot && coord.has_model && !init_obj.empty() && window_eligible,
                 coord.has_model && !init_obj.empty() && !compact_tot &&
                     (!warm_tot_active || uw_empty[UW_OBV] < 1 || (count_bound.active() && !goal_pass.too_slow()))
             };
@@ -5445,9 +5425,9 @@ int main(int argc, char** argv) {
             bool w_exact_compact = exact_bound_live && w_enc_ratio <= 2.0;
             bool avail[W_NUM] = {
                 coord.has_model && !init_obj.empty(),
-                !(skipped & 64) && coord.has_model && !init_obj.empty() && !(w_tiny_exact && w_empty[W_POLOSAT] >= 1),
+                coord.has_model && !init_obj.empty() && !(w_tiny_exact && w_empty[W_POLOSAT] >= 1),
                 nuwls.eligible() && coord.has_model && (both_engines || !reduced.ready()),
-                !(skipped & 128) && !exact_bound_live && !w_engine.cur_bmo.active && coord.has_model && !init_obj.empty() && window_eligible
+                !exact_bound_live && !w_engine.cur_bmo.active && coord.has_model && !init_obj.empty() && window_eligible
             };
 
             int chosen = W_SAT_LSU;
