@@ -1644,6 +1644,7 @@ int main(int argc, char** argv) {
         for (const auto& [k, v] : reduced_options) if (k == name) value = v;
         return value;
     };
+    const bool both_engines = reduced_option("both", 0) > 0;
     double reduced_seconds = 0.0, reduced_polish_seconds = 0.0;
     auto run_reduced = [&](const char* why, double seconds, double quiet, uint64_t moves) -> uint64_t {
         ScopedVerifyCaller vc(TelemetryStats::VC_NUWLS);
@@ -1657,7 +1658,8 @@ int main(int argc, char** argv) {
         return done;
     };
     auto local_search = [&](uint64_t max_flips, double max_seconds, bool polish, auto... rest) -> uint64_t {
-        if (reduced.ready()) {
+        const bool other_engine = both_engines && !polish && max_flips > 500000ULL;
+        if (reduced.ready() && !other_engine) {
             // After every better solution of the SAT search there is a short visit. Setting up
             // a large formula each time would cost more than it brings.
             const bool visit = polish || max_flips <= 500000ULL;
@@ -2198,7 +2200,7 @@ int main(int argc, char** argv) {
         const auto start = std::chrono::steady_clock::now();
         const double most = share * (g_has_global_deadline ? seconds_to_deadline() : 60.0);
         double last = 0.0;
-        for (double now = 0.0; now < most && (now - last < std::max(0.8 * reduced_unit, 0.35 * last) || reduced.warming_up()) &&
+        for (double now = 0.0; now < most && (now - last < std::max(0.8 * reduced_unit, 0.35 * last) || (reduced.warming_up() && now < 0.4 * most)) &&
                                !should_stop() && reduced.ready() && !coord.optimal_by_bounds(); now = elapsed_sec(start)) {
             const auto before = coord.ub;
             run_reduced(why, std::min(0.4 * reduced_unit, most - now), 1e9, ~0ULL);
@@ -2223,7 +2225,7 @@ int main(int argc, char** argv) {
             } else {
                 reduced_next = elapsed_sec(t_start) + reduced_pause;
                 ++reduced_barren;
-                if (!reduced.warming_up()) reduced_pause *= reduced_option("grow", 1.6);
+                if (!reduced.warming_up() || reduced_barren > 3) reduced_pause *= reduced_option("grow", 1.6);
             }
         }
     };
@@ -2439,7 +2441,11 @@ int main(int argc, char** argv) {
     double s2_sls_fut = std::clamp(0.35 * s2_sls_wall, 1.2, 3.5);
     double s2_sls_pat = std::clamp(0.45 * s2_sls_wall, 1.5, 4.0);
     auto second_slice = [&]() {
-        if (reduced.ready()) return reduced_while_gaining("second", reduced_option("second", 0.12));
+        if (reduced.ready()) {
+            const auto before = coord.ub;
+            reduced_while_gaining("second", reduced_option("second", 0.12));
+            if (!both_engines || coord.ub < before || should_stop() || coord.optimal_by_bounds()) return;
+        }
         const auto start = g_telemetry.enabled ? std::chrono::steady_clock::now() : t_start;
         const auto before = coord.ub;
         const auto flips = local_search(s2_sls_flips, s2_sls_wall, false, s2_sls_fut, s2_sls_pat);
@@ -2450,8 +2456,12 @@ int main(int argc, char** argv) {
     };
 
     // Stage 2: Initial Sprint Persistent NuWLS (progress-gated: fast futility exit on stall, extend modestly while descending)
+    const auto ub_before_opening = coord.ub;
     if (reduced.ready()) {
         reduced_while_gaining("opening", reduced_option("opening", 0.15));
+    }
+    if (reduced.ready() && (!both_engines || coord.ub < ub_before_opening || should_stop())) {
+        // The new search does its job here.
     } else if (!force_lsu && !force_native_prop && coord.has_model && !coord.optimal_by_bounds()) {
         if (nuwls.eligible()) {
             if (trace) std::fprintf(stderr, "[t=%.3f] enter Stage 2 NuWLS\n", elapsed_sec(t_start));
@@ -4751,7 +4761,7 @@ int main(int argc, char** argv) {
     //   Replaces poor INITSAT basins (e.g. 4144 -> 1784, 340 -> 202) BEFORE OBV-BS!
     // ========================================================================
     auto export_units_to_nuwls = [&]() {
-        if (reduced.ready() || !nuwls.eligible()) return;
+        if ((reduced.ready() && !both_engines) || !nuwls.eligible()) return;
         nuwls.ensure_built();
         for (int v = 1; v <= wcnf.orig_vars; ++v) {
             int f = dual_solver.fixed(v);
@@ -5084,7 +5094,7 @@ int main(int argc, char** argv) {
             bool avail[UW_NUM] = {
                 warm_tot_active,
                 !(skipped & 64) && coord.has_model && !init_obj.empty() && !(compact_tot && uw_empty[UW_POLOSAT] >= 2),
-                nuwls.eligible() && coord.has_model && !reduced.ready(),
+                nuwls.eligible() && coord.has_model && (both_engines || !reduced.ready()),
                 !(skipped & 128) && !warm_tot_level0_committed && !compact_tot && coord.has_model && !init_obj.empty() && window_eligible,
                 coord.has_model && !init_obj.empty() && !compact_tot &&
                     (!warm_tot_active || uw_empty[UW_OBV] < 1 || (count_bound.active() && !goal_pass.too_slow()))
@@ -5430,7 +5440,7 @@ int main(int argc, char** argv) {
             bool avail[W_NUM] = {
                 coord.has_model && !init_obj.empty(),
                 !(skipped & 64) && coord.has_model && !init_obj.empty() && !(w_tiny_exact && w_empty[W_POLOSAT] >= 1),
-                nuwls.eligible() && coord.has_model && !reduced.ready(),
+                nuwls.eligible() && coord.has_model && (both_engines || !reduced.ready()),
                 !(skipped & 128) && !exact_bound_live && !w_engine.cur_bmo.active && coord.has_model && !init_obj.empty() && window_eligible
             };
 
