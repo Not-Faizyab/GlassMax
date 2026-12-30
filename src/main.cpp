@@ -4860,8 +4860,7 @@ int main(int argc, char** argv) {
     auto* tiers = g_telemetry.enabled ? &g_telemetry.tiers : nullptr;
     size_t obv_wave_id = 0;
     std::vector<std::pair<__uint128_t, int>> goals;  // penalties as the formula lists them
-    // On weighted formulas with few penalties a search with an exact cost counter is stronger.
-    if (force_goals || (!exact_track && (all_init_unit || init_obj.size() > 4000))) {
+    if (force_goals || !exact_track) {
         goals.reserve(init_obj.size());
         std::unordered_set<int> listed;
         listed.reserve(init_obj.size() * 2);
