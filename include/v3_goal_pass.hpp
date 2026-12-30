@@ -24,9 +24,14 @@ public:
 
     uint64_t passes = 0, finished = 0, calls = 0, met = 0, missed = 0, unknown = 0;
     uint64_t cut_short = 0;  // calls that ran out of time before their effort was used
+    bool frugal = false;     // with few penalties: stop once two whole passes found nothing
 
     // On such a formula a pass gets nowhere.
     bool too_slow() const { return calls >= 4 && cut_short * 2 > calls; }
+
+    // Another pass is only worth it after another best solution.
+    template <typename CoordT>
+    bool idle(const CoordT& coord) const { return frugal && dry_passes_ >= 2 && coord.ub == dry_at_; }
 
     template <typename CoordT, typename ExtractFn, typename SatLitFn, typename StopFn,
               typename TermFactory, typename OnImproveFn>
@@ -52,6 +57,7 @@ public:
         if (!order_.empty()) guide();
         while (coord.has_model && !coord.optimal_by_bounds() && !stop() && left() > 0.02) {
             if (order_.empty()) {
+                if (idle(coord)) break;
                 begin_pass(solver, penalties);
                 if (order_.empty()) break;
                 began_at_ = coord.ub;
@@ -63,7 +69,7 @@ public:
             if (next_ == order_.size() || accepted_ >= best_cost(coord, penalties, avoided)) {
                 finished += next_ == order_.size();
                 stuck_ = front_loaded_ && coord.ub == began_at_;
-                order_.clear();
+                end_pass(coord.ub);
                 continue;
             }
             // Several goals at once after a success, fewer after a failure.
@@ -95,7 +101,7 @@ public:
             ++calls;
             if (gave_up) break;  // out of time: the next turn repeats this call
             if (dead_end) {      // nothing better is left behind the earlier decisions
-                order_.clear();
+                end_pass(coord.ub);
                 continue;
             }
             if (result != 10 && open > 1) {
@@ -147,6 +153,12 @@ private:
             if (skipped_.empty() || !skipped_[static_cast<size_t>(std::abs(b))])
                 if (!avoided(b, coord.best_model)) best_cost_ += w;
         return best_cost_;
+    }
+
+    void end_pass(Cost ub) {
+        dry_passes_ = ub != began_at_ ? 0 : dry_passes_ && ub == dry_at_ ? dry_passes_ + 1 : 1;
+        dry_at_ = ub;
+        order_.clear();
     }
 
     void begin_pass(CaDiCaL::Solver& solver, const std::vector<std::pair<Cost, int>>& penalties) {
@@ -215,6 +227,8 @@ private:
     Cost best_known_ = 0;
     Cost left_at_ = 0;   // best cost at the end of the last turn
     Cost began_at_ = 0;  // best cost at the start of this pass
+    Cost dry_at_ = 0;    // best cost when the last pass ended
+    uint64_t dry_passes_ = 0;  // passes in a row that found nothing
     uint64_t best_passes_ = 0;
     bool weighted_ = false;
     bool front_loaded_ = false;

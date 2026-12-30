@@ -4869,10 +4869,13 @@ int main(int argc, char** argv) {
             if (it != init_w_map.end() && listed.insert(b).second) goals.emplace_back(it->second, b);
         }
     }
+    // On weighted formulas with few penalties other searches are often stronger, so the goal
+    // pass has to find something right away there.
+    const bool few_goals = !all_init_unit && !force_goals && goals.size() <= 4000;
     if (!force_lsu && !force_native_prop && !should_stop() && coord.has_model && !coord.optimal_by_bounds()) {
         int obv_waves = all_init_unit ? 1 : 2;
         int obv_conf = all_init_unit ? 8000 : 18000;
-        double obv_wall = all_init_unit || !goals.empty() ? 4.00 : 6.00;
+        double obv_wall = all_init_unit || !few_goals ? 4.00 : 6.00;
         for (int ow = 0; ow < obv_waves; ++ow) {
             if (should_stop() || coord.optimal_by_bounds()) break;
             __uint128_t ub0 = coord.ub;
@@ -4897,6 +4900,7 @@ int main(int argc, char** argv) {
     }
 
     glassmax_v3::GoalPass goal_pass;
+    goal_pass.frugal = few_goals;
     double goal_seconds = 0.0;
     // One turn of the goal pass. Returns whether it found a better solution.
     auto goal_turn = [&](double seconds, auto&& tighten) -> bool {
@@ -4932,7 +4936,7 @@ int main(int argc, char** argv) {
         int barren = 0;
         uint64_t last_gain = 0;  // pass that found the last better solution
         while (!should_stop() && !coord.optimal_by_bounds() && !goal_pass.too_slow() && goal_seconds < most &&
-               (force_goals ? goal_pass.passes < 12 : barren < 2 && goal_pass.passes < last_gain + 4)) {
+               (force_goals ? goal_pass.passes < 12 : barren < (few_goals ? 1 : 2) && !goal_pass.idle(coord) && goal_pass.passes < last_gain + 4)) {
             const uint64_t met = goal_pass.met;
             if (goal_turn(turn, [&]() {})) {
                 barren = 0;
@@ -4948,7 +4952,7 @@ int main(int argc, char** argv) {
     int barren_goal_turns = 0;
     auto goal_turns = [&](auto&& tighten) {
         while (!goals.empty() && !should_stop() && coord.has_model && !coord.optimal_by_bounds() &&
-               !goal_pass.too_slow() &&
+               !goal_pass.too_slow() && !goal_pass.idle(coord) &&
                goal_seconds - opening_goal_seconds <= 0.12 / (1.0 + barren_goal_turns) * elapsed_sec(t_goals)) {
             barren_goal_turns = goal_turn(3.0, tighten) ? 0 : barren_goal_turns + 1;
         }

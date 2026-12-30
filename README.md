@@ -48,6 +48,9 @@ binary next to them. `make test-submission` checks the whole convention.
   limit, with a small SAT engine and a compact counter of its own. It walks down in
   many small steps where the main search is stuck, and gets less time while it finds
   nothing. `--no-step` turns it off, for comparisons.
+- **Flip search:** weighted anytime runs take one paid penalty at a time and look for a
+  nearby solution that avoids it, on a copy of the formula. Gets less time while it
+  finds nothing. `--no-flips` turns it off, for comparisons.
 - **Exit codes:** 30 optimum found, 20 unsatisfiable, 10 satisfiable, 0 unknown.
   Input errors return 1 and failed internal checks return 2.
 
