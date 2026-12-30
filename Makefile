@@ -9,7 +9,7 @@ TESTS := test_frontier2 test_glassbox_invariants test_encodings_invariants \
 TEST_BINS := $(addprefix build/,$(TESTS))
 DEPFLAGS = -MMD -MP -MF build/$(@F).d
 
-.PHONY: all debug test-frontier2 test-invariants test-regressions test-regressions-permitted test-simplify test-soft-only test-soft-search test-reduced-search test-step-search test-core-proofs test-count-bound test-heavy-softs test-submission clean
+.PHONY: all debug test-frontier2 test-invariants test-regressions test-regressions-permitted test-simplify test-soft-only test-soft-search test-reduced-search test-step-search test-flip-pass test-core-proofs test-count-bound test-heavy-softs test-submission clean
 
 all: glassmax
 
@@ -60,6 +60,10 @@ test-reduced-search: glassmax glassmax_dbg
 test-step-search: glassmax glassmax_dbg
 	python3 -u fuzz/test_step_search.py ./glassmax 60
 	python3 -u fuzz/test_step_search.py ./glassmax_dbg 15
+
+test-flip-pass: glassmax glassmax_dbg
+	python3 -u fuzz/test_flip_pass.py ./glassmax 40
+	python3 -u fuzz/test_flip_pass.py ./glassmax_dbg 10
 
 test-soft-search: glassmax glassmax_dbg
 	python3 -u fuzz/test_soft_search.py ./glassmax 12

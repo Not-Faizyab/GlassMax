@@ -24,6 +24,7 @@ public:
     using Cost = __uint128_t;
 
     uint64_t rounds = 0, calls = 0, solved = 0, refuted = 0, unknown = 0, gains = 0;
+    uint64_t refused = 0;    // cheaper by the penalties, yet not accepted: must stay 0
     uint64_t cut_short = 0;  // calls that ran out of time before their effort was used
 
     // On such a formula a round takes too long.
@@ -87,7 +88,10 @@ public:
                 continue;
             }
             ++solved;
-            if (cheaper(solver, coord, penalties, avoided) && coord.try_model(extract_model(solver))) {
+            const bool promising = cheaper(solver, coord, penalties, avoided);
+            const bool better = promising && coord.try_model(extract_model(solver));
+            refused += promising && !better && values_known_;
+            if (better) {
                 ++found;
                 ++gains;
                 failures = 0;
@@ -119,11 +123,13 @@ private:
             paid_known_ = true;
         }
         Cost cost = 0;
+        values_known_ = false;
         for (const auto& [w, b] : penalties) {
             const int value = CaDiCaL::GlassBox::raw_value(solver, b);
             if (value == 0) return true;
             if (value > 0) cost += w;
         }
+        values_known_ = true;
         return cost < paid_;
     }
 
@@ -157,6 +163,7 @@ private:
     Cost dry_at_ = 0;
     Cost paid_ = 0, paid_at_ = 0;  // penalties the best solution pays, and its cost
     bool paid_known_ = false;
+    bool values_known_ = false;  // of the last solution
     bool dry_ = false;
 };
 

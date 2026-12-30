@@ -4979,11 +4979,11 @@ int main(int argc, char** argv) {
         flip_barren = better ? 0 : flip_barren + 1;
         flip_rest_until = elapsed_sec(t_start) + (better ? 1.0 : 2.0 * flip_barren) * elapsed_sec(start);
         if (trace)
-            std::fprintf(stderr, "[t=%.3f] flip round %llu: %.2fs calls=%llu solved=%llu refuted=%llu unknown=%llu gains=%llu conflicts=%lld ub=%s\n",
+            std::fprintf(stderr, "[t=%.3f] flip round %llu: %.2fs calls=%llu solved=%llu refuted=%llu unknown=%llu gains=%llu refused=%llu conflicts=%lld ub=%s\n",
                          elapsed_sec(t_start), static_cast<unsigned long long>(flip_pass.rounds), elapsed_sec(start),
                          static_cast<unsigned long long>(flip_pass.calls), static_cast<unsigned long long>(flip_pass.solved),
                          static_cast<unsigned long long>(flip_pass.refuted), static_cast<unsigned long long>(flip_pass.unknown),
-                         static_cast<unsigned long long>(flip_pass.gains),
+                         static_cast<unsigned long long>(flip_pass.gains), static_cast<unsigned long long>(flip_pass.refused),
                          static_cast<long long>(CaDiCaL::GlassBox::conflicts(*flip_solver)), glassmax::u128_to_str(coord.ub).c_str());
         return better;
     };
