@@ -37,6 +37,12 @@ struct GlassBox {
     static void forget_target_phases(Solver& s);
     // Copy the clauses and witnesses of 's' into the new solver 'to', which keeps its own options.
     static void copy_formula(const Solver& s, Solver& to);
+    // Drops eliminated and fixed variables for good. The solver would do so itself, but only
+    // after 2000 conflicts. Until then every solution assigns all of them once more.
+    static bool compact(Solver& s);
+    // Value of 'lit' in the solution just found, without completing it for eliminated
+    // variables: 1 true, -1 false, 0 if that would be needed.
+    static int raw_value(const Solver& s, int lit);
     // Completes a solution of the remaining formula (see Solver::traverse_clauses) to one of
     // the original formula. Values are indexed by external variable, 1 means true.
     static void extend_solution(Solver& s, std::vector<int8_t>& values);

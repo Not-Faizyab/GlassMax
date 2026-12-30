@@ -39,6 +39,7 @@
 #include "v3_oll_prop.hpp"
 #include "v3_count_bound.hpp"
 #include "v3_goal_pass.hpp"
+#include "v3_flip_pass.hpp"
 #include "v3_reduced_search.hpp"
 #include "v3_step_search.hpp"
 #include "wcnf.hpp"
@@ -1366,6 +1367,8 @@ int main(int argc, char** argv) {
     bool force_huge = false;
     bool force_count_bound = false;
     bool force_goals = false;
+    bool allow_flips = true;
+    bool compact_vars = true;
     bool force_bound_prover = false;
     bool force_bnb = false;
     bool force_v3_cblsu = false;
@@ -1388,6 +1391,8 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--test-huge") == 0) force_huge = true;
         else if (std::strcmp(argv[i], "--test-count-bound") == 0) force_count_bound = true;
         else if (std::strcmp(argv[i], "--test-goals") == 0) force_goals = true;
+        else if (std::strcmp(argv[i], "--no-flips") == 0) allow_flips = false;
+        else if (std::strcmp(argv[i], "--no-compact") == 0) compact_vars = false;
         else if (std::strcmp(argv[i], "--test-switch-proof") == 0) force_switch_proof = true;
         else if (std::strcmp(argv[i], "--test-bnb") == 0) force_bnb = true;
         else if (std::strcmp(argv[i], "--test-v3-cblsu") == 0) force_v3_cblsu = true;
@@ -2146,6 +2151,11 @@ int main(int argc, char** argv) {
                          static_cast<long long>(dual_solver.irredundant()), dual_solver.active());
         }
         if (should_stop()) coord.emit_anytime_and_exit();
+    }
+    if (compact_vars) {
+        const int before = dual_solver.active();
+        const bool done = CaDiCaL::GlassBox::compact(dual_solver);
+        if (trace) std::fprintf(stderr, "[t=%.3f] compact done=%d vars=%d active=%d\n", elapsed_sec(t_start), done, wcnf.orig_vars, before);
     }
 
     penalty_avoided = lit_satisfied_in_model;
@@ -4945,6 +4955,58 @@ int main(int argc, char** argv) {
         }
     };
 
+    // Weighted formulas only: on the others the goal pass already keeps close to the solution.
+    // Like the step search it has to earn its time, measured by the clock.
+    // The main solver soon admits better solutions only, where single flips lead nowhere. So
+    // this search has a copy of the formula from before that.
+    glassmax_v3::FlipPass flip_pass;
+    std::unique_ptr<CaDiCaL::Solver> flip_solver;
+    allow_flips = allow_flips && !all_init_unit && !exact_track && !force_lsu && !force_native_prop && g_has_global_deadline;
+    int flip_barren = 0;
+    double flip_rest_until = 0.0;
+    auto flip_turn = [&](double seconds, auto&& tighten) -> bool {
+        const auto start = std::chrono::steady_clock::now();
+        const auto before = coord.ub;
+        {
+            ScopedVerifyCaller vc_flip(TelemetryStats::VC_POLOSAT);
+            flip_pass.run(*flip_solver, coord, wcnf.orig_vars, init_obj, sat_calls, seconds, extract_cb,
+                          lit_sat_cb, stop_cb, make_wall_term, tighten);
+        }
+        if (coord.ub < before && nuwls.eligible() && !should_stop() && !coord.optimal_by_bounds()) {
+            local_search(150000ULL, 0.25, true);
+            tighten();
+        }
+        const bool better = coord.ub < before;
+        flip_barren = better ? 0 : flip_barren + 1;
+        flip_rest_until = elapsed_sec(t_start) + (better ? 1.0 : 2.0 * flip_barren) * elapsed_sec(start);
+        if (trace)
+            std::fprintf(stderr, "[t=%.3f] flip round %llu: %.2fs calls=%llu solved=%llu refuted=%llu unknown=%llu gains=%llu conflicts=%lld ub=%s\n",
+                         elapsed_sec(t_start), static_cast<unsigned long long>(flip_pass.rounds), elapsed_sec(start),
+                         static_cast<unsigned long long>(flip_pass.calls), static_cast<unsigned long long>(flip_pass.solved),
+                         static_cast<unsigned long long>(flip_pass.refuted), static_cast<unsigned long long>(flip_pass.unknown),
+                         static_cast<unsigned long long>(flip_pass.gains),
+                         static_cast<long long>(CaDiCaL::GlassBox::conflicts(*flip_solver)), glassmax::u128_to_str(coord.ub).c_str());
+        return better;
+    };
+    auto flips_ready = [&]() {
+        return flip_solver && coord.has_model && !coord.optimal_by_bounds() && !should_stop() && !flip_pass.too_slow() && !flip_pass.idle(coord);
+    };
+    if (allow_flips && coord.has_model && !coord.optimal_by_bounds() && !should_stop() &&
+        glassmax::rss_budget_ok(((wcnf.hard_lits.size() * 4 + wcnf.num_hard() * 48 + static_cast<size_t>(wcnf.orig_vars) * 256) >> 20) + 64, 1024)) {
+        const auto start = std::chrono::steady_clock::now();
+        flip_solver = std::make_unique<CaDiCaL::Solver>();
+        if (use_neg_default_phase) flip_solver->set("phase", 0);
+        flip_solver->set("terminateint", 1);
+        CaDiCaL::GlassBox::copy_formula(dual_solver, *flip_solver);
+        CaDiCaL::GlassBox::set_search_inproc(*flip_solver, false, false, false, false, false);
+        if (trace) std::fprintf(stderr, "[t=%.3f] flip solver copy=%.2fs vars=%d active=%d\n", elapsed_sec(t_start), elapsed_sec(start), flip_solver->vars(), flip_solver->active());
+    }
+    if (flips_ready()) {
+        const double turn = std::clamp(0.05 * seconds_to_deadline(), 0.2, 6.0);
+        const double most = elapsed_sec(t_start) + 0.2 * seconds_to_deadline();
+        while (flips_ready() && flip_barren < 2 && elapsed_sec(t_start) < most) flip_turn(turn, [&]() {});
+    }
+
     // Returns true once no better solution can exist.
     auto run_ub_prover = [&](double seconds) -> bool {
         const auto start = std::chrono::steady_clock::now();
@@ -5489,6 +5551,11 @@ int main(int argc, char** argv) {
             // Once only better solutions are allowed, the pass cannot get anywhere here.
             if (!w_engine.exact_rem_level0_committed)
                 goal_turns([&]() {
+                    w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
+                    w_engine.sync_exact_rem_bound(dual_solver, wcnf, coord, w_gcd);
+                });
+            if (flips_ready() && elapsed_sec(t_start) >= flip_rest_until)
+                flip_turn(std::clamp(0.025 * seconds_to_deadline(), 0.2, 4.0), [&]() {
                     w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
                     w_engine.sync_exact_rem_bound(dual_solver, wcnf, coord, w_gcd);
                 });

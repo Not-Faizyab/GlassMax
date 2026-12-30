@@ -121,6 +121,35 @@ void GlassBox::copy_formula(const Solver& s, Solver& to) {
     const Options own = to.internal->opts;
     s.copy(to);
     own.copy(to.internal->opts);
+    // Eliminated variables only occur on the extension stack, but copying that declares them
+    // as ordinary variables. They have no clauses, so they can be eliminated here as well.
+    Internal *from = s.internal, *in = to.internal;
+    in->activating_all_new_imported_literals();
+    for (auto eidx : s.external->vars) {
+        const int here = std::abs(s.external->e2i.find(eidx).second);
+        if (here && (from->active(here) || from->flags(here).fixed())) continue;
+        const int there = std::abs(to.external->e2i.find(eidx).second);
+        if (there && in->active(there)) in->mark_eliminated(there);
+    }
+    compact(to);
+}
+
+int GlassBox::raw_value(const Solver& s, int lit) {
+    const int ilit = lookup_live_ilit(s.external, s.internal, std::abs(lit));
+    if (!ilit) return 0;
+    const int v = s.internal->val(ilit);
+    return lit > 0 ? v : -v;
+}
+
+bool GlassBox::compact(Solver& s) {
+    Internal* in = s.internal;
+    if (in->unsat || in->conflict || !in->clause.empty() || !in->external->constraint.empty()) return false;
+    if (in->level) in->backtrack();
+    if (in->propagated < in->trail.size() && !in->propagate()) return false;
+    const int inactive = in->max_var - in->active();
+    if (inactive < 100 || inactive < in->max_var / 20) return false;
+    in->compact();
+    return true;
 }
 
 uint64_t GlassBox::conflicts(const Solver& s) {
