@@ -239,7 +239,7 @@ def test_signals_and_overshoot(bin_path: str, ndebug_overshoot: bool = False) ->
             assert ok, f"abort {stg}: {msg}"
             assert st == ("UNKNOWN" if stg == "parse" else "SATISFIABLE")
 
-        # Repeated SIGTERM/SIGINT alarm(2) watchdog check
+        # A solver that hangs still prints its best solution soon after the first stop signal
         proc = subprocess.Popen([bin_path, "--test-abort-stage", "hang-in-solve", wp], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         saw_o = threading.Event()
         chunks = []
@@ -257,6 +257,7 @@ def test_signals_and_overshoot(bin_path: str, ndebug_overshoot: bool = False) ->
         th.start()
         t0 = time.monotonic()
         assert saw_o.wait(timeout=8.0)
+        t_signal = time.monotonic()
         for k in range(5):
             if proc.poll() is not None:
                 break
@@ -264,9 +265,10 @@ def test_signals_and_overshoot(bin_path: str, ndebug_overshoot: bool = False) ->
             time.sleep(0.32)
         rc = proc.wait(timeout=8.0)
         dt = time.monotonic() - t0
+        dt_signal = time.monotonic() - t_signal
         th.join(timeout=5.0)
         out = b"".join(chunks).decode("utf-8", errors="replace")
-        assert exit_ok(rc, out) and dt < 4.5, f"watchdog rc={rc} dt={dt:.2f}s"
+        assert exit_ok(rc, out) and dt < 4.5 and dt_signal < 1.0, f"watchdog rc={rc} dt={dt:.2f}s after signal {dt_signal:.2f}s"
         ok, st, _, msg = verify_output(wp, out)
         assert ok and st == "SATISFIABLE", f"watchdog verify: {msg}"
 

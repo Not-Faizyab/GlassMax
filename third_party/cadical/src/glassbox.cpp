@@ -136,8 +136,8 @@ void GlassBox::copy_formula(const Solver& s, Solver& to) {
 
 int GlassBox::raw_value(const Solver& s, int lit) {
     const int ilit = lookup_live_ilit(s.external, s.internal, std::abs(lit));
-    if (!ilit) return 0;
-    const int v = s.internal->val(ilit);
+    // A fixed variable has the same value in every solution.
+    const int v = ilit ? s.internal->val(ilit) : s.fixed(std::abs(lit));
     return lit > 0 ? v : -v;
 }
 
@@ -248,6 +248,21 @@ void GlassBox::force_model_phases(Solver& s, const std::vector<int8_t>& model, i
         const int idx = std::abs(ilit);
         if (!ilit || idx >= size) continue;
         in->phases.forced[idx] = ((model[v] == 1) == (ilit > 0)) ? 1 : -1;
+    }
+}
+
+void GlassBox::hold_solution(Solver& s, const std::vector<std::pair<__uint128_t, int>>& penalties, int orig_vars) {
+    Internal* in = s.internal;
+    const int lim = std::min(in->max_var, static_cast<int>(std::min(in->phases.forced.size(), in->phases.saved.size())) - 1);
+    for (int idx = 1; idx <= lim; ++idx) {
+        const signed char v = in->val(idx);
+        if (v) in->phases.forced[idx] = in->phases.saved[idx] = v;
+    }
+    for (const auto& [w, b] : penalties) {
+        if (std::abs(b) <= orig_vars) continue;
+        const int ilit = lookup_live_ilit(s.external, in, b);
+        const int idx = std::abs(ilit);
+        if (ilit && idx <= lim) in->phases.forced[idx] = ilit > 0 ? -1 : 1;
     }
 }
 

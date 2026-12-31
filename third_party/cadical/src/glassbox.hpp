@@ -51,6 +51,9 @@ struct GlassBox {
     static void bump_core_literals_weighted(Solver& s, const std::vector<int>& core, double lb_share_ratio);
     // Every decision uses the model's value until clear_forced_phases, whatever the search saved.
     static void force_model_phases(Solver& s, const std::vector<int8_t>& model, int orig_vars);
+    // The same for the solution just found, without completing it for eliminated variables.
+    // Variables above 'orig_vars' that stand for a penalty prefer to avoid it.
+    static void hold_solution(Solver& s, const std::vector<std::pair<__uint128_t, int>>& penalties, int orig_vars);
     static void set_torc_targets(Solver& s, const std::vector<int>& obj_lits);
     static void set_torc_enabled(Solver& s, bool enabled);
     static void set_optimistic_aux_phases(Solver& s, int var_beg, int var_end, bool also_opt);

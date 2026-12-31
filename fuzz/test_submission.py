@@ -107,10 +107,12 @@ def main():
                 start = time.monotonic()
                 p.send_signal(signal.SIGTERM)
                 out, _ = p.communicate(timeout=5)
+                after_signal = time.monotonic() - start
             assert p.returncode == 10 and exit_ok(p.returncode, out), (track, p.returncode, status(out))
+            assert after_signal < 1.0, (track, after_signal)
             check_model(path, out)
             print(f"PASS {track} stops before its limit ({elapsed:.2f}s of 4s) "
-                  f"and on SIGTERM ({time.monotonic() - start:.3f}s)")
+                  f"and on SIGTERM ({after_signal:.3f}s)")
 
 
 if __name__ == "__main__":

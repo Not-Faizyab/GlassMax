@@ -17,6 +17,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <sys/time.h>
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
@@ -40,6 +41,7 @@
 #include "v3_count_bound.hpp"
 #include "v3_goal_pass.hpp"
 #include "v3_flip_pass.hpp"
+#include "v3_swap_pass.hpp"
 #include "v3_reduced_search.hpp"
 #include "v3_step_search.hpp"
 #include "wcnf.hpp"
@@ -103,6 +105,7 @@ static SnapSlot g_snap_view[2];
 static std::atomic<int> g_snap_active{-1};
 static std::atomic<int> g_stdout_exiting{0};
 static std::atomic<int> g_alarm_armed{0};
+static std::atomic<int> g_stop_timer_armed{0};
 static sigset_t g_stop_sigmask;
 static bool g_stop_sigmask_init = false;
 static TestAbortStage g_test_abort_stage = TestAbortStage::NONE;
@@ -475,8 +478,13 @@ static void handle_stop_signal(int) {
     if (auto* s = g_active_solver.load(std::memory_order_acquire)) {
         s->terminate();
     }
-    if (g_alarm_armed.exchange(1, std::memory_order_acq_rel) == 0) {
-        ::alarm(2);
+    // Evaluations kill the solver shortly after asking it to stop. If it cannot wind down by
+    // itself in time, the alarm prints the best solution. This replaces a later alarm.
+    if (g_stop_timer_armed.exchange(1, std::memory_order_acq_rel) == 0) {
+        g_alarm_armed.store(1, std::memory_order_release);
+        struct itimerval soon{};
+        soon.it_value.tv_usec = 500000;
+        ::setitimer(ITIMER_REAL, &soon, nullptr);
     }
 }
 
@@ -1368,6 +1376,8 @@ int main(int argc, char** argv) {
     bool force_count_bound = false;
     bool force_goals = false;
     bool allow_flips = true;
+    bool allow_swaps = true;
+    bool unit_swaps = false;
     bool compact_vars = true;
     bool force_bound_prover = false;
     bool force_bnb = false;
@@ -1392,6 +1402,8 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--test-count-bound") == 0) force_count_bound = true;
         else if (std::strcmp(argv[i], "--test-goals") == 0) force_goals = true;
         else if (std::strcmp(argv[i], "--no-flips") == 0) allow_flips = false;
+        else if (std::strcmp(argv[i], "--no-swaps") == 0) allow_swaps = false;
+        else if (std::strcmp(argv[i], "--unit-swaps") == 0) unit_swaps = true;
         else if (std::strcmp(argv[i], "--no-compact") == 0) compact_vars = false;
         else if (std::strcmp(argv[i], "--test-switch-proof") == 0) force_switch_proof = true;
         else if (std::strcmp(argv[i], "--test-bnb") == 0) force_bnb = true;
@@ -4958,56 +4970,91 @@ int main(int argc, char** argv) {
         }
     };
 
-    // Weighted formulas only: on the others the goal pass already keeps close to the solution.
-    // Like the step search it has to earn its time, measured by the clock.
-    // The main solver soon admits better solutions only, where single flips lead nowhere. So
-    // this search has a copy of the formula from before that.
+    // Two searches around the best solution. The flip search is for weighted formulas only: on
+    // the others the goal pass already keeps close to the solution. Like the step search they
+    // have to earn their time, measured by the clock.
+    // The main solver soon admits better solutions only, where single changes lead nowhere. So
+    // these searches have a copy of the formula from before that.
     glassmax_v3::FlipPass flip_pass;
-    std::unique_ptr<CaDiCaL::Solver> flip_solver;
-    allow_flips = allow_flips && !all_init_unit && !exact_track && !force_lsu && !force_native_prop && g_has_global_deadline;
-    int flip_barren = 0;
-    double flip_rest_until = 0.0;
-    auto flip_turn = [&](double seconds, auto&& tighten) -> bool {
+    glassmax_v3::SwapPass swap_pass;
+    std::unique_ptr<CaDiCaL::Solver> near_solver;
+    {
+        const bool timed = !exact_track && !force_lsu && !force_native_prop && g_has_global_deadline;
+        allow_flips = allow_flips && timed && !all_init_unit;
+        allow_swaps = allow_swaps && timed && (unit_swaps || !all_init_unit);
+    }
+    struct NearSearch {
+        int barren = 0;  // turns without success since the last one with it
+        double rest_until = 0.0;
+    };
+    NearSearch flips, swaps;
+    auto near_turn = [&](NearSearch& which, double seconds, auto&& tighten) -> bool {
         const auto start = std::chrono::steady_clock::now();
         const auto before = coord.ub;
         {
-            ScopedVerifyCaller vc_flip(TelemetryStats::VC_POLOSAT);
-            flip_pass.run(*flip_solver, coord, wcnf.orig_vars, init_obj, sat_calls, seconds, extract_cb,
-                          lit_sat_cb, stop_cb, make_wall_term, tighten);
+            ScopedVerifyCaller vc_near(TelemetryStats::VC_POLOSAT);
+            if (&which == &flips)
+                flip_pass.run(*near_solver, coord, wcnf.orig_vars, init_obj, sat_calls, seconds, extract_cb,
+                              lit_sat_cb, stop_cb, make_wall_term, tighten);
+            else
+                swap_pass.run(*near_solver, coord, wcnf.orig_vars, init_obj, sat_calls, seconds, extract_cb,
+                              lit_sat_cb, stop_cb, make_wall_term, tighten);
         }
         if (coord.ub < before && nuwls.eligible() && !should_stop() && !coord.optimal_by_bounds()) {
             local_search(150000ULL, 0.25, true);
             tighten();
         }
         const bool better = coord.ub < before;
-        flip_barren = better ? 0 : flip_barren + 1;
-        flip_rest_until = elapsed_sec(t_start) + (better ? 1.0 : 2.0 * flip_barren) * elapsed_sec(start);
-        if (trace)
+        which.barren = better ? 0 : which.barren + 1;
+        which.rest_until = elapsed_sec(t_start) + (better ? 1.0 : 2.0 * which.barren) * elapsed_sec(start);
+        if (trace && &which == &flips)
             std::fprintf(stderr, "[t=%.3f] flip round %llu: %.2fs calls=%llu solved=%llu refuted=%llu unknown=%llu gains=%llu refused=%llu conflicts=%lld ub=%s\n",
                          elapsed_sec(t_start), static_cast<unsigned long long>(flip_pass.rounds), elapsed_sec(start),
                          static_cast<unsigned long long>(flip_pass.calls), static_cast<unsigned long long>(flip_pass.solved),
                          static_cast<unsigned long long>(flip_pass.refuted), static_cast<unsigned long long>(flip_pass.unknown),
                          static_cast<unsigned long long>(flip_pass.gains), static_cast<unsigned long long>(flip_pass.refused),
-                         static_cast<long long>(CaDiCaL::GlassBox::conflicts(*flip_solver)), glassmax::u128_to_str(coord.ub).c_str());
+                         static_cast<long long>(CaDiCaL::GlassBox::conflicts(*near_solver)), glassmax::u128_to_str(coord.ub).c_str());
+        if (trace && &which == &swaps)
+            std::fprintf(stderr, "[t=%.3f] swaps: %.2fs moves=%llu calls=%llu better=%llu equal=%llu blocked=%llu unknown=%llu refused=%llu conflicts=%lld ub=%s\n",
+                         elapsed_sec(t_start), elapsed_sec(start),
+                         static_cast<unsigned long long>(swap_pass.moves), static_cast<unsigned long long>(swap_pass.calls),
+                         static_cast<unsigned long long>(swap_pass.better), static_cast<unsigned long long>(swap_pass.equal),
+                         static_cast<unsigned long long>(swap_pass.blocked), static_cast<unsigned long long>(swap_pass.unknown),
+                         static_cast<unsigned long long>(swap_pass.refused),
+                         static_cast<long long>(CaDiCaL::GlassBox::conflicts(*near_solver)), glassmax::u128_to_str(coord.ub).c_str());
         return better;
     };
-    auto flips_ready = [&]() {
-        return flip_solver && coord.has_model && !coord.optimal_by_bounds() && !should_stop() && !flip_pass.too_slow() && !flip_pass.idle(coord);
+    auto near_ready = [&](const NearSearch& which) {
+        if (!near_solver || !coord.has_model || coord.optimal_by_bounds() || should_stop()) return false;
+        return &which == &flips ? allow_flips && !flip_pass.too_slow() && !flip_pass.idle(coord)
+                                : allow_swaps && !swap_pass.too_slow() && !swap_pass.idle(coord);
     };
-    if (allow_flips && coord.has_model && !coord.optimal_by_bounds() && !should_stop() &&
+    auto near_turns = [&](auto&& tighten) {
+        for (NearSearch* which : {&flips, &swaps})
+            if (near_ready(*which) && elapsed_sec(t_start) >= which->rest_until)
+                near_turn(*which, std::clamp(0.025 * seconds_to_deadline(), 0.2, 4.0), tighten);
+    };
+    if ((allow_flips || allow_swaps) && coord.has_model && !init_obj.empty() && !coord.optimal_by_bounds() && !should_stop() &&
         glassmax::rss_budget_ok(((wcnf.hard_lits.size() * 4 + wcnf.num_hard() * 48 + static_cast<size_t>(wcnf.orig_vars) * 256) >> 20) + 64, 1024)) {
         const auto start = std::chrono::steady_clock::now();
-        flip_solver = std::make_unique<CaDiCaL::Solver>();
-        if (use_neg_default_phase) flip_solver->set("phase", 0);
-        flip_solver->set("terminateint", 1);
-        CaDiCaL::GlassBox::copy_formula(dual_solver, *flip_solver);
-        CaDiCaL::GlassBox::set_search_inproc(*flip_solver, false, false, false, false, false);
-        if (trace) std::fprintf(stderr, "[t=%.3f] flip solver copy=%.2fs vars=%d active=%d\n", elapsed_sec(t_start), elapsed_sec(start), flip_solver->vars(), flip_solver->active());
+        near_solver = std::make_unique<CaDiCaL::Solver>();
+        if (use_neg_default_phase) near_solver->set("phase", 0);
+        near_solver->set("terminateint", 1);
+        CaDiCaL::GlassBox::copy_formula(dual_solver, *near_solver);
+        CaDiCaL::GlassBox::set_search_inproc(*near_solver, false, false, false, false, false);
+        if (trace) std::fprintf(stderr, "[t=%.3f] flip solver copy=%.2fs vars=%d active=%d\n", elapsed_sec(t_start), elapsed_sec(start), near_solver->vars(), near_solver->active());
     }
-    if (flips_ready()) {
+    if (near_solver) {
         const double turn = std::clamp(0.05 * seconds_to_deadline(), 0.2, 6.0);
         const double most = elapsed_sec(t_start) + 0.2 * seconds_to_deadline();
-        while (flips_ready() && flip_barren < 2 && elapsed_sec(t_start) < most) flip_turn(turn, [&]() {});
+        for (bool again = true; again && elapsed_sec(t_start) < most;) {
+            again = false;
+            for (NearSearch* which : {&flips, &swaps}) {
+                if (which->barren >= 2 || !near_ready(*which)) continue;
+                near_turn(*which, turn, [&]() {});
+                again = true;
+            }
+        }
     }
 
     // Returns true once no better solution can exist.
@@ -5202,6 +5249,7 @@ int main(int argc, char** argv) {
         }
 
         while (!coord.optimal_by_bounds()) {
+            near_turns([&]() { sync_warm_tot_bound(); });
             soft_search_turns();
             reduced_turns(uw_empty[UW_LSU] >= 2, [&]() { sync_warm_tot_bound(); });
             if (should_stop()) coord.emit_anytime_and_exit();
@@ -5557,11 +5605,10 @@ int main(int argc, char** argv) {
                     w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
                     w_engine.sync_exact_rem_bound(dual_solver, wcnf, coord, w_gcd);
                 });
-            if (flips_ready() && elapsed_sec(t_start) >= flip_rest_until)
-                flip_turn(std::clamp(0.025 * seconds_to_deadline(), 0.2, 4.0), [&]() {
-                    w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
-                    w_engine.sync_exact_rem_bound(dual_solver, wcnf, coord, w_gcd);
-                });
+            near_turns([&]() {
+                w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);
+                w_engine.sync_exact_rem_bound(dual_solver, wcnf, coord, w_gcd);
+            });
             soft_search_turns();
             reduced_turns(w_empty[W_SAT_LSU] >= 2, [&]() {
                 w_engine.harden_disjoint(dual_solver, wcnf, coord, init_obj, init_lb_scaled, w_gcd, dual_halted_safely);

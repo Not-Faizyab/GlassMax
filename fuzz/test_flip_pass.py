@@ -1,8 +1,8 @@
-"""The flip search on weighted formulas, and dropping dead variables after simplification.
+"""The flip and swap searches, and dropping dead variables after simplification.
 
 Large circuits: simplification removes most variables, so the solver renumbers the others
 and every model depends on values restored afterwards. Models are scored on the original
-formula, a solution the flip search considers better must be accepted, and the result is
+formula, a solution these searches consider better must be accepted, and the result is
 compared with the optimum from the exact track.
 """
 import pathlib, random, re, sys, tempfile
@@ -20,13 +20,13 @@ def circuit(rng):
         else:
             hard += [[-g, a, b], [-g, -a, -b], [g, -a, b], [g, a, -b]]
         nodes.append(g)
-    top = rng.choice([3, 50, 10**6])
+    top = rng.choice([1, 3, 50, 10**6])
     return hard, [(rng.randint(1, top), [rng.choice((-1, 1)) * v]) for v in rng.sample(nodes, rng.randint(40, 90))]
 
 
 def main():
     binary, count = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 40
-    dropped = used = solved = proved = equal = runs = 0
+    dropped = used = solved = proved = equal = runs = flippable = swapped = swaps = 0
     with tempfile.TemporaryDirectory() as d:
         for seed in range(count):
             hard, soft = circuit(random.Random(seed))
@@ -34,14 +34,21 @@ def main():
             path.write_text("".join(f"h {' '.join(map(str, c))} 0\n" for c in hard) +
                             "".join(f"{w} {' '.join(map(str, c))} 0\n" for w, c in soft))
             status, best, _, _ = run(binary, path, "--track", "exact", "--time-limit", "20")
-            # Without the local search the flips start from a poor solution.
-            for flags in (["--simplify"], ["--simplify", "--no-reduced", "--no-step"]):
+            weighted = len({w for w, _ in soft}) > 1
+            # Without the local search these searches start from a poor solution.
+            poor = ["--simplify", "--no-reduced", "--no-step"]
+            for flags in (["--simplify"], poor, poor + ["--no-flips", "--unit-swaps"]):
                 state, cost, model, err = run(binary, path, "--time-limit", "4", *flags)
                 assert state in ("SATISFIABLE", "OPTIMUM FOUND"), (seed, flags, state, err[-300:])
                 assert all(met(c, model) for c in hard), (seed, flags, "hard clause violated")
                 assert sum(w for w, c in soft if not met(c, model)) == cost[0], (seed, flags, cost)
                 turns = re.findall(r"flip round .*?solved=(\d+).*?refused=(\d+)", err)
                 assert not any(int(r) for _, r in turns), (seed, flags, "a better solution was refused")
+                swap_turns = re.findall(r"swaps: .*?better=(\d+) equal=(\d+).*?refused=(\d+)", err)
+                assert not any(int(r) for _, _, r in swap_turns), (seed, flags, "a better solution was refused")
+                swapped += bool(swap_turns)
+                swaps += sum(map(int, swap_turns[-1][:2])) if swap_turns else 0
+                flippable += weighted and "--no-flips" not in flags
                 dropped += "compact done=1" in err
                 used += bool(turns)
                 solved += int(turns[-1][0]) if turns else 0
@@ -51,10 +58,11 @@ def main():
                     assert cost[0] >= best[0], (seed, flags, cost, best)
                     assert state != "OPTIMUM FOUND" or cost[0] == best[0], (seed, flags, "wrong optimum", cost, best)
                     equal += cost[0] == best[0]
-    assert dropped >= runs // 2 and used >= runs // 2 and solved >= runs, (runs, dropped, used, solved)
+    assert dropped >= runs // 2 and used >= flippable // 2 and solved >= flippable, (runs, dropped, flippable, used, solved)
+    assert swapped >= runs // 3 and swaps >= runs // 3, (runs, swapped, swaps)
     assert equal >= 0.95 * proved, f"only {equal} of {proved} runs reached the optimum"
     print(f"PASS flip pass: {count} circuits, {runs} runs, {dropped} with dropped variables, {used} with flips, "
-          f"{solved} flips solved, {equal} of {proved} optimal")
+          f"{solved} flips solved, {swapped} with swaps, {swaps} swaps made, {equal} of {proved} optimal")
 
 
 if __name__ == "__main__":
