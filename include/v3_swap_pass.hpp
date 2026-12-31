@@ -15,11 +15,13 @@
 namespace glassmax_v3 {
 
 // Local search over the penalties, where the SAT solver works out every move. A move avoids
-// one penalty the current solution pays and keeps all those it avoids. Where that is
-// impossible, the solver names avoided penalties that cannot all be kept. The cheapest of
-// them is given up, and so on, as long as that costs no more than the move saves. So no move
-// makes the solution worse. Moves between solutions of equal cost lead away from where
-// single changes no longer help, and a short memory keeps them from going back.
+// one penalty the current solution pays and keeps those it avoids, except for a few that
+// together cost no more than the move saves. So no move makes the solution worse. Where a
+// move is impossible, the solver names avoided penalties that cannot all be kept, and the
+// cheapest of them becomes one of the exceptions. The others are picked at random, mostly
+// from earlier conflicts, because more freedom makes it easier to find a solution. Moves
+// between solutions of equal cost lead away from where single changes no longer help, and a
+// short memory keeps them from going back.
 class SwapPass {
 public:
     using Cost = __uint128_t;
@@ -73,6 +75,13 @@ public:
         while (coord.has_model && !coord.optimal_by_bounds() && !stop() && left() > 0.02) {
             if (coord.ub != best_at_) from_best();
             if (order_.empty()) {
+                // Most moves are easy or impossible. So the effort starts low and grows when a
+                // whole round got nowhere.
+                if (!moved && unknown > unknown_before_ && effort_ < kMostEffort) {
+                    effort_ *= 4;
+                    moved = true;
+                }
+                unknown_before_ = unknown;
                 if (!moved && skipped_ == 0) {
                     dry_ = true;
                     dry_at_ = coord.ub;
@@ -95,7 +104,7 @@ public:
             const size_t i = order_.back();
             order_.pop_back();
             if (!pays_[i] || hopeless_[i]) continue;
-            const Result result = attempt(solver, penalties, i, std::min(kPatience, left()), sat_calls, make_term);
+            const Result result = attempt(solver, penalties, i, std::min(patience(), left()), sat_calls, make_term);
             ++moves;
             if (result == Result::kLate) {
                 if (left() < 0.02) break;
@@ -162,28 +171,33 @@ public:
     }
 
 private:
-    static constexpr int kEffort = 1000;       // conflicts per move
-    static constexpr double kPatience = 0.35;  // seconds per move
-    static constexpr int kSteps = 100;         // penalties given up in one move
+    static constexpr int kMostEffort = 6400;   // conflicts per move
+    static constexpr int kSteps = 100;         // solver calls per move
+    static constexpr size_t kSample = 200;     // penalties considered as exceptions at random
     enum class Result { kSolved, kBlocked, kUnknown, kLate };
+
+    // Seconds per move.
+    double patience() const { return std::clamp(0.35 * effort_ / 1000.0, 0.35, 1.5); }
 
     template <typename TermFactory>
     Result attempt(CaDiCaL::Solver& solver, const std::vector<std::pair<Cost, int>>& penalties, size_t i,
                    double seconds, uint64_t& sat_calls, TermFactory& make_term) {
-        const auto [saved, wanted] = penalties[i];
+        const Cost saved = penalties[i].first;
+        const int wanted = penalties[i].second;
         auto term = make_term(seconds);
         solver.connect_terminator(term.get());
-        released_.clear();
-        Cost paid = 0;
+        needed_.clear();
+        Cost needed_cost = 0, spare_cost = 0;
+        pick_spare(penalties, saved, spare_cost);
         Result outcome = Result::kUnknown;
         const uint64_t before = CaDiCaL::GlassBox::conflicts(solver);
         for (int step = 0; step < kSteps; ++step) {
             const uint64_t used = CaDiCaL::GlassBox::conflicts(solver) - before;
-            if (used >= static_cast<uint64_t>(kEffort)) break;
+            if (used >= static_cast<uint64_t>(effort_)) break;
             for (size_t k = 0; k < penalties.size(); ++k)
                 if (!pays_[k] && !given_up_[k]) solver.assume(-penalties[k].second);
             solver.assume(-wanted);
-            solver.limit("conflicts", kEffort - static_cast<int>(used));
+            solver.limit("conflicts", effort_ - static_cast<int>(used));
             const int result = solver.solve();
             ++sat_calls;
             ++calls;
@@ -192,7 +206,7 @@ private:
                 break;
             }
             if (result != 20) {
-                if (CaDiCaL::GlassBox::conflicts(solver) - before < static_cast<uint64_t>(kEffort)) outcome = Result::kLate;
+                if (CaDiCaL::GlassBox::conflicts(solver) - before < static_cast<uint64_t>(effort_)) outcome = Result::kLate;
                 break;
             }
             // Give up the cheapest penalty of the conflict, but none that was only just avoided.
@@ -203,6 +217,7 @@ private:
                 if (pays_[k] || given_up_[k] || !solver.failed(-penalties[k].second)) continue;
                 any = true;
                 if (tabu_[k] > moves) continue;
+                recent_[recent_next_++ % recent_.size()] = k;
                 if (cheapest == penalties.size() || penalties[k].first < penalties[cheapest].first) {
                     cheapest = k;
                     ties = 1;
@@ -212,18 +227,41 @@ private:
             }
             outcome = Result::kBlocked;
             if (!any) hopeless_[i] = 1;  // it can never be avoided
-            if (cheapest == penalties.size() || paid + penalties[cheapest].first > saved) break;
-            paid += penalties[cheapest].first;
+            if (cheapest == penalties.size() || needed_cost + penalties[cheapest].first > saved) break;
+            needed_cost += penalties[cheapest].first;
             given_up_[cheapest] = 1;
-            released_.push_back(cheapest);
+            needed_.push_back(cheapest);
+            while (needed_cost + spare_cost > saved) {
+                spare_cost -= penalties[spare_.back()].first;
+                given_up_[spare_.back()] = 0;
+                spare_.pop_back();
+            }
             outcome = Result::kUnknown;
         }
         solver.limit("conflicts", -1);
         solver.disconnect_terminator();
-        for (size_t k : released_) given_up_[k] = 0;
+        for (size_t k : needed_) given_up_[k] = 0;
+        for (size_t k : spare_) given_up_[k] = 0;
         blocked += outcome == Result::kBlocked;
         unknown += outcome == Result::kUnknown || outcome == Result::kLate;
         return outcome;
+    }
+
+    // Exceptions the move can afford before any conflict asks for one.
+    void pick_spare(const std::vector<std::pair<Cost, int>>& penalties, Cost most, Cost& cost) {
+        spare_.clear();
+        candidates_.clear();
+        const size_t n = penalties.size();
+        const size_t known = std::min<size_t>(recent_next_, recent_.size());
+        for (size_t c = 0; c < known; ++c) candidates_.push_back(recent_[c]);
+        for (size_t c = 0; c < std::min(n, kSample); ++c) candidates_.push_back(rng_() % n);
+        std::shuffle(candidates_.begin(), candidates_.end(), rng_);
+        for (size_t k : candidates_) {
+            if (pays_[k] || given_up_[k] || tabu_[k] > moves || cost + penalties[k].first > most) continue;
+            cost += penalties[k].first;
+            given_up_[k] = 1;
+            spare_.push_back(k);
+        }
     }
 
     // Heavier penalties tend to come first, those that failed before tend to come last.
@@ -245,7 +283,13 @@ private:
     }
 
     std::vector<size_t> order_;       // paid penalties still to try, the next one last
-    std::vector<size_t> released_;    // penalties given up in this move
+    std::vector<size_t> needed_;      // exceptions of this move that a conflict asked for
+    std::vector<size_t> spare_;       // its other exceptions
+    std::vector<size_t> recent_ = std::vector<size_t>(kSample);  // penalties of the latest conflicts
+    std::vector<size_t> candidates_;
+    size_t recent_next_ = 0;
+    int effort_ = 100;                // conflicts per move at present
+    uint64_t unknown_before_ = 0;
     std::vector<uint8_t> pays_, next_, given_up_, hopeless_;
     std::vector<uint64_t> tabu_;      // not to be changed back before this move
     std::vector<uint32_t> failures_;  // since the last success
