@@ -2164,7 +2164,9 @@ int main(int argc, char** argv) {
         }
         if (should_stop()) coord.emit_anytime_and_exit();
     }
-    if (compact_vars) {
+    // On the anytime tracks the main search did worse with renumbered variables. There, only the
+    // copy for the searches around the best solution drops them, because it solves most often.
+    if (compact_vars && exact_track) {
         const int before = dual_solver.active();
         const bool done = CaDiCaL::GlassBox::compact(dual_solver);
         if (trace) std::fprintf(stderr, "[t=%.3f] compact done=%d vars=%d active=%d\n", elapsed_sec(t_start), done, wcnf.orig_vars, before);
@@ -5006,7 +5008,7 @@ int main(int argc, char** argv) {
         }
         const bool better = coord.ub < before;
         which.barren = better ? 0 : which.barren + 1;
-        which.rest_until = elapsed_sec(t_start) + (better ? 1.0 : 2.0 * which.barren) * elapsed_sec(start);
+        which.rest_until = elapsed_sec(t_start) + (better ? 1.0 : 3.0 * which.barren) * elapsed_sec(start);
         if (trace && &which == &flips)
             std::fprintf(stderr, "[t=%.3f] flip round %llu: %.2fs calls=%llu solved=%llu refuted=%llu unknown=%llu gains=%llu refused=%llu conflicts=%lld ub=%s\n",
                          elapsed_sec(t_start), static_cast<unsigned long long>(flip_pass.rounds), elapsed_sec(start),
@@ -5050,8 +5052,8 @@ int main(int argc, char** argv) {
         for (bool again = true; again && elapsed_sec(t_start) < most;) {
             again = false;
             for (NearSearch* which : {&flips, &swaps}) {
-                if (which->barren >= 2 || !near_ready(*which)) continue;
-                near_turn(*which, turn, [&]() {});
+                if (which->barren > 0 || !near_ready(*which)) continue;
+                near_turn(*which, which == &swaps ? 0.5 * turn : turn, [&]() {});
                 again = true;
             }
         }

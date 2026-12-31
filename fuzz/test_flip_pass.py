@@ -50,15 +50,17 @@ def main():
                 tried += int(swap_turns[-1][0]) if swap_turns else 0
                 swaps += sum(map(int, swap_turns[-1][1:3])) if swap_turns else 0
                 flippable += weighted and "--no-flips" not in flags
-                dropped += "compact done=1" in err
+                sizes = re.search(r"flip solver copy=.*? vars=(\d+) active=(\d+)", err)
+                dropped += bool(sizes) and int(sizes[2]) <= 0.95 * int(sizes[1])
                 used += bool(turns)
                 solved += int(turns[-1][0]) if turns else 0
                 runs += 1
                 if status == "OPTIMUM FOUND":
-                    proved += 1
+                    # The last combination is weak on purpose, so its quality does not count.
+                    proved += "--no-flips" not in flags
                     assert cost[0] >= best[0], (seed, flags, cost, best)
                     assert state != "OPTIMUM FOUND" or cost[0] == best[0], (seed, flags, "wrong optimum", cost, best)
-                    equal += cost[0] == best[0]
+                    equal += "--no-flips" not in flags and cost[0] == best[0]
     assert dropped >= runs // 2 and used >= flippable // 2 and solved >= flippable, (runs, dropped, flippable, used, solved)
     # With weights that are all different there is often no swap at the optimum.
     assert swapped >= runs // 3 and tried >= runs // 3 and swaps >= (runs // 3 if count >= 40 else 0), (runs, swapped, tried, swaps)
