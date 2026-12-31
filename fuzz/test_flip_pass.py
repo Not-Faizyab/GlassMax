@@ -27,6 +27,9 @@ def circuit(rng):
 def main():
     binary, count = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 40
     dropped = used = solved = proved = equal = runs = flippable = swapped = tried = swaps = 0
+    # The sanitizer build is several times slower.
+    limit = "8" if "dbg" in binary else "4"
+    missed = []
     with tempfile.TemporaryDirectory() as d:
         for seed in range(count):
             hard, soft = circuit(random.Random(seed))
@@ -38,7 +41,7 @@ def main():
             # Without the local search these searches start from a poor solution.
             poor = ["--simplify", "--no-reduced", "--no-step"]
             for flags in (["--simplify"], poor, poor + ["--no-flips", "--unit-swaps"]):
-                state, cost, model, err = run(binary, path, "--time-limit", "4", *flags)
+                state, cost, model, err = run(binary, path, "--time-limit", limit, *flags)
                 assert state in ("SATISFIABLE", "OPTIMUM FOUND"), (seed, flags, state, err[-300:])
                 assert all(met(c, model) for c in hard), (seed, flags, "hard clause violated")
                 assert sum(w for w, c in soft if not met(c, model)) == cost[0], (seed, flags, cost)
@@ -60,11 +63,14 @@ def main():
                     proved += "--no-flips" not in flags
                     assert cost[0] >= best[0], (seed, flags, cost, best)
                     assert state != "OPTIMUM FOUND" or cost[0] == best[0], (seed, flags, "wrong optimum", cost, best)
-                    equal += "--no-flips" not in flags and cost[0] == best[0]
+                    if "--no-flips" not in flags:
+                        equal += cost[0] == best[0]
+                        if cost[0] != best[0]:
+                            missed.append((seed, len(flags), cost[0], best[0]))
     assert dropped >= runs // 2 and used >= flippable // 2 and solved >= flippable, (runs, dropped, flippable, used, solved)
     # With weights that are all different there is often no swap at the optimum.
     assert swapped >= runs // 3 and tried >= runs // 3 and swaps >= (runs // 3 if count >= 40 else 0), (runs, swapped, tried, swaps)
-    assert equal >= 0.95 * proved, f"only {equal} of {proved} runs reached the optimum"
+    assert equal >= 0.95 * proved, f"only {equal} of {proved} runs reached the optimum, missed {missed}"
     print(f"PASS flip pass: {count} circuits, {runs} runs, {dropped} with dropped variables, {used} with flips, "
           f"{solved} flips solved, {swapped} with swaps, {swaps} swaps made, {equal} of {proved} optimal")
 
