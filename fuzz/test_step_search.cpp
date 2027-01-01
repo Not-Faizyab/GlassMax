@@ -112,6 +112,9 @@ static int walk_round(int seed) {
             return ub = cost;
         });
         search.hold_counter(!search.holds_counter());
+        // Starting again with the other counter must not lose anything.
+        if (pieces && !search.finished() && rng() % 4 == 0 && !search.build(f, ub, 1000000, [] { return false; }, !search.by_sums()))
+            return ub > best ? fail("rebuild", seed) : 0;
     }
     if (wrong) return fail("walk solution", seed);
     if (!search.finished() || ub != best) return fail("walk end", seed);

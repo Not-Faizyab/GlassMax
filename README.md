@@ -50,6 +50,8 @@ binary next to them. `make test-submission` checks the whole convention.
   nothing. `--no-step` turns it off, for comparisons. On weighted formulas the counter
   has one output per possible sum, if that is not too large, and its variables keep the
   values of the last solution. `--no-step-sums` and `--no-step-hold` turn these off.
+  After two turns without success it starts again with the other counter;
+  `--step-renew 0` turns that off.
 - **Flip search:** weighted anytime runs take one paid penalty at a time and look for a
   nearby solution that avoids it, on a copy of the formula. Gets less time while it
   finds nothing. `--no-flips` turns it off, for comparisons.

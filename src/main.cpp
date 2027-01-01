@@ -1369,6 +1369,7 @@ int main(int argc, char** argv) {
     bool step_sums = true;        // --no-step-sums: on weighted formulas, count in two digits instead of one output per sum
     bool step_hold = true;        // --no-step-hold: on weighted formulas, do not keep the counter at the last solution's values
     bool step_switch = false;     // --step-switch: change that each time it gets stuck
+    int step_renew = 2;           // --step-renew N: after N turns without success, start again with the other counter (0: never)
     double step_patience = 1.0;   // --step-patience: how much longer its turns go on without success
     bool reuse_trail = false;
     uint64_t replay_sprint = 0;
@@ -1478,6 +1479,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--no-step-sums") == 0) step_sums = false;
         else if (std::strcmp(argv[i], "--no-step-hold") == 0) step_hold = false;
         else if (std::strcmp(argv[i], "--step-switch") == 0) step_switch = true;
+        else if (std::strcmp(argv[i], "--step-renew") == 0 && i + 1 < argc) step_renew = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--step-patience") == 0 && i + 1 < argc) step_patience = std::clamp(std::atof(argv[++i]), 0.1, 100.0);
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
@@ -2536,13 +2538,37 @@ int main(int argc, char** argv) {
     // A second search under a falling cost limit, with an engine and a counter of its own. It
     // takes turns with the one in the main loop: each gets stuck where the other goes on.
     glassmax_v3::StepSearch step;
-    step.hold_counter(step_hold && !all_init_unit);
+    if (all_init_unit || !step_sums) step_renew = 0;
     bool step_refused = !allow_step || exact_track || huge_formula || (!all_init_unit && !step_weighted) || !wcnf.num_hard() || force_lsu ||
                         force_native_prop || force_dual_split || force_v3_cblsu || !g_has_global_deadline;
     bool step_tried = false;
     __uint128_t step_tried_at = 0;
+    int step_stale = 0;  // Turns without success since it was loaded.
+    auto step_load = [&](bool sums) -> bool {
+        const auto start = std::chrono::steady_clock::now();
+        const bool ok = step.build(wcnf, coord.ub, 2000000ULL, should_stop, sums);
+        // Two digits leave the search more room if their variables are free as well.
+        step.hold_counter(step_hold && !all_init_unit && (step.by_sums() || !step_sums));
+        step_stale = 0;
+        if (trace) std::fprintf(stderr, "[t=%.3f] step search ready=%d sums=%d counter=%zu MB=%zu build=%.2fs ub=%s\n", elapsed_sec(t_start), ok, step.by_sums(),
+                                step.counter_clauses(), step.megabytes(), elapsed_sec(start), glassmax::u128_to_str(coord.ub).c_str());
+        return ok;
+    };
+    // The two counters get stuck in different places, and a new one is as small as the cost
+    // now allows. So a search that stays stuck starts again with the other one.
+    auto step_change = [&]() -> bool {
+        const bool sums = !step.by_sums();
+        if (step_load(sums)) {
+            if (step.by_sums() != sums) step_renew = 0;  // Too many sums: there is only one counter.
+            return true;
+        }
+        if (step.finished() || should_stop()) return false;
+        step_renew = 0;
+        return step_load(!sums);
+    };
     auto step_available = [&]() -> bool {
-        if (step.ready()) return true;
+        if (step.ready() && (step_renew <= 0 || step_stale < step_renew || coord.optimal_by_bounds() || should_stop() || !glassmax::rss_budget_ok(64, 1024))) return true;
+        if (step.ready()) return step_change();
         if (step_refused || !coord.has_model || coord.optimal_by_bounds() || should_stop()) return false;
         // The counter gets smaller with the cost. Try again once that has halved.
         if (step_tried && (step.finished() || coord.ub - wcnf.base_cost > step_tried_at / 2)) return false;
@@ -2550,11 +2576,7 @@ int main(int argc, char** argv) {
         step_tried_at = coord.ub - wcnf.base_cost;
         const size_t mb = (wcnf.hard_lits.size() * 4 + wcnf.num_hard() * 48 + static_cast<size_t>(wcnf.orig_vars) * 256) >> 20;
         if (!glassmax::rss_budget_ok(mb + 64, 1024)) return false;
-        const auto start = std::chrono::steady_clock::now();
-        const bool ok = step.build(wcnf, coord.ub, 2000000ULL, should_stop, step_sums && !all_init_unit);
-        if (trace) std::fprintf(stderr, "[t=%.3f] step search ready=%d sums=%d counter=%zu MB=%zu build=%.2fs ub=%s\n", elapsed_sec(t_start), ok, step.by_sums(),
-                                step.counter_clauses(), step.megabytes(), elapsed_sec(start), glassmax::u128_to_str(coord.ub).c_str());
-        return ok;
+        return step_load(step_sums && !all_init_unit);
     };
     // One turn. It ends after 'seconds', or earlier if 'quiet' seconds pass without a better
     // solution, or longer if it took longer to find the last one.
@@ -2603,6 +2625,7 @@ int main(int argc, char** argv) {
         const auto before = coord.ub;
         const bool found = step_turn("turn", seconds, std::max(2.0 * reduced_unit, (step_barren > 0 ? 0.25 : 0.5) * seconds), 0.6);
         step_barren = found ? 0 : step_barren + 1;
+        step_stale = found ? 0 : step_stale + 1;
         step_rest_until = found ? 0.0 : elapsed_sec(t_start) + 2.0 * step_barren * elapsed_sec(start);
         step_streak = found ? step_streak + 1 : 0;
         step_gain = gain_since(before, start);
