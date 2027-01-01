@@ -24,7 +24,7 @@ def main():
             # Without the local searches the step search starts from a poor solution.
             for flags in (["--simplify"], ["--no-reduced", "--test-step"],
                           ["--nuwls-incumbent-first", "--no-reduced", "--test-step"],
-                          ["--no-reduced", "--test-step", "--step-sums"]):
+                          ["--no-reduced", "--test-step", "--step-sums", "--step-hold", "--step-switch"]):
                 state, cost, model, err = run(binary, path, "--time-limit", "5", *flags)
                 if status == "UNSATISFIABLE":
                     assert state == status, (seed, flags, state)

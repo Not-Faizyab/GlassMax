@@ -66,6 +66,7 @@ public:
         engine_ = std::make_unique<GlueEngine>(none);
         next_ = vars_;
         counter_clauses_ = 0;
+        counter_values_.clear();
         for (size_t i = 0; i < f.num_hard(); ++i) {
             if ((i & 65535) == 0 && stop()) return drop();
             for (auto j = f.hard_offsets[i]; j < f.hard_offsets[i + 1]; ++j) engine_->add(f.hard_lits[j]);
@@ -101,7 +102,15 @@ public:
         return true;
     }
 
-    bool hold_counter = false;  // the counter keeps its values from the last solution as well
+    // Whether the variables of the counter keep their values from the last solution found here
+    // as well. With and without this the search gets stuck in different places.
+    bool holds_counter() const { return hold_counter_; }
+    void hold_counter(bool on) {
+        hold_counter_ = on;
+        if (!engine_) return;
+        if (on) follow_counter(counter_values_);
+        else for (int v = switches_.back() + 1; v <= next_; ++v) engine_->prefer_nothing(v);
+    }
 
     bool ready() const { return engine_ != nullptr && !finished_; }
     // True once the engine found that nothing better exists.
@@ -132,12 +141,11 @@ public:
             if (result == 20) finished_ = true;
             if (result != 10) break;
             ++found;
-            std::vector<int8_t> m = engine_->model(hold_counter ? next_ : vars_);
+            std::vector<int8_t> m = engine_->model(next_);
             follow(m);
-            if (hold_counter) {
-                follow_counter(m);
-                m.resize(static_cast<size_t>(vars_) + 1);
-            }
+            counter_values_ = m;
+            if (hold_counter_) follow_counter(m);
+            m.resize(static_cast<size_t>(vars_) + 1);
             const __uint128_t next = accept(std::move(m));
             if (next >= ub) break;
             ub = next;
@@ -163,6 +171,8 @@ private:
     std::vector<std::pair<uint64_t, int>> outputs_;  // sums still allowed, lowest first
     size_t counter_clauses_ = 0;
     bool finished_ = false;
+    bool hold_counter_ = false;
+    std::vector<int8_t> counter_values_;  // of the last solution, with the formula and the switches
 
     bool drop() {
         engine_.reset();
@@ -184,7 +194,7 @@ private:
 
     // The same for the variables of the counter. They come after the switches.
     void follow_counter(const std::vector<int8_t>& m) {
-        for (int v = switches_.back() + 1; v <= next_; ++v) engine_->prefer(m[static_cast<size_t>(v)] ? v : -v);
+        for (int v = switches_.back() + 1; v <= next_ && static_cast<size_t>(v) < m.size(); ++v) engine_->prefer(m[static_cast<size_t>(v)] ? v : -v);
     }
 
     // Number of clauses for a digit P, or anything above 'enough' if it is more than that.

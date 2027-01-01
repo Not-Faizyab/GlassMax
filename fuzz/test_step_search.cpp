@@ -95,18 +95,24 @@ static int walk_round(int seed) {
     }
     if (!any) return 0;
     glassmax_v3::StepSearch search;
-    search.hold_counter = rng() % 2 == 0;
+    search.hold_counter(rng() % 2 == 0);
     if (!search.build(f, worst, 1000000, [] { return false; }, rng() % 2 == 0)) return worst > f.base_cost ? fail("build", seed) : 0;
     __uint128_t ub = worst;
     bool wrong = false;
-    search.run(start, ub, [] { return false; }, [&](std::vector<int8_t>&& m) -> __uint128_t {
-        __uint128_t cost = 0;
-        if (!f.verify_and_eval(m, cost) || cost >= ub) {
-            wrong = true;
-            return ub;
-        }
-        return ub = cost;
-    });
+    // In several turns with a change in between, or in one.
+    const bool pieces = rng() % 2 == 0;
+    for (int turn = 0; turn < 10000 && !wrong && !search.finished(); ++turn) {
+        search.run(start, ub, [&] { return pieces && rng() % 3 == 0; }, [&](std::vector<int8_t>&& m) -> __uint128_t {
+            __uint128_t cost = 0;
+            if (!f.verify_and_eval(m, cost) || cost >= ub) {
+                wrong = true;
+                return ub;
+            }
+            start = m;
+            return ub = cost;
+        });
+        search.hold_counter(!search.holds_counter());
+    }
     if (wrong) return fail("walk solution", seed);
     if (!search.finished() || ub != best) return fail("walk end", seed);
     return 0;

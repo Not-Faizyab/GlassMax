@@ -64,6 +64,10 @@ public:
     }
 
     // Prefer this literal whenever its variable is decided.
+    // No preference any more: the variable takes its last value again.
+    void prefer_nothing(int v) {
+        if (static_cast<size_t>(v) < preferred_.size()) preferred_[static_cast<size_t>(v)] = 0;
+    }
     void prefer(int lit) {
         const int v = std::abs(lit);
         grow(v);

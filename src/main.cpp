@@ -1368,6 +1368,7 @@ int main(int argc, char** argv) {
     bool step_weighted = true;    // --no-step-weighted
     bool step_sums = false;       // --step-sums: counter with one output per sum on weighted formulas
     bool step_hold = false;       // --step-hold: its counter keeps the values of the last solution
+    bool step_switch = false;     // --step-switch: change that each time it gets stuck
     double step_patience = 1.0;   // --step-patience: how much longer its turns go on without success
     bool reuse_trail = false;
     uint64_t replay_sprint = 0;
@@ -1476,6 +1477,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--no-step-weighted") == 0) step_weighted = false;
         else if (std::strcmp(argv[i], "--step-sums") == 0) step_sums = true;
         else if (std::strcmp(argv[i], "--step-hold") == 0) step_hold = true;
+        else if (std::strcmp(argv[i], "--step-switch") == 0) step_switch = true;
         else if (std::strcmp(argv[i], "--step-patience") == 0 && i + 1 < argc) step_patience = std::clamp(std::atof(argv[++i]), 0.1, 100.0);
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
@@ -2534,7 +2536,7 @@ int main(int argc, char** argv) {
     // A second search under a falling cost limit, with an engine and a counter of its own. It
     // takes turns with the one in the main loop: each gets stuck where the other goes on.
     glassmax_v3::StepSearch step;
-    step.hold_counter = step_hold;
+    step.hold_counter(step_hold);
     bool step_refused = !allow_step || exact_track || huge_formula || (!all_init_unit && !step_weighted) || !wcnf.num_hard() || force_lsu ||
                         force_native_prop || force_dual_split || force_v3_cblsu || !g_has_global_deadline;
     bool step_tried = false;
@@ -2563,19 +2565,22 @@ int main(int argc, char** argv) {
         const int64_t conflicts = step.conflicts();
         double last = 0.0;
         uint64_t refused = 0;
+        bool stuck = false;
         const uint64_t found = step.run(coord.best_model, coord.ub,
             [&]() {
                 const double now = elapsed_sec(start);
-                return now >= seconds || now - last > std::max(step_patience * quiet, grow * last) || should_stop();
+                stuck = now - last > std::max(step_patience * quiet, grow * last);
+                return now >= seconds || stuck || should_stop();
             },
             [&](std::vector<int8_t>&& m) -> __uint128_t {
                 if (!coord.try_model(std::move(m))) ++refused;
                 last = elapsed_sec(start);
                 return coord.optimal_by_bounds() ? ~static_cast<__uint128_t>(0) : coord.ub;
             });
-        if (trace) std::fprintf(stderr, "[t=%.3f] step %s: %.2fs found=%llu refused=%llu conflicts=%lld last=%.2f finished=%d ub=%s\n", elapsed_sec(t_start), why,
+        if (trace) std::fprintf(stderr, "[t=%.3f] step %s: %.2fs found=%llu refused=%llu conflicts=%lld last=%.2f hold=%d finished=%d ub=%s\n", elapsed_sec(t_start), why,
                                 elapsed_sec(start), static_cast<unsigned long long>(found), static_cast<unsigned long long>(refused), static_cast<long long>(step.conflicts() - conflicts), last,
-                                step.finished(), glassmax::u128_to_str(coord.ub).c_str());
+                                step.holds_counter(), step.finished(), glassmax::u128_to_str(coord.ub).c_str());
+        if (step_switch && stuck) step.hold_counter(!step.holds_counter());
         return coord.ub < before;
     };
     // Many formulas are better served by other searches. So this one has to earn its time: after
