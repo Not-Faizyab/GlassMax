@@ -47,7 +47,9 @@ binary next to them. `make test-submission` checks the whole convention.
 - **Step search:** both anytime tracks also run a second search under a falling cost
   limit, with a small SAT engine and a compact counter of its own. It walks down in
   many small steps where the main search is stuck, and gets less time while it finds
-  nothing. `--no-step` turns it off, for comparisons.
+  nothing. `--no-step` turns it off, for comparisons. On weighted formulas the counter
+  has one output per possible sum, if that is not too large, and its variables keep the
+  values of the last solution. `--no-step-sums` and `--no-step-hold` turn these off.
 - **Flip search:** weighted anytime runs take one paid penalty at a time and look for a
   nearby solution that avoids it, on a copy of the formula. Gets less time while it
   finds nothing. `--no-flips` turns it off, for comparisons.
