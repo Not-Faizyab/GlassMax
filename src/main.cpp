@@ -1366,6 +1366,8 @@ int main(int argc, char** argv) {
     bool allow_step = true;       // --no-step
     bool force_step = false;      // --test-step: no local search before it, so it has more to do
     bool step_weighted = true;    // --no-step-weighted
+    bool step_sums = false;       // --step-sums: counter with one output per sum on weighted formulas
+    double step_patience = 1.0;   // --step-patience: how much longer its turns go on without success
     bool reuse_trail = false;
     uint64_t replay_sprint = 0;
     bool force_native_prop = false;
@@ -1471,6 +1473,8 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--no-step") == 0) allow_step = false;
         else if (std::strcmp(argv[i], "--test-step") == 0) force_step = true;
         else if (std::strcmp(argv[i], "--no-step-weighted") == 0) step_weighted = false;
+        else if (std::strcmp(argv[i], "--step-sums") == 0) step_sums = true;
+        else if (std::strcmp(argv[i], "--step-patience") == 0 && i + 1 < argc) step_patience = std::clamp(std::atof(argv[++i]), 0.1, 100.0);
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
             return 1;
@@ -2542,8 +2546,8 @@ int main(int argc, char** argv) {
         const size_t mb = (wcnf.hard_lits.size() * 4 + wcnf.num_hard() * 48 + static_cast<size_t>(wcnf.orig_vars) * 256) >> 20;
         if (!glassmax::rss_budget_ok(mb + 64, 1024)) return false;
         const auto start = std::chrono::steady_clock::now();
-        const bool ok = step.build(wcnf, coord.ub, 2000000ULL, should_stop);
-        if (trace) std::fprintf(stderr, "[t=%.3f] step search ready=%d counter=%zu MB=%zu build=%.2fs ub=%s\n", elapsed_sec(t_start), ok,
+        const bool ok = step.build(wcnf, coord.ub, 2000000ULL, should_stop, step_sums && !all_init_unit);
+        if (trace) std::fprintf(stderr, "[t=%.3f] step search ready=%d sums=%d counter=%zu MB=%zu build=%.2fs ub=%s\n", elapsed_sec(t_start), ok, step.by_sums(),
                                 step.counter_clauses(), step.megabytes(), elapsed_sec(start), glassmax::u128_to_str(coord.ub).c_str());
         return ok;
     };
@@ -2559,7 +2563,7 @@ int main(int argc, char** argv) {
         const uint64_t found = step.run(coord.best_model, coord.ub,
             [&]() {
                 const double now = elapsed_sec(start);
-                return now >= seconds || now - last > std::max(quiet, grow * last) || should_stop();
+                return now >= seconds || now - last > std::max(step_patience * quiet, grow * last) || should_stop();
             },
             [&](std::vector<int8_t>&& m) -> __uint128_t {
                 if (!coord.try_model(std::move(m))) ++refused;

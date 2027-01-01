@@ -20,15 +20,18 @@ namespace glassmax_v3 {
 // it gets stuck when one is missing:
 //  - an engine that stays close to the best solution and restarts rarely (GlueEngine),
 //  - a counter in two digits, "how many times P" and "how many more", which is small and
-//    leaves the search more room than a counter with one output per unit of cost,
+//    leaves the search more room than a counter with one output per unit of cost. With
+//    penalties of different weights, a counter with one output for each sum that can occur
+//    (Joshi, Martins and Manquinho, CP 2015) is the alternative,
 //  - a separate switch for each penalty. The search prefers the switches off, while the
 //    variables of the formula keep the values of the best solution.
 class StepSearch {
 public:
     // Loads the formula and a counter for costs below 'ub'. False if the counter needs more
-    // than 'max_clauses' clauses or 'stop' ended the work.
+    // than 'max_clauses' clauses or 'stop' ended the work. With 'by_sums' it gets one output
+    // per sum if that is small enough.
     template <typename Stop>
-    bool build(const glassmax::WCNF& f, __uint128_t ub, uint64_t max_clauses, Stop&& stop) {
+    bool build(const glassmax::WCNF& f, __uint128_t ub, uint64_t max_clauses, Stop&& stop, bool by_sums = false) {
         engine_.reset();
         vars_ = f.orig_vars;
         base_ = f.base_cost;
@@ -46,6 +49,7 @@ public:
         std::vector<uint64_t> weights;
         for (size_t i : paying) weights.push_back(std::min<uint64_t>(f.soft_weights[i] / unit_, most_ + 1));
 
+        by_sums_ = by_sums && count_sums(weights, max_clauses) <= max_clauses;
         // The size depends on P. Its best value is near the square root of the largest cost.
         uint64_t fewest = std::numeric_limits<uint64_t>::max();
         for (double factor : {0.5, 0.7, 1.0, 1.4, 2.0}) {
@@ -56,7 +60,7 @@ public:
                 digit_ = p;
             }
         }
-        if (fewest > max_clauses) return false;
+        if (!by_sums_ && fewest > max_clauses) return false;
 
         const CaDiCaL::Solver none;
         engine_ = std::make_unique<GlueEngine>(none);
@@ -74,11 +78,13 @@ public:
             for (auto j = f.soft_offsets[paying[k]]; j < f.soft_offsets[paying[k] + 1]; ++j) engine_->add(f.soft_lits[j]);
             clause({s});
             switches_.push_back(s);
+            if (by_sums_) continue;
             Sum leaf;
             leaf.high.assign(std::min(weights[k] / digit_, high_limit()), s);
             leaf.low.assign(weights[k] % digit_, s);
             sums.push_back(std::move(leaf));
         }
+        if (by_sums_ && !add_sums(weights, stop)) return drop();
         while (sums.size() > 1) {
             std::vector<Sum> merged;
             for (size_t i = 0; i + 1 < sums.size(); i += 2) {
@@ -88,7 +94,7 @@ public:
             if (sums.size() % 2 == 1) merged.push_back(std::move(sums.back()));
             sums = std::move(merged);
         }
-        total_ = std::move(sums[0]);
+        if (!by_sums_) total_ = std::move(sums[0]);
         for (int s : switches_) engine_->prefer(-s);
         limit_ = std::numeric_limits<uint64_t>::max();
         finished_ = false;
@@ -99,6 +105,7 @@ public:
     // True once the engine found that nothing better exists.
     bool finished() const { return finished_; }
     size_t counter_clauses() const { return counter_clauses_; }
+    bool by_sums() const { return by_sums_; }
     int64_t conflicts() const { return engine_ ? engine_->conflicts() : 0; }
     // Effort so far, in the same unit as for the main SAT solver.
     double work() const { return engine_ ? static_cast<double>(engine_->conflicts()) + static_cast<double>(engine_->propagations()) / 250.0 : 0.0; }
@@ -146,6 +153,8 @@ private:
     uint64_t unit_ = 0, most_ = 0, digit_ = 2, limit_ = 0;
     std::vector<int> switches_;
     Sum total_;
+    bool by_sums_ = false;
+    std::vector<std::pair<uint64_t, int>> outputs_;  // sums still allowed, lowest first
     size_t counter_clauses_ = 0;
     bool finished_ = false;
 
@@ -220,12 +229,101 @@ private:
         return c;
     }
 
+    // The order in which penalties enter the counter by sums. Equal weights side by side give
+    // few different sums.
+    static std::vector<size_t> by_weight(const std::vector<uint64_t>& weights) {
+        std::vector<size_t> order(weights.size());
+        std::iota(order.begin(), order.end(), size_t{0});
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return weights[a] < weights[b]; });
+        return order;
+    }
+
+    // All sums of one value from each side, or of one side alone, up to the largest cost.
+    std::vector<uint64_t> sums_of(const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) const {
+        std::vector<uint64_t> all(a);
+        all.insert(all.end(), b.begin(), b.end());
+        for (uint64_t x : a)
+            for (uint64_t y : b) {
+                if (x + y > most_) break;
+                all.push_back(x + y);
+            }
+        std::sort(all.begin(), all.end());
+        all.erase(std::unique(all.begin(), all.end()), all.end());
+        return all;
+    }
+
+    // Number of clauses of the counter by sums, or anything above 'enough' if it is more.
+    uint64_t count_sums(const std::vector<uint64_t>& weights, uint64_t enough) const {
+        std::vector<std::vector<uint64_t>> nodes;
+        for (size_t i : by_weight(weights)) {
+            nodes.emplace_back();
+            if (weights[i] <= most_) nodes.back().push_back(weights[i]);
+        }
+        uint64_t sum = 0;
+        while (nodes.size() > 1) {
+            size_t to = 0;
+            for (size_t i = 0; i < nodes.size(); i += 2) {
+                if (i + 1 == nodes.size()) {
+                    nodes[to++] = std::move(nodes[i]);
+                    break;
+                }
+                sum += nodes[i].size() * nodes[i + 1].size() + nodes[i].size() + nodes[i + 1].size();
+                if (sum > enough) return sum;
+                nodes[to++] = sums_of(nodes[i], nodes[i + 1]);
+            }
+            nodes.resize(to);
+        }
+        return sum;
+    }
+
+    template <typename Stop>
+    bool add_sums(const std::vector<uint64_t>& weights, Stop&& stop) {
+        using Node = std::vector<std::pair<uint64_t, int>>;
+        std::vector<Node> nodes;
+        for (size_t i : by_weight(weights)) {
+            nodes.emplace_back();
+            if (weights[i] <= most_) nodes.back().emplace_back(weights[i], switches_[i]);
+            else clause({-switches_[i]});  // too expensive
+        }
+        while (nodes.size() > 1) {
+            size_t to = 0;
+            for (size_t i = 0; i < nodes.size(); i += 2) {
+                if (stop()) return false;
+                if (i + 1 == nodes.size()) {
+                    nodes[to++] = std::move(nodes[i]);
+                    break;
+                }
+                const Node a = std::move(nodes[i]), b = std::move(nodes[i + 1]);
+                std::vector<uint64_t> x, y;
+                for (const auto& p : a) x.push_back(p.first);
+                for (const auto& p : b) y.push_back(p.first);
+                Node c;
+                for (uint64_t v : sums_of(x, y)) c.emplace_back(v, ++next_);
+                auto output = [&](uint64_t v) {
+                    return std::lower_bound(c.begin(), c.end(), v, [](const auto& p, uint64_t w) { return p.first < w; })->second;
+                };
+                for (const auto& [v, l] : a) clause({-l, output(v)});
+                for (const auto& [v, l] : b) clause({-l, output(v)});
+                for (const auto& [v, l] : a)
+                    for (const auto& [w, m] : b) clause({-l, -m, v + w > most_ ? 0 : output(v + w)});
+                nodes[to++] = std::move(c);
+            }
+            nodes.resize(to);
+        }
+        outputs_ = std::move(nodes[0]);
+        return true;
+    }
+
     // Allow only costs below 'ub' from now on. False if no such cost is left.
     bool tighten(__uint128_t ub) {
         const __uint128_t left = (ub - base_ - 1) / unit_;
         const uint64_t most = left > most_ ? most_ : static_cast<uint64_t>(left);
         if (most >= limit_) return true;
         limit_ = most;
+        if (by_sums_) {
+            for (; !outputs_.empty() && outputs_.back().first > most; outputs_.pop_back()) clause({-outputs_.back().second});
+            return true;
+        }
         const uint64_t high = most / digit_, low = most % digit_;
         if (high > total_.high.size()) return true;  // Not even all penalties together cost that much.
         if (high < total_.high.size()) clause({-total_.high[high]});
