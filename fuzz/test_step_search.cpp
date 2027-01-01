@@ -95,6 +95,7 @@ static int walk_round(int seed) {
     }
     if (!any) return 0;
     glassmax_v3::StepSearch search;
+    search.hold_counter = rng() % 2 == 0;
     if (!search.build(f, worst, 1000000, [] { return false; }, rng() % 2 == 0)) return worst > f.base_cost ? fail("build", seed) : 0;
     __uint128_t ub = worst;
     bool wrong = false;

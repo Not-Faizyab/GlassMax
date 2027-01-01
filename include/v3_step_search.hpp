@@ -101,6 +101,8 @@ public:
         return true;
     }
 
+    bool hold_counter = false;  // the counter keeps its values from the last solution as well
+
     bool ready() const { return engine_ != nullptr && !finished_; }
     // True once the engine found that nothing better exists.
     bool finished() const { return finished_; }
@@ -130,8 +132,12 @@ public:
             if (result == 20) finished_ = true;
             if (result != 10) break;
             ++found;
-            std::vector<int8_t> m = engine_->model(vars_);
+            std::vector<int8_t> m = engine_->model(hold_counter ? next_ : vars_);
             follow(m);
+            if (hold_counter) {
+                follow_counter(m);
+                m.resize(static_cast<size_t>(vars_) + 1);
+            }
             const __uint128_t next = accept(std::move(m));
             if (next >= ub) break;
             ub = next;
@@ -174,6 +180,11 @@ private:
     // Follow the values of this solution, but keep the switches off where possible.
     void follow(const std::vector<int8_t>& m) {
         for (int v = 1; v <= vars_; ++v) engine_->prefer(static_cast<size_t>(v) < m.size() && m[static_cast<size_t>(v)] ? v : -v);
+    }
+
+    // The same for the variables of the counter. They come after the switches.
+    void follow_counter(const std::vector<int8_t>& m) {
+        for (int v = switches_.back() + 1; v <= next_; ++v) engine_->prefer(m[static_cast<size_t>(v)] ? v : -v);
     }
 
     // Number of clauses for a digit P, or anything above 'enough' if it is more than that.
