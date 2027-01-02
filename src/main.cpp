@@ -1370,7 +1370,8 @@ int main(int argc, char** argv) {
     bool step_hold = true;        // --no-step-hold: on weighted formulas, do not keep the counter at the last solution's values
     bool step_switch = false;     // --step-switch: change that each time it gets stuck
     int step_renew = 2;           // --step-renew N: after N turns without success, start again with the other counter (0: never)
-    double step_opening = 0.3;  // Largest share of the time that is left for its first turn.
+    bool step_race = true;        // --no-step-race: on weighted formulas, one long first turn for it
+    double step_opening = 0.3;    // --step-opening X: largest share of the time that is left for its first turn.
     double step_patience = 1.0;   // --step-patience: how much longer its turns go on without success
     bool reuse_trail = false;
     uint64_t replay_sprint = 0;
@@ -1481,6 +1482,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--no-step-hold") == 0) step_hold = false;
         else if (std::strcmp(argv[i], "--step-switch") == 0) step_switch = true;
         else if (std::strcmp(argv[i], "--step-renew") == 0 && i + 1 < argc) step_renew = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--no-step-race") == 0) step_race = false;
         else if (std::strcmp(argv[i], "--step-opening") == 0 && i + 1 < argc) step_opening = std::clamp(std::atof(argv[++i]), 0.0, 1.0);
         else if (std::strcmp(argv[i], "--step-patience") == 0 && i + 1 < argc) step_patience = std::clamp(std::atof(argv[++i]), 0.1, 100.0);
         else if (argv[i][0] == '-') {
@@ -2631,8 +2633,38 @@ int main(int argc, char** argv) {
         step_gain = gain_since(before, start);
         return found && step_streak % 3 != 0 && step_gain >= main_gain;
     };
+    // At first this search and the local search both find better solutions, and which one is
+    // faster depends on the formula. So they take short turns. The local search goes on for as
+    // long as it gains at least as fast as this one did in its last turn.
+    auto step_opens = [&]() -> bool {
+        const double most = step_opening * seconds_to_deadline();
+        if (!step_race || all_init_unit || !reduced.ready()) return step_turn("opening", most, 2.0 * reduced_unit, 0.6);
+        const auto start = std::chrono::steady_clock::now();
+        auto going = [&]() { return elapsed_sec(start) < most && !should_stop() && !coord.optimal_by_bounds(); };
+        bool gained = false;
+        for (int failed = 0; going();) {
+            auto turn = std::chrono::steady_clock::now();
+            auto before = coord.ub;
+            step_turn("opening", std::min(3.0 * reduced_unit, most - elapsed_sec(start)), 2.0 * reduced_unit, 0.6);
+            const double own = gain_since(before, turn);
+            if (own > 0.0) gained = true;
+            if (!step.ready()) break;  // too large a counter, or nothing better exists
+            bool other_gained = false;
+            for (bool again = true; again && going() && reduced.ready();) {
+                turn = std::chrono::steady_clock::now();
+                before = coord.ub;
+                run_reduced("race", 0.7 * reduced_unit, 1e9, ~0ULL);
+                const double other = gain_since(before, turn);
+                other_gained = other_gained || other > 0.0;
+                again = other > 0.0 && other >= own;
+            }
+            failed = own > 0.0 ? 0 : failed + 1;
+            if (failed > 1 || (failed > 0 && !other_gained)) break;
+        }
+        return gained;
+    };
     // With very many penalties the goal pass and its relatives gain faster at first.
-    if (!step_refused && (init_obj.size() > 4000 || !step_turn("opening", step_opening * seconds_to_deadline(), 2.0 * reduced_unit, 0.6))) step_barren = 1;
+    if (!step_refused && (init_obj.size() > 4000 || !step_opens())) step_barren = 1;
     if (should_stop()) coord.emit_anytime_and_exit();
 
     uint64_t sat_calls = 0;

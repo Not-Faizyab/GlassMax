@@ -51,6 +51,8 @@ binary next to them. `make test-submission` checks the whole convention.
   values of the last solution. `--no-step-sums` and `--no-step-hold` turn these off.
   After two turns without success it starts again with the other counter;
   `--step-renew 0` turns that off.
+  At the start of a weighted run it takes short turns with the local search, and the one that
+  gains faster gets more time. `--no-step-race` gives it one long first turn instead.
 - **Flip search:** weighted anytime runs take one paid penalty at a time and look for a
   nearby solution that avoids it, on a copy of the formula. Gets less time while it
   finds nothing. `--no-flips` turns it off, for comparisons.
