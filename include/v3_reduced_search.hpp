@@ -31,6 +31,9 @@ public:
         int samples = 96;            // improving variables compared otherwise
         double hard_step = 1.0;
         uint64_t patience = 3000000;  // moves without success before a restart
+        // A walk that took long to its best solution may also go on for this many times as long.
+        double persistence = 0.0;
+        bool growing_patience = false;  // twice as long after both kinds of restart have failed
         double shake = 0.02;           // variables changed when restarting from the best solution
         bool fresh_starts = true;
     } settings;
@@ -179,7 +182,7 @@ public:
                     if (!ready_) return step_ - first;
                 }
             }
-            if (step_ - last_success_ > settings.patience) restart();
+            if (step_ - last_success_ > patience()) restart();
             const int v = choose();
             if (!v) continue;
             flip(v);
@@ -247,6 +250,11 @@ private:
         auto next = first;
         for (uint32_t i = 0; i + 1 < ends.size(); ++i)
             if (!skip(i)) for (uint32_t k = ends[i]; k < ends[i + 1]; ++k) uses[next[static_cast<size_t>(lits[k])]++] = i;
+    }
+
+    uint64_t patience() const {
+        const uint64_t least = settings.patience << std::min(settings.growing_patience ? failures_ / 2 : 0, 10);
+        return std::max(least, static_cast<uint64_t>(settings.persistence * static_cast<double>(last_success_ - walk_start_)));
     }
 
     double chance() { return static_cast<double>(rng_() >> 11) * 0x1p-53; }

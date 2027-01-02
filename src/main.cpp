@@ -1363,7 +1363,8 @@ int main(int argc, char** argv) {
     bool w_init_r0_wall = false;
     bool simplify_first = false;
     bool allow_reduced = true;
-    double lead_share = 0.0;
+    double lead_share = 0.0, walk_persistence = 0.0;
+    bool walk_growth = false;
     bool allow_step = true;       // --no-step
     bool force_step = false;      // --test-step: no local search before it, so it has more to do
     bool step_weighted = true;    // --no-step-weighted
@@ -1476,6 +1477,8 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--simplify") == 0) simplify_first = true;
         else if (std::strcmp(argv[i], "--reuse-trail") == 0) reuse_trail = true;
         else if (std::strcmp(argv[i], "--no-reduced") == 0) allow_reduced = false;
+        else if (std::strcmp(argv[i], "--walk-persistence") == 0 && i + 1 < argc) walk_persistence = std::clamp(std::atof(argv[++i]), 0.0, 100.0);
+        else if (std::strcmp(argv[i], "--walk-growth") == 0) walk_growth = true;
         else if (std::strcmp(argv[i], "--lead-share") == 0 && i + 1 < argc) lead_share = std::clamp(std::atof(argv[++i]), 0.0, 0.9);
         else if (std::strcmp(argv[i], "--no-step") == 0) allow_step = false;
         else if (std::strcmp(argv[i], "--test-step") == 0) force_step = true;
@@ -1671,6 +1674,8 @@ int main(int argc, char** argv) {
     // Local search on the simplified formula. It takes the place of the search above on timed
     // tracks as soon as there is a first solution.
     glassmax_v3::ReducedSearch reduced(20270802ULL);
+    reduced.settings.persistence = walk_persistence;
+    reduced.settings.growing_patience = walk_growth;
     std::unique_ptr<CaDiCaL::Solver> reducer;  // simplifies for local search alone
     std::function<bool(int, const std::vector<int8_t>&)> penalty_avoided;
     // The other local search helps where this one finds nothing. On weighted formulas it costs
