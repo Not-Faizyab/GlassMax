@@ -34,6 +34,8 @@ def parse_and_check_output(raw_bytes, expected_vars, hard_clauses, soft_clauses)
 
 def test_timer_vs_default(binary, wpath, hard, soft, nvars):
     # The answer comes half a second after SIGTERM at the latest, with and without the timer.
+    # The solver stalls right after its first solution. A formula this small would otherwise
+    # sometimes be solved before the signal arrives.
     for flags, limit, desc in [
         ([], '0.5', 'w_default_0.5'),
         (['--no-snapshot-deadline'], '0.5', 'w_no_timer_0.5'),
@@ -42,7 +44,7 @@ def test_timer_vs_default(binary, wpath, hard, soft, nvars):
         (['--replay-sprint', '10'], '0.5', 'w_replay_0.5'),
     ]:
         t0 = time.monotonic()
-        args = [binary, '--time-limit', limit, '--test-abort-stage', 'hang-in-solve', *flags, str(wpath)]
+        args = [binary, '--time-limit', limit, '--test-abort-stage', 'hang-after-arm', *flags, str(wpath)]
         with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             try:
                 with selectors.DefaultSelector() as sel:
