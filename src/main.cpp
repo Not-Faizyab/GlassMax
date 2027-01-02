@@ -1370,6 +1370,7 @@ int main(int argc, char** argv) {
     bool step_hold = true;        // --no-step-hold: on weighted formulas, do not keep the counter at the last solution's values
     bool step_switch = false;     // --step-switch: change that each time it gets stuck
     int step_renew = 2;           // --step-renew N: after N turns without success, start again with the other counter (0: never)
+    double step_opening = 0.3;  // Largest share of the time that is left for its first turn.
     double step_patience = 1.0;   // --step-patience: how much longer its turns go on without success
     bool reuse_trail = false;
     uint64_t replay_sprint = 0;
@@ -1480,6 +1481,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--no-step-hold") == 0) step_hold = false;
         else if (std::strcmp(argv[i], "--step-switch") == 0) step_switch = true;
         else if (std::strcmp(argv[i], "--step-renew") == 0 && i + 1 < argc) step_renew = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--step-opening") == 0 && i + 1 < argc) step_opening = std::clamp(std::atof(argv[++i]), 0.0, 1.0);
         else if (std::strcmp(argv[i], "--step-patience") == 0 && i + 1 < argc) step_patience = std::clamp(std::atof(argv[++i]), 0.1, 100.0);
         else if (argv[i][0] == '-') {
             std::fprintf(stderr, "Unknown CLI option: %s\n", argv[i]);
@@ -2630,7 +2632,7 @@ int main(int argc, char** argv) {
         return found && step_streak % 3 != 0 && step_gain >= main_gain;
     };
     // With very many penalties the goal pass and its relatives gain faster at first.
-    if (!step_refused && (init_obj.size() > 4000 || !step_turn("opening", 0.3 * seconds_to_deadline(), 2.0 * reduced_unit, 0.6))) step_barren = 1;
+    if (!step_refused && (init_obj.size() > 4000 || !step_turn("opening", step_opening * seconds_to_deadline(), 2.0 * reduced_unit, 0.6))) step_barren = 1;
     if (should_stop()) coord.emit_anytime_and_exit();
 
     uint64_t sat_calls = 0;
