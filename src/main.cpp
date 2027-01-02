@@ -1335,7 +1335,7 @@ static void solve_bitboard_bnb(const WCNF& wcnf, Coordinator& coord) {
     coord.claim_optimum("bitboard_bnb", true, buf);
 }
 
-static constexpr char solver_version[] = "GlassMax v4.7";
+static constexpr char solver_version[] = "GlassMax";
 
 static bool parse_seconds(const char* arg, double& out) {
     char* endptr = nullptr;
@@ -2293,7 +2293,7 @@ int main(int argc, char** argv) {
     size_t lns_cursor = 0;
     int lns_free_target = std::clamp(wcnf.orig_vars / 12, 48, 1200);
 
-    // Predicted-Cost Encoding Admission (Fable Rule 3 — NativeBoundPropagator is the universal fallback!)
+    // Predicted-Cost Encoding Admission (NativeBoundPropagator is the universal fallback!)
     const size_t live_clauses_est = std::max<size_t>(50000, nh + ns_total);
     bool adder_fits_63 = false;
     const bool adder_candidate = !force_native_prop && !all_init_unit &&
@@ -2667,7 +2667,7 @@ int main(int argc, char** argv) {
         return std::string(buf);
     };
 
-    // Coordinate Dual Ascent over stored U-valid cores + Reduced-Cost Fixing (Fable Section 4, Invariant I7!)
+    // Coordinate Dual Ascent over stored U-valid cores + Reduced-Cost Fixing (Invariant I7!)
     auto dual_ascent_and_rc_fix = [&]() {
         if (!coord.has_model) return;
 
@@ -3497,7 +3497,7 @@ int main(int argc, char** argv) {
         return true;
     };
 
-    // 6. Shuffled Trimming + Single-Pass Deletion Minimization (Fable Section 4!)
+    // 6. Shuffled Trimming + Single-Pass Deletion Minimization
     std::mt19937 trim_rng(20270801U);
     double minimize_seconds = 0.0, core_seconds = 0.0;
     // Shrinking and exhaustion ask whether a query fails quickly. Without this limit, a
@@ -3647,7 +3647,7 @@ int main(int argc, char** argv) {
         coord.parked_lb_scaled = coord.oll_lb_scaled;
     }
 
-    // Separable Lexicographic + Diversity-Aware Stratification (Fable Section 1 & 4)
+    // Separable Lexicographic + Diversity-Aware Stratification
     auto lower_strat = [&]() {
         std::vector<__uint128_t> wts;
         wts.reserve(active_w.size());
@@ -3841,7 +3841,7 @@ int main(int argc, char** argv) {
         if (dual_halted_safely || !oll_residual_complete || !coord.oll_lb_valid || coord.optimal_by_bounds()) return;
         ScopedVerifyCaller vc_oll(TelemetryStats::VC_OLL);
 
-        // Restore CaDiCaL's effort-proportional probe & vivify during deep dual search (Fable Sec 4)
+        // Restore CaDiCaL's effort-proportional probe & vivify during deep dual search
         if (!dual_inproc_enabled && cores_found >= 4 && nh <= 3000000) {
             CaDiCaL::GlassBox::set_search_inproc(dual_solver, false, false, false, true, true);
             dual_inproc_enabled = true;
@@ -4060,7 +4060,7 @@ int main(int argc, char** argv) {
                         return;
                     }
 
-                    // Proportional core bumping: share = (w_min / |core|) / max_active_w (Fable Sec 1!)
+                    // Proportional core bumping: share = (w_min / |core|) / max_active_w
                     double lb_share = (static_cast<double>(w_min) / static_cast<double>(core.size())) /
                                       std::max(1.0, static_cast<double>(max_active_w));
                     CaDiCaL::GlassBox::bump_core_literals_weighted(dual_solver, core, lb_share);

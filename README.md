@@ -22,12 +22,9 @@ python3 fuzz/fuzz.py ./glassmax_dbg 500
 
 ## Versions
 
-The current stable version is **v4.7**, an annotated tag on `main`. It contains
-the v4.5 and v4.6 development cycles. The `v4.6` and `v4.6.1` tags mark the same
-commit as **v4.4** (`58a0bc8`). Each new research cycle on `dev` advances the
-minor version. Record the commit, binary hash, build flags, and launch command
-alongside the version when comparing experiments. Stable milestones on `main`
-use annotated tags without the `-dev` suffix.
+`main` is the stable branch, `dev` the development branch. Stable milestones on
+`main` use annotated tags without the `-dev` suffix. Record the commit, binary hash,
+build flags, and launch command when comparing experiments.
 
 ## Evaluation Submission
 

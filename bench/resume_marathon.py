@@ -1,7 +1,8 @@
 import csv, os, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-APERTURE = "/home/faizyab/research/aperture_static_exp3"
+DATA = os.path.expanduser("~/research/mse26-data/")
+APERTURE = os.path.expanduser("~/research/aperture_static_exp3")
 GLASSMAX = "./glassmax"
 OUT_CSV = "bench/marathon_v1.9_300s.csv"
 WORKERS = int(sys.argv[1]) if len(sys.argv) > 1 else 3
@@ -62,7 +63,7 @@ def run_timed(bin_path, wcnf_path, cap=300.0):
     return status, o60, o300, dt
 
 # Rebuild exact deterministic 80-instance marathon list
-dev = [l.strip() for l in open("bench/dev30.txt") if l.strip()]
+dev = [DATA + l.strip() for l in open("bench/dev30.txt") if l.strip()]
 dev_names = {os.path.basename(p) for p in dev}
 rows = list(csv.DictReader(open("bench/out_v0.2-glassbox-60s/results.csv")))
 marathon = []
