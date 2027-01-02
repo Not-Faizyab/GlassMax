@@ -85,9 +85,10 @@ def main():
         shutil.copy(solver, bindir / "glassmax")
         for track in TRACKS:
             shutil.copy(ROOT / "bin" / f"run_{track}", bindir)
-            limit = ["60"] if track.startswith("ANYTIME") else []
-            rc, out, err = run(bindir / f"run_{track}", opt, *limit)
-            assert (rc, status(out)) == (30, ["OPTIMUM FOUND"]), (track, rc, out, err)
+            # The official regression suite calls every script without a timeout.
+            for limit in ([], ["60"]) if track.startswith("ANYTIME") else ([],):
+                rc, out, err = run(bindir / f"run_{track}", opt, *limit)
+                assert (rc, status(out)) == (30, ["OPTIMUM FOUND"]), (track, limit, rc, out, err)
         print("PASS run scripts")
 
         for track in TRACKS[:2]:
