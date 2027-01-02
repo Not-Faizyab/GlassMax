@@ -1363,6 +1363,7 @@ int main(int argc, char** argv) {
     bool w_init_r0_wall = false;
     bool simplify_first = false;
     bool allow_reduced = true;
+    double lead_share = 0.0;
     bool allow_step = true;       // --no-step
     bool force_step = false;      // --test-step: no local search before it, so it has more to do
     bool step_weighted = true;    // --no-step-weighted
@@ -1475,6 +1476,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--simplify") == 0) simplify_first = true;
         else if (std::strcmp(argv[i], "--reuse-trail") == 0) reuse_trail = true;
         else if (std::strcmp(argv[i], "--no-reduced") == 0) allow_reduced = false;
+        else if (std::strcmp(argv[i], "--lead-share") == 0 && i + 1 < argc) lead_share = std::clamp(std::atof(argv[++i]), 0.0, 0.9);
         else if (std::strcmp(argv[i], "--no-step") == 0) allow_step = false;
         else if (std::strcmp(argv[i], "--test-step") == 0) force_step = true;
         else if (std::strcmp(argv[i], "--no-step-weighted") == 0) step_weighted = false;
@@ -1676,11 +1678,14 @@ int main(int argc, char** argv) {
     // It joins there after a minute, once this one has stopped finding better solutions.
     bool both_engines = false;
     double reduced_visit_seconds = 0.0;
+    __uint128_t reduced_mark = ~static_cast<__uint128_t>(0);  // the last better cost it found
     auto run_reduced = [&](const char* why, double seconds, double quiet, uint64_t moves) -> uint64_t {
         ScopedVerifyCaller vc(TelemetryStats::VC_NUWLS);
         const auto start = std::chrono::steady_clock::now();
+        const auto before = coord.ub;
         const uint64_t done = reduced.run(coord, seconds, quiet, moves, penalty_avoided, [&]() { return should_stop(); });
         const double spent = elapsed_sec(start);
+        if (coord.ub < before) reduced_mark = coord.ub;
         if (trace) std::fprintf(stderr, "[t=%.3f] reduced %s: %.2fs moves=%llu rounds=%llu rejected=%llu ub=%s\n", elapsed_sec(t_start), why, spent,
                                 static_cast<unsigned long long>(done), static_cast<unsigned long long>(reduced.rounds()),
                                 static_cast<unsigned long long>(reduced.rejected()), glassmax::u128_to_str(coord.ub).c_str());
@@ -2242,21 +2247,28 @@ int main(int argc, char** argv) {
     double reduced_next = 0.0, reduced_ended = 0.0, reduced_pause = 3.0 * reduced_unit;
     int reduced_barren = 0;  // turns without success since the last one with it
     // It stays short, though, while the search under a cost limit finds nothing either.
+    // And as long as no other search has improved on its last solution, this one is the best
+    // choice there is: it keeps a fixed share of the time, in turns that get longer.
+    double reduced_turn = 0.7 * reduced_unit;
     auto reduced_turns = [&](bool limit_stalled, auto&& tighten) {
+        const bool leads = lead_share > 0.0 && coord.ub == reduced_mark;
+        if (!leads) reduced_turn = 0.7 * reduced_unit;
+        else reduced_next = std::min(reduced_next, reduced_ended + reduced_turn * (1.0 / lead_share - 1.0));
         if (limit_stalled) reduced_next = std::min(reduced_next, reduced_ended + 3.0 * reduced_unit);
         while (reduced.ready() && !should_stop() && !coord.optimal_by_bounds() && elapsed_sec(t_start) >= reduced_next) {
             const auto before = coord.ub;
-            run_reduced("loop", 0.7 * reduced_unit, 1e9, ~0ULL);
+            run_reduced("loop", reduced_turn, 1e9, ~0ULL);
             reduced_ended = elapsed_sec(t_start);
             if (coord.ub < before) {
                 tighten();
                 reduced_barren = 0;
                 reduced_pause = 3.0 * reduced_unit;
-                reduced_next = elapsed_sec(t_start) + 0.5 * reduced_unit;
+                reduced_next = elapsed_sec(t_start) + (0.5 / 0.7) * reduced_turn;
             } else {
                 reduced_next = elapsed_sec(t_start) + reduced_pause;
                 ++reduced_barren;
                 if (!reduced.warming_up() || reduced_barren > 3) reduced_pause *= 1.6;
+                if (leads) reduced_turn = std::min(2.0 * reduced_turn, 5.0 * reduced_unit);
             }
         }
     };
