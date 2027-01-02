@@ -10,7 +10,7 @@ from pathlib import Path
 from exit_codes import exit_ok
 
 
-def check(binary, path, limit, flags, expect_timer):
+def check(binary, path, limit, flags):
     start = time.monotonic()
     args = [binary, '--time-limit', limit, '--test-abort-stage', 'hang-in-solve', *flags, path]
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
@@ -35,10 +35,7 @@ def check(binary, path, limit, flags, expect_timer):
     assert sum(l.startswith('s ') for l in lines) == sum(l.startswith('v ') for l in lines) == 1
     assert lines[-2] == 's SATISFIABLE' and lines[-1] in ('v 10', 'v 01', 'v 11'), lines
     assert lines[-3] == f'o {lines[-1].count("1")}', lines
-    if expect_timer:
-        assert 0.45 <= elapsed < 1.5, elapsed
-    else:
-        assert 1.8 <= elapsed < 3.5, elapsed
+    assert 0.45 <= elapsed < 1.5, elapsed
     print('PASS', flags, limit, round(elapsed, 3))
 
 
@@ -47,6 +44,6 @@ if __name__ == '__main__':
         path = Path(folder) / 'unit.wcnf'
         path.write_text('h 1 2 0\n1 -1 0\n1 -2 0\n')
         launch = ['--nuwls-incumbent-first']
-        check(sys.argv[1], path, '0.5', launch, True)
-        check(sys.argv[1], path, '10', launch, False)
-        check(sys.argv[1], path, '0.5', [], False)
+        check(sys.argv[1], path, '0.5', launch)
+        check(sys.argv[1], path, '10', launch)
+        check(sys.argv[1], path, '0.5', [])

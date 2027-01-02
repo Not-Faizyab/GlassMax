@@ -1359,7 +1359,7 @@ int main(int argc, char** argv) {
     bool use_beaver = true;
     bool force_lsu = false;
     bool nuwls_incumbent_first = false;
-    bool w_snapshot_deadline = false;
+    bool snapshot_deadline = true;
     bool w_init_r0_wall = false;
     bool simplify_first = false;
     bool allow_reduced = true;
@@ -1468,7 +1468,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (std::strcmp(argv[i], "--nuwls-incumbent-first") == 0) nuwls_incumbent_first = true;
-        else if (std::strcmp(argv[i], "--w-snapshot-deadline") == 0) w_snapshot_deadline = true;
+        else if (std::strcmp(argv[i], "--no-snapshot-deadline") == 0) snapshot_deadline = false;
         else if (std::strcmp(argv[i], "--w-init-r0-wall") == 0) w_init_r0_wall = true;
         else if (std::strcmp(argv[i], "--simplify") == 0) simplify_first = true;
         else if (std::strcmp(argv[i], "--reuse-trail") == 0) reuse_trail = true;
@@ -1568,16 +1568,13 @@ int main(int argc, char** argv) {
     const bool timed_uw = g_has_global_deadline && nuwls_incumbent_first && !exact_track &&
         !replay_sprint && !force_lsu && !force_native_prop && !force_dual_split &&
         !force_bnb && !force_v3_cblsu && !force_v3_bmo_w;
-    const bool original_unit = timed_uw && wcnf.num_hard() && wcnf.num_soft() &&
-        std::all_of(wcnf.soft_weights.begin(), wcnf.soft_weights.end(),
-                    [](uint64_t weight) { return weight == 1; });
     const bool timed_w = g_has_global_deadline && !nuwls_incumbent_first && !exact_track &&
         !replay_sprint && !force_lsu && !force_native_prop && !force_dual_split &&
         !force_bnb && !force_v3_cblsu && !force_v3_bmo_w;
     // Check original non-empty positive soft clauses before preprocessing,
     // duplicate aggregation, or GCD scaling. Avoid scanning when flags are off.
     const bool original_weighted =
-        (w_snapshot_deadline || w_init_r0_wall || g_telemetry.enabled) &&
+        (w_init_r0_wall || g_telemetry.enabled) &&
         timed_w && wcnf.num_hard() && wcnf.num_soft() &&
         std::any_of(wcnf.soft_weights.begin(), wcnf.soft_weights.end(),
                     [](uint64_t weight) { return weight != 1; });
@@ -1622,12 +1619,13 @@ int main(int argc, char** argv) {
     if (w_gcd == 0) w_gcd = 1;
 
     Coordinator coord(wcnf, w_gcd);
-    coord.arm_on_first_model = (original_unit || (w_snapshot_deadline && original_weighted)) &&
-                               wcnf.num_hard() && ns_total;
+    // Some steps on large formulas go for seconds without looking at the clock. With a
+    // solution in hand, a timer ends every timed run at its limit.
+    coord.arm_on_first_model = snapshot_deadline && (timed_uw || timed_w) && ns_total;
     if (g_telemetry.enabled) {
         std::fprintf(stderr, "c w_scope original_weighted=%d snapshot_opt=%d init_r0_opt=%d arm_on_first_model=%d\n",
                      original_weighted ? 1 : 0,
-                     w_snapshot_deadline ? 1 : 0,
+                     snapshot_deadline ? 1 : 0,
                      w_init_r0_wall ? 1 : 0,
                      coord.arm_on_first_model ? 1 : 0);
     }

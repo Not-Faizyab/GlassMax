@@ -38,6 +38,8 @@ binary next to them. `make test-submission` checks the whole convention.
 - **Arguments:** `glassmax <instance> [timeout]`. The solver stops half a
   second before the given timeout, or halfway if it is under one second. An explicit
   `--time-limit` is used exactly as given and takes priority.
+  With a solution in hand, a timer ends timed anytime runs 0.1 seconds after that, even in the
+  middle of a step that does not look at the clock. `--no-snapshot-deadline` turns it off.
 - **Huge pages:** the scripts set `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`. Set it
   as well when running the binary directly for a benchmark.
 - **Simplification:** both anytime tracks use `--simplify`, one round of variable

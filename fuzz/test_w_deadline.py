@@ -1,4 +1,4 @@
-"""Fault-injection tests for timed weighted snapshot deadline (--w-snapshot-deadline)."""
+"""Fault-injection tests for the timer that ends timed weighted runs at their limit."""
 import selectors
 import signal
 import subprocess
@@ -33,12 +33,13 @@ def parse_and_check_output(raw_bytes, expected_vars, hard_clauses, soft_clauses)
 
 
 def test_timer_vs_default(binary, wpath, hard, soft, nvars):
-    for flags, limit, lo, hi, desc in [
-        (['--w-snapshot-deadline'], '0.5', 0.45, 1.5, 'w_flag_0.5'),
-        ([], '0.5', 1.8, 3.5, 'w_default_0.5'),
-        (['--w-snapshot-deadline'], '10', 1.8, 3.5, 'w_flag_10'),
-        (['--w-snapshot-deadline', '--track', 'exact'], '0.5', 1.8, 3.5, 'w_exact_ignored'),
-        (['--w-snapshot-deadline', '--replay-sprint', '10'], '0.5', 1.8, 3.5, 'w_replay_ignored'),
+    # The answer comes half a second after SIGTERM at the latest, with and without the timer.
+    for flags, limit, desc in [
+        ([], '0.5', 'w_default_0.5'),
+        (['--no-snapshot-deadline'], '0.5', 'w_no_timer_0.5'),
+        ([], '10', 'w_default_10'),
+        (['--track', 'exact'], '0.5', 'w_exact_0.5'),
+        (['--replay-sprint', '10'], '0.5', 'w_replay_0.5'),
     ]:
         t0 = time.monotonic()
         args = [binary, '--time-limit', limit, '--test-abort-stage', 'hang-in-solve', *flags, str(wpath)]
@@ -65,7 +66,7 @@ def test_timer_vs_default(binary, wpath, hard, soft, nvars):
         dt = time.monotonic() - t0
         assert exit_ok(proc.returncode, buf + rest) and not err, (desc, proc.returncode, err)
         cost = parse_and_check_output(buf + rest, nvars, hard, soft)
-        assert lo <= dt < hi, (desc, dt, lo, hi)
+        assert 0.45 <= dt < 1.5, (desc, dt)
         print(f'PASS {desc} dt={dt:.3f}s cost={cost}')
 
 
@@ -107,7 +108,7 @@ def test_large_draining_reader(binary, tmpdir):
     #    hang-after-arm stalls immediately after arm_snapshot_deadline() is called on the first
     #    published model. Only the CLOCK_MONOTONIC POSIX timer can unblock it and flush the 200 KiB model.
     t0 = time.monotonic()
-    args = [binary, '--time-limit', '4.0', '--w-snapshot-deadline', '--telemetry',
+    args = [binary, '--time-limit', '4.0', '--telemetry',
             '--test-abort-stage', 'hang-after-arm', str(wpath)]
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         chunks = []
@@ -136,9 +137,10 @@ def test_large_draining_reader(binary, tmpdir):
     assert 3.9 <= dt < 4.9, ('large_monotonic_timer_no_sigterm', dt)
     print(f'PASS large_monotonic_timer_no_sigterm nvars={nvars} dt={dt:.3f}s reserve_before_6s={6.0 - dt:.3f}s cost={cost}')
 
-    # Verify default-off control (no --w-snapshot-deadline, no SIGTERM) does NOT arm the snapshot timer
+    # Verify that --no-snapshot-deadline (and no SIGTERM) does NOT arm the snapshot timer
     # and therefore remains stalled past the timer firing point (4.1s), confirming isolation.
-    args_off = [binary, '--time-limit', '4.0', '--telemetry', '--test-abort-stage', 'hang-after-arm', str(wpath)]
+    args_off = [binary, '--time-limit', '4.0', '--no-snapshot-deadline', '--telemetry',
+                '--test-abort-stage', 'hang-after-arm', str(wpath)]
     with subprocess.Popen(args_off, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         timed_out_as_expected = False
         try:
@@ -147,13 +149,13 @@ def test_large_draining_reader(binary, tmpdir):
             timed_out_as_expected = True
             proc.kill()
             _, err_off = proc.communicate(timeout=2)
-        assert timed_out_as_expected, 'Default-off control exited without snapshot timer or SIGTERM'
+        assert timed_out_as_expected, 'Control without the timer exited without snapshot timer or SIGTERM'
         assert b'snapshot_deadline_armed=1' not in err_off, err_off
-    print('PASS large_default_off_stays_stalled_past_timer')
+    print('PASS large_without_timer_stays_stalled')
 
     # 2) Also retain concurrent draining-reader test with external SIGTERM.
     t0 = time.monotonic()
-    args = [binary, '--time-limit', '4.0', '--w-snapshot-deadline', '--test-abort-stage', 'hang-in-solve', str(wpath)]
+    args = [binary, '--time-limit', '4.0', '--test-abort-stage', 'hang-in-solve', str(wpath)]
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         chunks = []
         sent_term = False
@@ -189,22 +191,23 @@ def test_large_draining_reader(binary, tmpdir):
 def test_original_weighted_activation(binary, tmpdir):
     # Verify exact original_weighted scope via --telemetry seam (never inferred from final cost alone).
     cases = [
-        ('mixed.wcnf', 'h 1 2 0\n5 -1 0\n1 -2 0\n', ['--w-snapshot-deadline'], 1, 1),
-        ('uniform_gt1.wcnf', 'h 1 2 0\n5 -1 0\n5 -2 0\n', ['--w-snapshot-deadline'], 1, 1),
-        ('dup_units.wcnf', 'h 1 2 0\n1 -1 0\n1 -1 0\n', ['--w-snapshot-deadline'], 0, 0),
-        ('unit_plus_base.wcnf', 'h 1 2 0\n7 0\n1 -1 0\n1 -2 0\n', ['--w-snapshot-deadline'], 0, 0),
-        ('all_unit_w_launch.wcnf', 'h 1 2 0\n1 -1 0\n1 -2 0\n', ['--w-snapshot-deadline'], 0, 0),
-        ('all_unit_uw_launch.wcnf', 'h 1 2 0\n1 -1 0\n1 -2 0\n', ['--nuwls-incumbent-first', '--w-snapshot-deadline'], 0, 1),
-        ('no_hard.wcnf', '5 -1 0\n2 -2 0\n', ['--w-snapshot-deadline'], 0, 0),
-        ('no_soft.wcnf', 'h 1 2 0\n', ['--w-snapshot-deadline'], 0, 0),
-        ('exact_mode.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--track', 'exact', '--w-snapshot-deadline'], 0, 0),
-        ('replay_mode.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--replay-sprint', '10', '--w-snapshot-deadline'], 0, 0),
-        ('force_lsu.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--test-lsu', '--w-snapshot-deadline'], 0, 0),
-        ('force_native_prop.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--test-native-prop', '--w-snapshot-deadline'], 0, 0),
-        ('force_dual_split.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--test-dual-split', '--w-snapshot-deadline'], 0, 0),
-        ('flags_off_mixed.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', [], 1, 0),
-        ('p0b_only_mixed.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--w-init-r0-wall'], 1, 0),
-        ('both_flags_mixed.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--w-snapshot-deadline', '--w-init-r0-wall'], 1, 1),
+        ('mixed.wcnf', 'h 1 2 0\n5 -1 0\n1 -2 0\n', [], 1, 1),
+        ('uniform_gt1.wcnf', 'h 1 2 0\n5 -1 0\n5 -2 0\n', [], 1, 1),
+        ('dup_units.wcnf', 'h 1 2 0\n1 -1 0\n1 -1 0\n', [], 0, 1),
+        ('unit_plus_base.wcnf', 'h 1 2 0\n7 0\n1 -1 0\n1 -2 0\n', [], 0, 1),
+        ('all_unit_w_launch.wcnf', 'h 1 2 0\n1 -1 0\n1 -2 0\n', [], 0, 1),
+        ('all_unit_uw_launch.wcnf', 'h 1 2 0\n1 -1 0\n1 -2 0\n', ['--nuwls-incumbent-first'], 0, 1),
+        ('no_hard.wcnf', '5 -1 0\n2 -2 0\n', [], 0, 1),
+        ('no_soft.wcnf', 'h 1 2 0\n', [], 0, 0),
+        ('exact_mode.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--track', 'exact'], 0, 0),
+        ('replay_mode.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--replay-sprint', '10'], 0, 0),
+        ('force_lsu.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--test-lsu'], 0, 0),
+        ('force_native_prop.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--test-native-prop'], 0, 0),
+        ('force_dual_split.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--test-dual-split'], 0, 0),
+        ('no_timer_mixed.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--no-snapshot-deadline'], 1, 0),
+        ('no_hard_uw_launch.wcnf', '1 -1 0\n1 1 2 0\n1 -2 0\n', ['--nuwls-incumbent-first'], 0, 1),
+        ('p0b_only_mixed.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--w-init-r0-wall'], 1, 1),
+        ('p0b_no_timer_mixed.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--no-snapshot-deadline', '--w-init-r0-wall'], 1, 0),
     ]
     for name, content, flags, exp_ow, exp_arm in cases:
         p = tmpdir / name
@@ -217,12 +220,12 @@ def test_original_weighted_activation(binary, tmpdir):
         expected_ow = f'original_weighted={exp_ow}'
         expected_arm = f'arm_on_first_model={exp_arm}'
         assert expected_ow in line and expected_arm in line, (name, line, expected_ow, expected_arm)
-        if exp_arm == 1 and '--w-snapshot-deadline' in flags and '--nuwls-incumbent-first' not in flags:
+        if exp_arm == 1:
             assert 'c snapshot_deadline_armed=1' in r.stderr, (name, r.stderr)
     # Untimed run must NOT activate original_weighted or arm_on_first_model
     p_ut = tmpdir / 'untimed.wcnf'
     p_ut.write_text('h 1 2 0\n5 -1 0\n2 -2 0\n')
-    r_ut = subprocess.run([binary, '--telemetry', '--w-snapshot-deadline', str(p_ut)],
+    r_ut = subprocess.run([binary, '--telemetry', str(p_ut)],
                           capture_output=True, text=True, timeout=15)
     assert exit_ok(r_ut.returncode, r_ut.stdout)
     line_ut = next((ln for ln in r_ut.stderr.splitlines() if ln.startswith('c w_scope ')), None)
@@ -232,21 +235,21 @@ def test_original_weighted_activation(binary, tmpdir):
 
 def test_mid_publish_and_no_incumbent_and_closed_pipe(binary, wpath, hard, soft, nvars):
     # Mid-publish SIGALRM
-    r = subprocess.run([binary, '--time-limit', '5', '--w-snapshot-deadline', '--test-abort-stage', 'mid-publish', str(wpath)],
+    r = subprocess.run([binary, '--time-limit', '5', '--test-abort-stage', 'mid-publish', str(wpath)],
                        capture_output=True, timeout=5)
     assert exit_ok(r.returncode, r.stdout)
     parse_and_check_output(r.stdout, nvars, hard, soft)
     print('PASS mid_publish_weighted')
 
     # No incumbent at parse abort
-    r2 = subprocess.run([binary, '--time-limit', '5', '--w-snapshot-deadline', '--test-abort-stage', 'parse', str(wpath)],
+    r2 = subprocess.run([binary, '--time-limit', '5', '--test-abort-stage', 'parse', str(wpath)],
                         capture_output=True, timeout=5)
     assert exit_ok(r2.returncode, r2.stdout)
     assert r2.stdout.decode().strip().endswith('s UNKNOWN'), r2.stdout
     print('PASS no_incumbent_parse_abort')
 
     # Closed stdout pipe exits cleanly (does not loop)
-    with subprocess.Popen([binary, '--time-limit', '0.5', '--w-snapshot-deadline', '--test-abort-stage', 'hang-in-solve', str(wpath)],
+    with subprocess.Popen([binary, '--time-limit', '0.5', '--test-abort-stage', 'hang-in-solve', str(wpath)],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         proc.stdout.close()
         proc.wait(timeout=4)
