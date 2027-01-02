@@ -199,7 +199,9 @@ def test_original_weighted_activation(binary, tmpdir):
         ('unit_plus_base.wcnf', 'h 1 2 0\n7 0\n1 -1 0\n1 -2 0\n', [], 0, 1),
         ('all_unit_w_launch.wcnf', 'h 1 2 0\n1 -1 0\n1 -2 0\n', [], 0, 1),
         ('all_unit_uw_launch.wcnf', 'h 1 2 0\n1 -1 0\n1 -2 0\n', ['--nuwls-incumbent-first'], 0, 1),
-        ('no_hard.wcnf', '5 -1 0\n2 -2 0\n', [], 0, 1),
+        # Without hard clauses, a soft clause heavier than all lighter ones together becomes hard.
+        ('heavy_soft_made_hard.wcnf', '5 -1 0\n2 -2 0\n', [], 1, 1),
+        ('no_hard.wcnf', '5 -1 0\n5 1 2 0\n5 -2 0\n', [], 0, 1),
         ('no_soft.wcnf', 'h 1 2 0\n', [], 0, 0),
         ('exact_mode.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--track', 'exact'], 0, 0),
         ('replay_mode.wcnf', 'h 1 2 0\n5 -1 0\n2 -2 0\n', ['--replay-sprint', '10'], 0, 0),
